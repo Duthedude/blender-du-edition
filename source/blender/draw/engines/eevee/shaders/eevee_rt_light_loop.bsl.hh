@@ -1,0 +1,1452 @@
+/* SPDX-FileCopyrightText: 2026 Blender Authors
+ *
+ * SPDX-License-Identifier: GPL-2.0-or-later */
+
+/**
+ * Shared unexposed linear physical hit-shading light loop for EEVEE Hardware RT (RTR & RTGI).
+ * Supports Vulkan 1.2 Bindless material textures (Base Color, Roughness, Metallic, Emission,
+ * Normal Map) with ray-cone mip LOD, evaluates all SUN + local lights with separate
+ * diffuse/specular power factors, AREA closest-point horizon check, hard opaque shadow rays,
+ * SphereProbe sky fallback on miss, and metallic diffuse bounce energy.
+ */
+
+#pragma once
+
+#include "draw_view.bsl.hh"
+#include "eevee_light_data.bsl.hh"
+#include "eevee_light_lib.bsl.hh"
+#include "eevee_lightprobe_sphere.bsl.hh"
+#include "eevee_lightprobe_volume.bsl.hh"
+#include "eevee_rt_scene_shared.hh"
+#include "gpu_shader_math_vector_safe.bsl.hh"
+#include "gpu_shader_utildefines.bsl.hh"
+
+#ifndef GPU_EXT_BINDLESS
+/* Stub for shader_tool.exe & non-Vulkan builds; overridden by VKDevice::extensions_define(). */
+float4 du_bindless_sample(int idx, float2 uv, float lod)
+{
+  return float4(1.0f);
+}
+#endif
+
+namespace eevee::rt_common {
+
+struct RTSceneBuffers {
+  [[storage(8, read)]] const RTInstanceData (&rt_instances)[];
+  [[storage(9, read)]] const RTTriangleData (&rt_triangles)[];
+  [[storage(10, read)]] const RTMaterialData (&rt_materials)[];
+  [[storage(13, read)]] const RTDecalData (&rt_decals)[];
+};
+
+struct RTEmissiveTriBuffer {
+  [[storage(12, read)]] const RTEmissiveTriData (&rt_emissive_tris)[];
+};
+
+float2 rt_hash2_pcg(int2 px, int seed)
+{
+  uint x = uint(px.x) * 1664525u + uint(px.y) * 1013904223u + uint(seed) * 2246822519u;
+  x ^= x >> 16u;
+  x *= 0x7feb352du;
+  x ^= x >> 15u;
+  uint y = x * 0x846ca68bu + 0x9e3779b9u;
+  y ^= y >> 16u;
+  return float2(float(x & 0x00FFFFFFu), float(y & 0x00FFFFFFu)) * (1.0f / 16777216.0f);
+}
+
+int rt_pick_emissive_tri(const RTEmissiveTriBuffer &et_buf, int count, float u)
+{
+  int lo = 0;
+  int hi = count - 1;
+  for (int it = 0; it < 16 && lo < hi; it++) {
+    int mid = (lo + hi) >> 1;
+    if (et_buf.rt_emissive_tris[mid].e1_cdf.w < u) {
+      lo = mid + 1;
+    }
+    else {
+      hi = mid;
+    }
+  }
+  return clamp(lo, 0, count - 1);
+}
+
+float rt_ggx_emissive_spec(
+    float3 N, float3 V, float3 L, float rough, float tri_area, float cos_light, float dist)
+{
+  float omega_tri = clamp(tri_area * cos_light / max(dist * dist, 1e-4f), 1e-5f, 6.2831853f);
+  float r_light = sqrt(clamp(omega_tri * (1.0f / 3.14159265f), 0.0f, 1.0f));
+  float eff_rough = clamp(sqrt(rough * rough + r_light * r_light), 0.08f, 1.0f);
+  float NdotL = max(dot(N, L), 0.0f);
+  float NdotV = max(dot(N, V), 1e-4f);
+  if (NdotL <= 0.0f) {
+    return 0.0f;
+  }
+  float3 H = safe_normalize(V + L);
+  float NdotH = max(dot(N, H), 0.0f);
+  float a = max(eff_rough * eff_rough, 0.0064f);
+  float a2 = a * a;
+  float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+  float D = a2 / max(3.14159265f * denom * denom, 1e-6f);
+  float k = (eff_rough + 1.0f);
+  k = (k * k) * 0.125f;
+  float G = (NdotV / (NdotV * (1.0f - k) + k)) * (NdotL / (NdotL * (1.0f - k) + k));
+  float spec = ((D * G) / max(4.0f * NdotV * NdotL, 1e-4f)) * NdotL;
+  float energy_cap = 2.0f / max(omega_tri, 0.04f);
+  return min(spec, energy_cap);
+}
+
+float rt_decal_extract_channel(float4 c, int ch)
+{
+  if (ch == 1) {
+    return c.g;
+  }
+  if (ch == 2) {
+    return c.b;
+  }
+  if (ch == 3) {
+    return c.a;
+  }
+  if (ch == 4) {
+    return dot(c.rgb, float3(0.2126729f, 0.7151522f, 0.0721750f));
+  }
+  return c.r;
+}
+
+float rt_decal_soft_light_ch(float b, float s)
+{
+  if (s <= 0.5f) {
+    return b - (1.0f - 2.0f * s) * b * (1.0f - b);
+  }
+  float d = (b <= 0.25f) ? (((16.0f * b - 12.0f) * b + 4.0f) * b) : sqrt(max(b, 0.0f));
+  return b + (2.0f * s - 1.0f) * (d - b);
+}
+
+float3 rt_decal_blend_color(float3 base_rgb, float3 decal_rgb, int mode, float strength)
+{
+  float3 res = decal_rgb;
+  if (mode == 1) {
+    res = base_rgb * decal_rgb;
+  }
+  else if (mode == 2) {
+    res = base_rgb + decal_rgb;
+  }
+  else if (mode == 3) {
+    res = float3(1.0f) - (float3(1.0f) - base_rgb) * (float3(1.0f) - decal_rgb);
+  }
+  else if (mode == 4) {
+    res = float3((base_rgb.x < 0.5f) ? (2.0f * base_rgb.x * decal_rgb.x) :
+                                       (1.0f - 2.0f * (1.0f - base_rgb.x) * (1.0f - decal_rgb.x)),
+                 (base_rgb.y < 0.5f) ? (2.0f * base_rgb.y * decal_rgb.y) :
+                                       (1.0f - 2.0f * (1.0f - base_rgb.y) * (1.0f - decal_rgb.y)),
+                 (base_rgb.z < 0.5f) ? (2.0f * base_rgb.z * decal_rgb.z) :
+                                       (1.0f - 2.0f * (1.0f - base_rgb.z) * (1.0f - decal_rgb.z)));
+  }
+  else if (mode == 5) {
+    res = float3(rt_decal_soft_light_ch(clamp(base_rgb.x, 0.0f, 1.0f), clamp(decal_rgb.x, 0.0f, 1.0f)),
+                 rt_decal_soft_light_ch(clamp(base_rgb.y, 0.0f, 1.0f), clamp(decal_rgb.y, 0.0f, 1.0f)),
+                 rt_decal_soft_light_ch(clamp(base_rgb.z, 0.0f, 1.0f), clamp(decal_rgb.z, 0.0f, 1.0f)));
+  }
+  else if (mode == 6) {
+    res = float3((decal_rgb.x < 0.5f) ? (2.0f * base_rgb.x * decal_rgb.x) :
+                                        (1.0f - 2.0f * (1.0f - base_rgb.x) * (1.0f - decal_rgb.x)),
+                 (decal_rgb.y < 0.5f) ? (2.0f * base_rgb.y * decal_rgb.y) :
+                                        (1.0f - 2.0f * (1.0f - base_rgb.y) * (1.0f - decal_rgb.y)),
+                 (decal_rgb.z < 0.5f) ? (2.0f * base_rgb.z * decal_rgb.z) :
+                                        (1.0f - 2.0f * (1.0f - base_rgb.z) * (1.0f - decal_rgb.z)));
+  }
+  else if (mode == 9) {
+    res = abs(base_rgb - decal_rgb);
+  }
+  else if (mode == 10) {
+    res = max(base_rgb - decal_rgb, float3(0.0f));
+  }
+  return mix(decal_rgb, res, strength);
+}
+
+bool rt_decal_project_uv_fade(const RTDecalData &d,
+                              uint obj_layer_mask,
+                              uint obj_coll_bits,
+                              float3 P,
+                              float3 geom_n,
+                              float2 &r_uv,
+                              float &r_fade)
+{
+  if (d.filter_links.x != 0 && (obj_layer_mask & d.mask_flags.z) == 0u) {
+    return false;
+  }
+  if (d.mask_flags.w != 0u) {
+    const bool in_coll = (obj_coll_bits & d.mask_flags.w) != 0u;
+    if ((d.filter_links.y == 0 && !in_coll) || (d.filter_links.y == 1 && in_coll)) {
+      return false;
+    }
+  }
+  const float3 p_local = (d.world_to_decal * float4(P, 1.0f)).xyz;
+  const float3 sz = max(d.size_opacity.xyz, float3(1e-4f));
+  const float3 pos_ds = p_local / sz + 0.5f;
+  if (pos_ds.x < 0.0f || pos_ds.x > 1.0f || pos_ds.y < 0.0f || pos_ds.y > 1.0f ||
+      pos_ds.z < 0.0f || pos_ds.z > 1.0f)
+  {
+    return false;
+  }
+  const float3 d_back = safe_normalize(d.normal_to_world[2].xyz);
+  const int flags0 = d.tex_ids1.w;
+  const bool is_tri = (flags0 & (1 << 1)) != 0;
+  float2 decal_uv_ds = pos_ds.xy;
+  if (!is_tri && (flags0 & (1 << 0)) != 0) {
+    const float3 d_right = safe_normalize(d.normal_to_world[0].xyz);
+    const float3 d_up = safe_normalize(d.normal_to_world[1].xyz);
+    const float depth_01 = 0.5f - p_local.z / sz.z;
+    const float d_meters = (depth_01 - d.proj_params.y) * sz.z;
+    const float2 n_xy = float2(dot(geom_n, d_right), dot(geom_n, d_up));
+    const float slope_align = dot(p_local.xy, n_xy);
+    const float front_w = (d_meters >= 0.0f) ?
+                              1.0f :
+                              clamp(-slope_align / max(0.05f * min(sz.x, sz.y), 1e-4f), 0.0f, 1.0f);
+    const float2 wrap_off = n_xy * ((d_meters * front_w * d.proj_params.x) /
+                                    (1.0f + max(dot(geom_n, d_back), 0.0f)));
+    decal_uv_ds = (p_local.xy + wrap_off) / sz.xy + 0.5f;
+  }
+
+  float fade = d.size_opacity.w;
+  const float edge_fade = d.fade_clip.z;
+  if (edge_fade > 1e-4f) {
+    float3 dist = float3(min(decal_uv_ds.x, 1.0f - decal_uv_ds.x),
+                         min(decal_uv_ds.y, 1.0f - decal_uv_ds.y),
+                         min(pos_ds.z, 1.0f - pos_ds.z));
+    if (is_tri) {
+      dist.xy = min(pos_ds.xy, 1.0f - pos_ds.xy);
+    }
+    const float fd = max(edge_fade * 0.5f, 1e-4f);
+    const float3 ef = smoothstep(
+        float3(0.0f), float3(1.0f), clamp(dist / fd, float3(0.0f), float3(1.0f)));
+    fade *= (ef.x * ef.y * ef.z);
+  }
+  if ((flags0 & (1 << 15)) != 0) {
+    const float cos_theta = dot(geom_n, d_back);
+    const float cos_start = d.fade_clip.x;
+    const float cos_end = d.fade_clip.y;
+    fade *= (cos_start <= cos_end + 1e-5f) ? ((cos_theta >= cos_end) ? 1.0f : 0.0f) :
+                                             smoothstep(cos_end, cos_start, cos_theta);
+  }
+  if (fade <= 1e-4f) {
+    return false;
+  }
+
+  const float2 uv_scale = d.uv_scale_bias.xy;
+  const float2 uv_bias = d.uv_scale_bias.zw;
+  float2 uv = decal_uv_ds * uv_scale + uv_bias;
+  if (is_tri) {
+    float2 tri_tiling = d.proj_params.zw;
+    if (tri_tiling.x == 0.0f && tri_tiling.y == 0.0f) {
+      tri_tiling = float2(1.0f);
+    }
+    const bool is_ws = (flags0 & (1 << 2)) != 0;
+    const float3 tri_co = is_ws ? P : pos_ds;
+    const float3 n_loc = float3(dot(geom_n, safe_normalize(d.normal_to_world[0].xyz)),
+                                dot(geom_n, safe_normalize(d.normal_to_world[1].xyz)),
+                                dot(geom_n, d_back));
+    const float3 an = abs(is_ws ? geom_n : n_loc);
+    if (an.x >= an.y && an.x >= an.z) {
+      uv = (tri_co.zy * uv_scale) * tri_tiling + uv_bias;
+    }
+    else if (an.y >= an.z) {
+      uv = (tri_co.xz * uv_scale) * tri_tiling + uv_bias;
+    }
+    else {
+      uv = (tri_co.xy * uv_scale) * tri_tiling + uv_bias;
+    }
+  }
+  r_uv = uv;
+  r_fade = fade;
+  return true;
+}
+
+bool rt_decal_overlap_bit(const RTInstanceData &inst, int slot)
+{
+  if (slot >= 63) {
+    return true;
+  }
+  return (slot < 31) ? ((inst.decal_meta.z & (1u << uint(slot + 1))) != 0u) :
+                       ((inst.decal_meta.w & (1u << uint(slot - 31))) != 0u);
+}
+
+bool rt_decal_cutout_should_discard(const RTSceneBuffers &bufs,
+                                    const RTInstanceData &inst,
+                                    float3 P,
+                                    float3 geom_n)
+{
+  int slot = bufs.rt_decals[0].counts_head.y;
+  if (slot < 0) {
+    return false;
+  }
+  for (int iter = 0; iter < 128 && slot >= 0 && slot < 128; iter++) {
+    const RTDecalData d = bufs.rt_decals[slot];
+    const int next_slot = d.filter_links.z;
+    if (!rt_decal_overlap_bit(inst, slot)) {
+      slot = next_slot;
+      continue;
+    }
+    float2 uv;
+    float fade;
+    if (rt_decal_project_uv_fade(
+            d, inst.decal_meta.x, inst.decal_meta.y, P, geom_n, uv, fade))
+    {
+      const int flags0 = d.tex_ids1.w;
+      const bool use_custom = (flags0 & (1 << 3)) != 0 && (d.mask_flags.y & (1u << 1u)) != 0u &&
+                              d.tex_ids0.y >= 0;
+      float raw_a = 1.0f;
+      if (use_custom) {
+        raw_a = rt_decal_extract_channel(du_bindless_sample(d.tex_ids0.y, uv, 0.0f), d.tex_ids1.y);
+      }
+      else if (d.tex_ids0.x >= 0) {
+        raw_a = du_bindless_sample(d.tex_ids0.x, uv, 0.0f).a;
+      }
+      float active_a = clamp(raw_a * d.base_color.a * d.alpha_color_params.x, 0.0f, 1.0f);
+      const float sharpness = d.alpha_color_params.y;
+      if (sharpness > 1.0f) {
+        const float hw = 0.5f / sharpness;
+        active_a = smoothstep(clamp(0.5f - hw, 0.0f, 1.0f), clamp(0.5f + hw, 0.0f, 1.0f), active_a);
+      }
+      const float base_da = clamp(active_a * fade, 0.0f, 1.0f);
+      if (base_da > 1e-4f && base_da >= d.fade_clip.w) {
+        return true;
+      }
+    }
+    slot = next_slot;
+  }
+  return false;
+}
+
+struct RTHitSurface {
+  float3 P;
+  float3 N_shade;
+  float3 N_geom;
+  float3 albedo;
+  float roughness;
+  float metallic;
+  float3 emission;
+};
+
+/* 2-ALU linear view-space depth matching -view.point_screen_to_view(float3(uv, d_std)).z. */
+float fast_linear_z(const ViewMatrices &view, float d_std)
+{
+  float ndc_z = d_std * 2.0f - 1.0f;
+  float lin_z = view.is_perspective() ?
+                    (view.winmat[3][2] / min(ndc_z + view.winmat[2][2], -1e-6f)) :
+                    ((view.winmat[3][2] - ndc_z) / view.winmat[2][2]);
+  return max(lin_z, 1e-3f);
+}
+
+float2 oct_encode_f2(float3 n_in)
+{
+  float3 n = safe_normalize(n_in);
+  float l1 = abs(n.x) + abs(n.y) + abs(n.z);
+  float2 e = n.xy / max(l1, 1e-6f);
+  if (n.z < 0.0f) {
+    e = float2((1.0f - abs(e.y)) * (e.x >= 0.0f ? 1.0f : -1.0f),
+               (1.0f - abs(e.x)) * (e.y >= 0.0f ? 1.0f : -1.0f));
+  }
+  return clamp(e, float2(-1.0f), float2(1.0f));
+}
+
+uint pack_oct_snorm16_gpu(float3 n_in)
+{
+  float2 e = oct_encode_f2(n_in);
+  int ix = clamp(int(round(e.x * 32767.0f)), -32767, 32767);
+  int iy = clamp(int(round(e.y * 32767.0f)), -32767, 32767);
+  return (uint(ix) & 0xFFFFu) | ((uint(iy) & 0xFFFFu) << 16u);
+}
+
+float2 unpack_oct_snorm16(uint packed_val)
+{
+  int ix = int(packed_val & 0xFFFFu);
+  if (ix >= 32768) {
+    ix -= 65536;
+  }
+  int iy = int((packed_val >> 16u) & 0xFFFFu);
+  if (iy >= 32768) {
+    iy -= 65536;
+  }
+  return clamp(float2(float(ix), float(iy)) / 32767.0f, float2(-1.0f), float2(1.0f));
+}
+
+float3 oct_to_dir(float2 e)
+{
+  float3 n = float3(e.x, e.y, 1.0f - abs(e.x) - abs(e.y));
+  if (n.z < 0.0f) {
+    float tx = (1.0f - abs(n.y)) * (n.x >= 0.0f ? 1.0f : -1.0f);
+    float ty = (1.0f - abs(n.x)) * (n.y >= 0.0f ? 1.0f : -1.0f);
+    n.x = tx;
+    n.y = ty;
+  }
+  return safe_normalize(n);
+}
+
+float sample_channel(float4 c, int ch)
+{
+  if (ch == 1) {
+    return c.g;
+  }
+  if (ch == 2) {
+    return c.b;
+  }
+  if (ch == 3) {
+    return c.a;
+  }
+  return c.r;
+}
+
+float2 rt_apply_uv_mapping(float2 uv, float4 xform, float2 rot_cs, int map_type)
+{
+  if (map_type == 1) {
+    /* NODE_MAPPING_TYPE_TEXTURE: inverse transform (translate -> rotate^-1 -> scale^-1). */
+    float2 d = uv - xform.zw;
+    float2 r = float2(d.x * rot_cs.x + d.y * rot_cs.y, -d.x * rot_cs.y + d.y * rot_cs.x);
+    float2 s_abs = max(abs(xform.xy), float2(1e-4f));
+    float2 s_sgn = float2(xform.x >= 0.0f ? 1.0f : -1.0f, xform.y >= 0.0f ? 1.0f : -1.0f);
+    return (r / s_abs) * s_sgn;
+  }
+  float2 s = uv * xform.xy;
+  float2 r = float2(s.x * rot_cs.x - s.y * rot_cs.y, s.x * rot_cs.y + s.y * rot_cs.x);
+  return (map_type == 2) ? r : (r + xform.zw);
+}
+
+float3 rt_sample_probe_env(const LightprobeSphereRenderData &spheres,
+                           SphericalHarmonicL1<float4> vol_sh,
+                           float3 P,
+                           float3 dir,
+                           float perceptual_roughness)
+{
+  float3 safe_dir = safe_normalize(dir);
+  float3 radiance_sh = max(vol_sh.evaluate_lambert(safe_dir).rgb, float3(0.0f));
+  int probe_id = spheres.select_probe(P, 0.5f);
+  if (probe_id < 0 || probe_id >= SPHERE_PROBE_MAX) {
+    return any(isnan(radiance_sh)) || any(isinf(radiance_sh)) ? float3(0.0f) : radiance_sh;
+  }
+  SphereProbeData probe = spheres.lightprobe_sphere_buf[probe_id];
+  if (probe.atlas_coord.layer == -1.0f) {
+    return any(isnan(radiance_sh)) || any(isinf(radiance_sh)) ? float3(0.0f) : radiance_sh;
+  }
+  float fac = lightprobe::sphere::roughness_to_mix_fac(clamp(perceptual_roughness, 0.0f, 1.0f));
+  /* Black/dark world with no local SphereProbe -> fall back to baked Light Probe Volume SH. */
+  if (probe.influence_scale == 0.0f && probe.low_freq_light.ambient < 1e-3f) {
+    fac = 1.0f;
+  }
+  float3 radiance_cube = float3(0.0f);
+  if (fac < 1.0f) {
+    ReflectionProbeLowFreqLight shading_sh = lightprobe::sphere::extract_low_freq_lighting(vol_sh);
+    float norm_fac = lightprobe::sphere::normalization_factor(
+        safe_dir, shading_sh, probe.low_freq_light);
+    float3 L_par = lightprobe::sphere::parallax_eval(probe, P, safe_dir);
+    float lod = lightprobe::sphere::roughness_to_lod(clamp(perceptual_roughness, 0.0f, 0.7f));
+    radiance_cube = norm_fac * spheres.sample_probe(L_par, lod, probe.atlas_coord).rgb;
+  }
+  float3 col = mix(radiance_cube, radiance_sh, fac);
+  return any(isnan(col)) || any(isinf(col)) ? float3(0.0f) : max(col, float3(0.0f));
+}
+
+float3 rt_sample_world_sky(const LightprobeSphereRenderData &spheres,
+                           float3 P,
+                           float3 dir,
+                           float perceptual_roughness)
+{
+  int probe_id = spheres.select_probe(P, 0.5f);
+  if (probe_id < 0 || probe_id >= SPHERE_PROBE_MAX) {
+    return float3(0.0f);
+  }
+  SphereProbeData probe = spheres.lightprobe_sphere_buf[probe_id];
+  if (probe.atlas_coord.layer == -1.0f) {
+    return float3(0.0f);
+  }
+  float lod = lightprobe::sphere::roughness_to_lod(clamp(perceptual_roughness, 0.0f, 0.7f));
+  float3 col = spheres.sample_probe(safe_normalize(dir), lod, probe.atlas_coord).rgb;
+  return any(isnan(col)) || any(isinf(col)) ? float3(0.0f) : max(col, float3(0.0f));
+}
+
+RTHitSurface rt_fetch_hit_surface(const RTSceneBuffers &bufs,
+                                  int inst_id,
+                                  int prim_id,
+                                  float2 bary,
+                                  float3 ray_origin,
+                                  float3 ray_dir,
+                                  float hit_t,
+                                  float ray_cone_roughness)
+{
+  RTHitSurface s;
+  s.P = ray_origin + ray_dir * hit_t;
+  s.N_geom = -ray_dir;
+  s.N_shade = -ray_dir;
+  s.albedo = float3(0.5f);
+  s.roughness = 0.5f;
+  s.metallic = 0.0f;
+  s.emission = float3(0.0f);
+
+  const RTInstanceData inst = bufs.rt_instances[max(inst_id, 0)];
+  s.albedo = clamp(inst.fallback_albedo_roughness.rgb, float3(0.0f), float3(1.0f));
+  s.roughness = clamp(inst.fallback_albedo_roughness.a, 0.02f, 1.0f);
+  s.emission = max(inst.fallback_emission_metallic.rgb, float3(0.0f));
+  s.metallic = clamp(inst.fallback_emission_metallic.a, 0.0f, 1.0f);
+
+  const uint tri_offset = inst.offsets.x;
+  const uint tri_count = inst.offsets.y;
+  const uint mat_offset = inst.offsets.z;
+  const uint mat_count = inst.offsets.w;
+  bool mat_no_decals = false;
+
+  if (mat_count != 0u && tri_count > 0u && prim_id >= 0 && uint(prim_id) < tri_count) {
+    const RTTriangleData td = bufs.rt_triangles[tri_offset + uint(prim_id)];
+    const float w1 = bary.x;
+    const float w2 = bary.y;
+    const float w0 = max(1.0f - w1 - w2, 0.0f);
+
+    float3 n0 = oct_to_dir(unpack_oct_snorm16(td.packed_normals_mat.x));
+    float3 n1 = oct_to_dir(unpack_oct_snorm16(td.packed_normals_mat.y));
+    float3 n2 = oct_to_dir(unpack_oct_snorm16(td.packed_normals_mat.z));
+    float3 n_local = n0 * w0 + n1 * w1 + n2 * w2;
+    float3 ng_local = td.geom_normal_uv2.xyz;
+
+    float3x3 nmat = float3x3(
+        inst.normal_to_world[0].xyz, inst.normal_to_world[1].xyz, inst.normal_to_world[2].xyz);
+    s.N_geom = safe_normalize(nmat * ng_local);
+    s.N_shade = safe_normalize(nmat * n_local);
+    if (dot(s.N_shade, s.N_shade) < 1e-4f) {
+      s.N_shade = s.N_geom;
+    }
+
+    const uint mat_slot = min(td.packed_normals_mat.w, mat_count - 1u);
+    const RTMaterialData md = bufs.rt_materials[mat_offset + mat_slot];
+    mat_no_decals = (int(md.alpha_params.w + 0.5f) & 8) != 0;
+    s.albedo = clamp(md.albedo_roughness.rgb, float3(0.0f), float3(1.0f));
+    s.roughness = clamp(md.albedo_roughness.a, 0.02f, 1.0f);
+    s.emission = max(md.emission_metallic.rgb, float3(0.0f));
+    s.metallic = clamp(md.emission_metallic.a, 0.0f, 1.0f);
+
+    /* Ray-cone mip LOD prevents moire & aliasing on distant bindless textures. */
+    float cone_width = max(hit_t * (0.01f + ray_cone_roughness * 0.5f), 1e-4f);
+    float tex_lod = clamp(log2(cone_width * 256.0f), 0.0f, 7.0f);
+
+    float2 uv0 = unpackHalf2x16(td.packed_uv01_tangent.x);
+    float2 uv1 = unpackHalf2x16(td.packed_uv01_tangent.y);
+    float2 uv2 = unpackHalf2x16(floatBitsToUint(td.geom_normal_uv2.w));
+    float2 raw_uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+    const int map_types = int(md.normal_params.w + 0.5f);
+    float2 hit_uv = rt_apply_uv_mapping(
+        raw_uv, md.uv_transform, md.uv_rot_base_nrm.xy, map_types & 3);
+    float2 nrm_uv = rt_apply_uv_mapping(
+        raw_uv, md.uv_transform_nrm, md.uv_rot_base_nrm.zw, (map_types >> 2) & 3);
+
+    const int packed_flags = int(md.normal_params.z + 0.5f);
+    const int rough_chan = packed_flags & 3;
+    const bool rough_invert = (packed_flags & 4) != 0;
+    const int met_chan = (packed_flags >> 3) & 3;
+
+    if (md.tex_ids.x >= 0) {
+      float4 tex_c = du_bindless_sample(md.tex_ids.x, hit_uv, tex_lod);
+      s.albedo = clamp(tex_c.rgb * md.albedo_roughness.rgb, float3(0.0f), float3(1.0f));
+    }
+    if (md.tex_ids.y >= 0) {
+      float rv = sample_channel(du_bindless_sample(md.tex_ids.y, hit_uv, tex_lod), rough_chan);
+      if (rough_invert) {
+        rv = 1.0f - rv;
+      }
+      s.roughness = clamp(rv, 0.02f, 1.0f);
+    }
+    if (md.tex_ids.z >= 0) {
+      float mv = sample_channel(du_bindless_sample(md.tex_ids.z, hit_uv, tex_lod), met_chan);
+      s.metallic = clamp(mv, 0.0f, 1.0f);
+    }
+    if (md.tex_ids.w >= 0) {
+      float4 ec = du_bindless_sample(md.tex_ids.w, hit_uv, tex_lod);
+      s.emission = max(ec.rgb * md.emission_metallic.rgb, float3(0.0f));
+    }
+    if (md.uv_rot_alpha.z >= -0.5f) {
+      const int em_str_tex_id = int(md.uv_rot_alpha.z + 0.5f);
+      const int em_sf = int(md.uv_rot_alpha.w + 0.5f);
+      float4 es = du_bindless_sample(em_str_tex_id, hit_uv, tex_lod);
+      float em_mask = ((em_sf & 8) != 0) ? dot(es.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
+                                           sample_channel(es, em_sf & 3);
+      if ((em_sf & 4) != 0) {
+        em_mask = 1.0f - em_mask;
+      }
+      s.emission *= max(em_mask, 0.0f);
+    }
+
+    const int norm_tex_id = int(md.normal_params.x);
+    if (norm_tex_id >= 0 && ray_cone_roughness < 0.35f) {
+      float3 t_local = oct_to_dir(unpack_oct_snorm16(td.packed_uv01_tangent.z));
+      float3 T_ws = safe_normalize(nmat * t_local);
+      T_ws = safe_normalize(T_ws - s.N_shade * dot(s.N_shade, T_ws));
+      float t_sign = (td.packed_uv01_tangent.w != 0u) ? 1.0f : -1.0f;
+      float3 B_ws = cross(s.N_shade, T_ws) * t_sign;
+      float3 ts_n = du_bindless_sample(norm_tex_id, nrm_uv, tex_lod).xyz * 2.0f - 1.0f;
+      float strength = clamp(md.normal_params.y, 0.0f, 10.0f);
+      ts_n.xy *= strength;
+      s.N_shade = safe_normalize(T_ws * ts_n.x + B_ws * ts_n.y + s.N_shade * max(ts_n.z, 0.01f));
+    }
+  }
+
+  /* Two-sided normal flip so single-sided planes always shade facing the ray. */
+  if (dot(s.N_geom, -ray_dir) < 0.0f) {
+    s.N_geom = -s.N_geom;
+    s.N_shade = -s.N_shade;
+  }
+  if (dot(s.N_shade, s.N_geom) < 0.0f) {
+    s.N_shade = s.N_geom;
+  }
+
+  /* Apply projected non-cutout Decal Projectors in draw order so decals appear in RT
+   * reflections and contribute color/emission to RTGI bounces! */
+  const int decal_count = bufs.rt_decals[0].counts_head.x;
+  const bool hit_receives_decals = ((inst.decal_meta.z & 1u) != 0u) && !mat_no_decals;
+  if (hit_receives_decals && decal_count > 0) {
+    float cone_width = max(hit_t * (0.01f + ray_cone_roughness * 0.5f), 1e-4f);
+    float d_lod = clamp(log2(cone_width * 256.0f), 0.0f, 6.0f);
+    const int loop_n = min(decal_count, 128);
+    for (int di = 0; di < loop_n; di++) {
+      if (!rt_decal_overlap_bit(inst, di)) {
+        continue;
+      }
+      const RTDecalData d = bufs.rt_decals[di];
+      const int flags0 = d.tex_ids1.w;
+      /* Skip alpha-clip-only cutouts during surface shading (already clipped at traversal). */
+      if ((flags0 & (1 << 17)) != 0) {
+        continue;
+      }
+      float2 uv;
+      float fade;
+      if (!rt_decal_project_uv_fade(
+              d, inst.decal_meta.x, inst.decal_meta.y, s.P, s.N_geom, uv, fade))
+      {
+        continue;
+      }
+      const bool use_custom_a = (flags0 & (1 << 3)) != 0 &&
+                                (d.mask_flags.y & (1u << 1u)) != 0u && d.tex_ids0.y >= 0;
+      float4 base_samp = (d.tex_ids0.x >= 0) ? du_bindless_sample(d.tex_ids0.x, uv, d_lod) :
+                                               float4(1.0f);
+      float raw_a = use_custom_a ?
+                        rt_decal_extract_channel(
+                            du_bindless_sample(d.tex_ids0.y, uv, d_lod), d.tex_ids1.y) :
+                        ((d.tex_ids0.x >= 0) ? base_samp.a : 1.0f);
+      float active_a = clamp(raw_a * d.base_color.a * d.alpha_color_params.x, 0.0f, 1.0f);
+      const float sharpness = d.alpha_color_params.y;
+      if (sharpness > 1.0f) {
+        const float hw = 0.5f / sharpness;
+        active_a = smoothstep(clamp(0.5f - hw, 0.0f, 1.0f), clamp(0.5f + hw, 0.0f, 1.0f), active_a);
+      }
+      const float base_da = clamp(active_a * fade, 0.0f, 1.0f);
+      if (base_da <= 1e-4f) {
+        continue;
+      }
+      const uint affects = d.mask_flags.x;
+      if ((affects & (1u << 0u)) != 0u) {
+        float3 col = base_samp.rgb * d.base_color.rgb;
+        const float gamma = max(d.emission_color.w, 1e-3f);
+        if (abs(gamma - 1.0f) > 1e-3f) {
+          col = pow(max(col, float3(0.0f)), float3(gamma));
+        }
+        const float sat = intBitsToFloat(d.counts_head.z);
+        if (abs(sat - 1.0f) > 1e-3f) {
+          float luma = dot(col, float3(0.2126729f, 0.7151522f, 0.0721750f));
+          col = max(mix(float3(luma), col, sat), float3(0.0f));
+        }
+        float3 blended = rt_decal_blend_color(
+            s.albedo, col, d.tex_ids1.z, clamp(d.alpha_color_params.z, 0.0f, 1.0f));
+        s.albedo = clamp(
+            mix(s.albedo, blended, clamp(base_da * d.alpha_color_params.w, 0.0f, 1.0f)),
+            float3(0.0f),
+            float3(1.0f));
+      }
+      float4 norm_samp = float4(0.5f, 0.5f, 1.0f, 1.0f);
+      const bool has_norm_tex = (d.tex_ids0.z >= 0);
+      if (has_norm_tex && ((affects & (1u << 1u)) != 0u || (flags0 & (1 << 13)) != 0)) {
+        norm_samp = du_bindless_sample(d.tex_ids0.z, uv, d_lod);
+      }
+      if ((affects & (1u << 1u)) != 0u && has_norm_tex && ray_cone_roughness < 0.35f) {
+        float3 n_ts = norm_samp.xyz * 2.0f - 1.0f;
+        if ((flags0 & (1 << 4)) != 0) {
+          if (norm_samp.b < 0.1f && norm_samp.a > 0.01f && norm_samp.a < 0.99f) {
+            float nx = norm_samp.a * 2.0f - 1.0f;
+            float ny = norm_samp.g * 2.0f - 1.0f;
+            n_ts = float3(nx, ny, sqrt(max(0.0f, 1.0f - nx * nx - ny * ny)));
+          }
+          else if (norm_samp.b > 0.98f || norm_samp.b < 0.02f) {
+            float nx = norm_samp.r * 2.0f - 1.0f;
+            float ny = norm_samp.g * 2.0f - 1.0f;
+            n_ts = float3(nx, ny, sqrt(max(0.0f, 1.0f - nx * nx - ny * ny)));
+          }
+        }
+        if ((flags0 & (1 << 5)) != 0) {
+          n_ts.y = -n_ts.y;
+        }
+        n_ts = safe_normalize(n_ts);
+        float3 dT = safe_normalize(d.normal_to_world[0].xyz);
+        dT = safe_normalize(dT - s.N_shade * dot(s.N_shade, dT));
+        float3 dB = safe_normalize(cross(s.N_shade, dT));
+        float3 n_ws = safe_normalize(dT * n_ts.x + dB * n_ts.y + s.N_shade * max(n_ts.z, 0.01f));
+        s.N_shade = safe_normalize(
+            mix(s.N_shade, n_ws, clamp(base_da * d.pbr_params.w, 0.0f, 1.0f)));
+      }
+      if ((affects & (1u << 2u)) != 0u) {
+        float rough_val = d.pbr_params.x;
+        float met_val = d.pbr_params.y;
+        if (d.tex_ids0.w >= 0) {
+          float4 ms = du_bindless_sample(d.tex_ids0.w, uv, d_lod);
+          rough_val = mix(d.remap_params.x, d.remap_params.y, ms.g);
+          met_val = mix(d.remap_params.z, d.remap_params.w, ms.r);
+        }
+        else if ((flags0 & (1 << 13)) != 0 && has_norm_tex) {
+          rough_val = mix(d.remap_params.x, d.remap_params.y, norm_samp.a);
+        }
+        if ((flags0 & (1 << 14)) != 0) {
+          rough_val = 1.0f - rough_val;
+        }
+        float mask_w = clamp(base_da * d.pbr_params.z, 0.0f, 1.0f);
+        s.roughness = clamp(mix(s.roughness, rough_val, mask_w), 0.02f, 1.0f);
+        s.metallic = clamp(mix(s.metallic, met_val, mask_w), 0.0f, 1.0f);
+      }
+      if ((affects & (1u << 3u)) != 0u) {
+        float3 em_tex = (d.tex_ids1.x >= 0) ? du_bindless_sample(d.tex_ids1.x, uv, d_lod).rgb :
+                                              float3(1.0f);
+        s.emission += max(em_tex * d.emission_color.rgb, float3(0.0f)) * base_da;
+      }
+    }
+  }
+  return s;
+}
+
+void rt_eval_ggx_split(float3 N,
+                       float3 V,
+                       float3 L,
+                       float3 albedo,
+                       float rough,
+                       float metallic,
+                       float3 &r_diff,
+                       float3 &r_spec)
+{
+  r_diff = float3(0.0f);
+  r_spec = float3(0.0f);
+  float NdotL = max(dot(N, L), 0.0f);
+  float NdotV = max(dot(N, V), 1e-4f);
+  if (NdotL <= 0.0f) {
+    return;
+  }
+  float3 H = safe_normalize(V + L);
+  float NdotH = max(dot(N, H), 0.0f);
+  float VdotH = max(dot(V, H), 0.0f);
+
+  float a = max(rough * rough, 0.002f);
+  float a2 = a * a;
+  float denom = NdotH * NdotH * (a2 - 1.0f) + 1.0f;
+  float D = a2 / max(3.14159265f * denom * denom, 1e-6f);
+
+  float k = (rough + 1.0f);
+  k = (k * k) * 0.125f;
+  float G_v = NdotV / (NdotV * (1.0f - k) + k);
+  float G_l = NdotL / (NdotL * (1.0f - k) + k);
+  float G = G_v * G_l;
+
+  float3 F0 = mix(float3(0.04f), albedo, metallic);
+  float3 F = F0 + (float3(1.0f) - F0) * pow(clamp(1.0f - VdotH, 0.0f, 1.0f), 5.0f);
+
+  r_spec = ((D * G * F) / max(4.0f * NdotV * NdotL, 1e-4f)) * NdotL;
+  float3 kD = (float3(1.0f) - F) * (1.0f - metallic);
+  r_diff = (kD * albedo * (1.0f / 3.14159265f)) * NdotL;
+}
+
+/* Candidate alpha-cutout test for non-opaque rayQuery traversal (foliage/hair/cards + Decal
+ * Projector Alpha Clip cutouts). */
+bool rt_candidate_alpha_pass(const RTSceneBuffers &bufs,
+                             int inst_id,
+                             int prim_id,
+                             float2 bary,
+                             float3 ray_origin,
+                             float3 ray_dir,
+                             float cand_t)
+{
+  const RTInstanceData inst = bufs.rt_instances[max(inst_id, 0)];
+  const uint tri_offset = inst.offsets.x;
+  const uint tri_count = inst.offsets.y;
+  const uint mat_offset = inst.offsets.z;
+  const uint mat_count = inst.offsets.w;
+  if (mat_count == 0u || tri_count == 0u || prim_id < 0 || uint(prim_id) >= tri_count) {
+    return true;
+  }
+  const RTTriangleData td = bufs.rt_triangles[tri_offset + uint(prim_id)];
+  const uint mat_slot = min(td.packed_normals_mat.w, mat_count - 1u);
+  const RTMaterialData md = bufs.rt_materials[mat_offset + mat_slot];
+  const int aflags = int(md.alpha_params.w + 0.5f);
+  const int alpha_tex_id = int(md.alpha_params.x);
+  if (alpha_tex_id < 0) {
+    if (md.alpha_params.z < md.alpha_params.y) {
+      return false;
+    }
+  }
+  else {
+    const float w1 = bary.x;
+    const float w2 = bary.y;
+    const float w0 = max(1.0f - w1 - w2, 0.0f);
+    float2 uv0 = unpackHalf2x16(td.packed_uv01_tangent.x);
+    float2 uv1 = unpackHalf2x16(td.packed_uv01_tangent.y);
+    float2 uv2 = unpackHalf2x16(floatBitsToUint(td.geom_normal_uv2.w));
+    float2 raw_uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+    const int map_types = int(md.normal_params.w + 0.5f);
+    float2 hit_uv = rt_apply_uv_mapping(
+        raw_uv, md.uv_transform_alpha, md.uv_rot_alpha.xy, (map_types >> 4) & 3);
+    float a = sample_channel(du_bindless_sample(alpha_tex_id, hit_uv, 0.0f), aflags & 3);
+    if ((aflags & 4) != 0) {
+      a = 1.0f - a;
+    }
+    if (a < md.alpha_params.y) {
+      return false;
+    }
+  }
+  /* Evaluate active Decal Projector Alpha Clip cutouts (skip if material disables decals). */
+  if (bufs.rt_decals[0].counts_head.y >= 0 && (inst.decal_meta.z & 1u) != 0u && (aflags & 8) == 0) {
+    const float3 P_hit = ray_origin + ray_dir * cand_t;
+    float3x3 nmat = float3x3(
+        inst.normal_to_world[0].xyz, inst.normal_to_world[1].xyz, inst.normal_to_world[2].xyz);
+    float3 N_geom = safe_normalize(nmat * td.geom_normal_uv2.xyz);
+    if (dot(N_geom, -ray_dir) < 0.0f) {
+      N_geom = -N_geom;
+    }
+    if (rt_decal_cutout_should_discard(bufs, inst, P_hit, N_geom)) {
+      return false;
+    }
+  }
+  return true;
+}
+
+void rt_eval_single_light_split(const accelerationStructure tlas,
+                                const RTSceneBuffers &rt_bufs,
+                                const LightData &l,
+                                const bool is_sun,
+                                const RTHitSurface &surf,
+                                float3 P_orig,
+                                float3 V_to_cam,
+                                float bias,
+                                float max_dist,
+                                float3 &r_diff_lit,
+                                float3 &r_spec_lit)
+{
+  r_diff_lit = float3(0.0f);
+  r_spec_lit = float3(0.0f);
+  const bool is_area = !is_sun && is_area_light(l.type);
+  const LightVector lv = is_area ? LightVector::get_shape_closest(l, false, surf.P) :
+                                   LightVector::get(l, is_sun, surf.P);
+  if (dot(surf.N_geom, lv.L) <= 0.0f || dot(surf.N_shade, lv.L) <= 0.0f) {
+    return;
+  }
+
+  /* Use point_power (exact irradiance/intensity) * light_point_light (1/d^2 + area cos)
+   * instead of LTC shape_power (~18,000x for SUN). */
+  float base_atten = light_attenuation_surface(l, is_sun, lv) *
+                     light_point_light(l, is_sun, lv) * l.point_power;
+  float diff_atten = base_atten * l.power_factor.x;
+  float spec_atten = base_atten * l.power_factor.y;
+  if (max(diff_atten, spec_atten) < 1e-5f) {
+    return;
+  }
+
+  float3 diff_brdf;
+  float3 spec_brdf;
+  rt_eval_ggx_split(
+      surf.N_shade, V_to_cam, lv.L, surf.albedo, surf.roughness, surf.metallic, diff_brdf, spec_brdf);
+  const float3 cand_diff = l.color * (diff_brdf * diff_atten);
+  const float3 cand_spec = l.color * (spec_brdf * spec_atten);
+  if (max(max(cand_diff.x, cand_diff.y), cand_diff.z) < 1e-5f &&
+      max(max(cand_spec.x, cand_spec.y), cand_spec.z) < 1e-5f)
+  {
+    return;
+  }
+
+#ifdef GPU_EXT_RAY_QUERY
+  if (l.tilemap_index != LIGHT_NO_SHADOW) {
+    const uint shadow_flags = gpu_RayFlagsTerminateOnFirstHit;
+    float t_max = is_sun ? max_dist : max(lv.dist - bias * 2.0f, bias);
+    rayQuery sq;
+    rayQueryInitialize(sq, tlas, shadow_flags, 1u, P_orig, bias * 0.25f, lv.L, t_max);
+    int alpha_skips = 0;
+    while (rayQueryProceed(sq)) {
+      if (rayQueryGetIntersectionType(sq, false) == gpu_RayQueryCandidateIntersectionTriangle) {
+        if (rt_candidate_alpha_pass(rt_bufs,
+                                    rayQueryGetIntersectionInstanceId(sq, false),
+                                    rayQueryGetIntersectionPrimitiveIndex(sq, false),
+                                    rayQueryGetIntersectionBarycentrics(sq, false),
+                                    P_orig,
+                                    lv.L,
+                                    rayQueryGetIntersectionT(sq, false)))
+        {
+          rayQueryConfirmIntersection(sq);
+          rayQueryTerminate(sq);
+          break;
+        }
+        if (++alpha_skips >= 32) {
+          break;
+        }
+      }
+    }
+    if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
+      return;
+    }
+  }
+#endif
+
+  r_diff_lit = cand_diff;
+  r_spec_lit = cand_spec;
+}
+
+void rt_eval_emissive_tri_direct(const accelerationStructure tlas,
+                                 const RTSceneBuffers &rt_bufs,
+                                 const RTEmissiveTriBuffer &et_buf,
+                                 int em_count,
+                                 int em_samples,
+                                 const RTHitSurface &surf,
+                                 float3 P_orig,
+                                 float3 V_to_cam,
+                                 float eff_bias,
+                                 float max_dist,
+                                 float em_scale,
+                                 float clamp_val,
+                                 uint ray_flags,
+                                 bool eval_diff,
+                                 bool eval_spec,
+                                 int2 rng_tc,
+                                 int rng_seed,
+                                 float3 &r_diff,
+                                 float3 &r_spec)
+{
+  r_diff = float3(0.0f);
+  r_spec = float3(0.0f);
+  if (em_count <= 0 || em_scale <= 0.0f || (!eval_diff && !eval_spec)) {
+    return;
+  }
+  const int num_samples = clamp(em_samples, 1, 4);
+  const float t_min = eff_bias * 0.25f;
+  const uint shadow_flags = ray_flags | gpu_RayFlagsTerminateOnFirstHit;
+  float3 diff_acc = float3(0.0f);
+  float3 spec_acc = float3(0.0f);
+
+  for (int s = 0; s < num_samples; s++) {
+    float2 u_sel = rt_hash2_pcg(rng_tc, rng_seed + s * 53 + 19);
+    float2 u_tri = rt_hash2_pcg(rng_tc, rng_seed + s * 67 + 37);
+    int idx = rt_pick_emissive_tri(et_buf, em_count, u_sel.x);
+    const RTEmissiveTriData tri = et_buf.rt_emissive_tris[idx];
+    float su = sqrt(clamp(u_tri.x, 0.0f, 1.0f));
+    float b1 = 1.0f - su;
+    float b2 = u_tri.y * su;
+
+    float3 Lp = tri.v0_area.xyz + tri.e1_cdf.xyz * b1 + tri.e2_weight.xyz * b2;
+    float3 to_l = Lp - P_orig;
+    float dist = length(to_l);
+    if (dist <= eff_bias * 4.0f || dist > max_dist) {
+      continue;
+    }
+    float3 L = to_l / dist;
+    if (dot(surf.N_geom, L) <= 1e-4f) {
+      continue;
+    }
+    float3 tri_n = safe_normalize(cross(tri.e1_cdf.xyz, tri.e2_weight.xyz));
+    bool single_sided = (tri.uv_flags.w & RT_EMISSIVE_FLAG_SINGLE_SIDED) != 0u;
+    float cos_light = single_sided ? dot(tri_n, -L) : abs(dot(tri_n, -L));
+    if (cos_light <= 1e-3f) {
+      continue;
+    }
+
+    float3 em_rgb = max(tri.emission_tex.rgb, float3(0.0f));
+    const uint em_str_enc = (tri.uv_flags.w >> 8u) & 0xFFFFu;
+    if (tri.emission_tex.w >= -0.5f || em_str_enc != 0u) {
+      float2 uv0 = unpackHalf2x16(tri.uv_flags.x);
+      float2 uv1 = unpackHalf2x16(tri.uv_flags.y);
+      float2 uv2 = unpackHalf2x16(tri.uv_flags.z);
+      float2 tri_uv = uv0 * (1.0f - b1 - b2) + uv1 * b1 + uv2 * b2;
+      if (tri.emission_tex.w >= -0.5f) {
+        int em_tex_id = int(tri.emission_tex.w + 0.5f);
+        em_rgb *= max(du_bindless_sample(em_tex_id, tri_uv, 0.0f).rgb, float3(0.0f));
+      }
+      if (em_str_enc != 0u) {
+        int em_str_tex_id = int(em_str_enc) - 1;
+        uint em_sf = (tri.uv_flags.w >> 1u) & 15u;
+        float4 es = du_bindless_sample(em_str_tex_id, tri_uv, 0.0f);
+        float em_mask;
+        if ((em_sf & 8u) != 0u) {
+          em_mask = dot(es.rgb, float3(0.2126f, 0.7152f, 0.0722f));
+        }
+        else {
+          uint ch = em_sf & 3u;
+          em_mask = (ch == 0u) ? es.r : ((ch == 1u) ? es.g : ((ch == 2u) ? es.b : es.a));
+        }
+        if ((em_sf & 4u) != 0u) {
+          em_mask = 1.0f - em_mask;
+        }
+        em_rgb *= max(em_mask, 0.0f);
+      }
+    }
+    if (max(max(em_rgb.r, em_rgb.g), em_rgb.b) <= 1e-5f) {
+      continue;
+    }
+
+#ifdef GPU_EXT_RAY_QUERY
+    float t_max = max(dist - max(eff_bias * 2.5f, dist * 0.004f), t_min);
+    if (t_max > t_min) {
+      rayQuery sq;
+      rayQueryInitialize(sq, tlas, shadow_flags, 1u, P_orig, t_min, L, t_max);
+      int alpha_skips = 0;
+      while (rayQueryProceed(sq)) {
+        if (rayQueryGetIntersectionType(sq, false) == gpu_RayQueryCandidateIntersectionTriangle) {
+          if (rt_candidate_alpha_pass(rt_bufs,
+                                      rayQueryGetIntersectionInstanceId(sq, false),
+                                      rayQueryGetIntersectionPrimitiveIndex(sq, false),
+                                      rayQueryGetIntersectionBarycentrics(sq, false),
+                                      P_orig,
+                                      L,
+                                      rayQueryGetIntersectionT(sq, false)))
+          {
+            rayQueryConfirmIntersection(sq);
+            rayQueryTerminate(sq);
+            break;
+          }
+          if (++alpha_skips >= 32) {
+            break;
+          }
+        }
+      }
+      if (rayQueryGetIntersectionType(sq, true) != gpu_RayQueryCommittedIntersectionNone) {
+        continue;
+      }
+    }
+#endif
+
+    float geom = cos_light / max(dist * dist, 0.01f);
+    float3 rad = em_rgb * (em_scale * geom);
+    float pdf_area = max(tri.e2_weight.w, 1e-7f) / max(tri.v0_area.w, 1e-6f);
+    float inv_pdf = 1.0f / pdf_area;
+
+    if (eval_diff) {
+      float3 cd = rad * (max(dot(surf.N_shade, L), 0.0f) * (1.0f / 3.14159265f)) * inv_pdf;
+      float md = max(max(cd.r, cd.g), cd.b);
+      if (!any(isnan(cd)) && !any(isinf(cd))) {
+        if (clamp_val > 0.0f && md > clamp_val) {
+          cd *= clamp_val / md;
+        }
+        diff_acc += max(cd, float3(0.0f));
+      }
+    }
+    if (eval_spec) {
+      float3 cs = rad *
+                  rt_ggx_emissive_spec(surf.N_shade,
+                                       V_to_cam,
+                                       L,
+                                       surf.roughness,
+                                       tri.v0_area.w,
+                                       cos_light,
+                                       dist) *
+                  inv_pdf;
+      float ms = max(max(cs.r, cs.g), cs.b);
+      if (!any(isnan(cs)) && !any(isinf(cs))) {
+        if (clamp_val > 0.0f && ms > clamp_val) {
+          cs *= clamp_val / ms;
+        }
+        spec_acc += max(cs, float3(0.0f));
+      }
+    }
+  }
+
+  float inv_n = 1.0f / float(num_samples);
+  r_diff = diff_acc * inv_n;
+  r_spec = spec_acc * inv_n;
+}
+
+float3 rt_eval_hit_lights_ext(const accelerationStructure tlas,
+                              const RTSceneBuffers &rt_bufs,
+                              const LightRenderData &lights,
+                              const LightprobeSphereRenderData &spheres,
+                              const LightprobeVolumeRenderData &volumes,
+                              const RTHitSurface &surf,
+                              float3 V_to_cam,
+                              float bias,
+                              float max_dist,
+                              float gi_clamp,
+                              float ambient_dimmer,
+                              bool include_metallic_bounce,
+                              bool include_sky_specular,
+                              float ao_vis,
+                              float ao_direct_str,
+                              float ao_spec_str,
+                              bool has_gi_override,
+                              float3 gi_override_rad,
+                              bool has_rtdi_diff,
+                              float3 rtdi_diff_rad,
+                              float direct_scale,
+                              float3 extra_direct_diff,
+                              float3 extra_direct_spec)
+{
+  /* Strictly unexposed linear physical radiance. */
+  float3 bounce_lit = float3(0.0f);
+  const float3 P_orig = surf.P + surf.N_geom * bias;
+
+  const float ao_v = clamp(ao_vis, 0.0f, 1.0f);
+  const float3 safe_alb = clamp(surf.albedo, float3(0.0f), float3(1.0f));
+  float3 ao_a = 2.0404f * safe_alb - 0.3324f;
+  float3 ao_b = -4.7951f * safe_alb + 0.6417f;
+  float3 ao_c = 2.7552f * safe_alb + 0.6903f;
+  float3 diff_ao = max(float3(ao_v), ((ao_v * ao_a + ao_b) * ao_v + ao_c) * ao_v);
+
+  /* 1. Ambient / RTGI irradiance (falls back to baked Light Probe Volume SH when RTGI absent). */
+  const float amb_scale = max(ambient_dimmer, 0.0f);
+  const bool need_vol_sh = (amb_scale > 1e-5f) && (!has_gi_override || include_sky_specular);
+  SphericalHarmonicL1<float4> hit_vol_sh;
+  if (need_vol_sh) {
+    hit_vol_sh = volumes.sample_probe_no_dithered(surf.P, V_to_cam, surf.N_geom);
+    if (gi_clamp > 0.0f) {
+      hit_vol_sh = spherical_harmonics::clamp_energy(hit_vol_sh, gi_clamp);
+    }
+  }
+  float3 diff_amb = has_gi_override ? gi_override_rad :
+                                      (need_vol_sh ?
+                                           (max(hit_vol_sh.evaluate_lambert(surf.N_shade).rgb,
+                                                float3(0.0f)) *
+                                            amb_scale) :
+                                           float3(0.0f));
+  diff_amb = (any(isnan(diff_amb)) || any(isinf(diff_amb))) ? float3(0.0f) : (diff_amb * diff_ao);
+
+  float3 diff_k = float3(1.0f - surf.metallic);
+  float3 F_hit = mix(float3(0.04f), surf.albedo, surf.metallic);
+  if (include_sky_specular) {
+    /* Roughness-attenuated Schlick Fresnel environment reflection on final bounce so reflected
+     * metals (chrome spheres/guns/trim) and glossy surfaces do not collapse into dark matte grey. */
+    float NdotV_hit = clamp(dot(surf.N_shade, V_to_cam), 0.0f, 1.0f);
+    float3 F0_hit = mix(float3(0.04f), surf.albedo, surf.metallic);
+    F_hit = F0_hit + (max(float3(1.0f - surf.roughness), F0_hit) - F0_hit) *
+                         pow(1.0f - NdotV_hit, 5.0f);
+    if (amb_scale > 1e-5f) {
+      float3 R_hit = reflect(-V_to_cam, surf.N_shade);
+      float3 sky_spec = rt_sample_probe_env(spheres, hit_vol_sh, surf.P, R_hit, surf.roughness) *
+                        amb_scale;
+      if (ao_spec_str > 0.0f) {
+        float spec_ao = clamp(
+            pow(max(NdotV_hit + ao_v, 0.0f), exp2(-16.0f * surf.roughness - 1.0f)) - 1.0f + ao_v,
+            0.0f,
+            1.0f);
+        sky_spec *= mix(1.0f, spec_ao, ao_spec_str);
+      }
+      bounce_lit += sky_spec * F_hit;
+    }
+    diff_k = (float3(1.0f) - F_hit) * (1.0f - surf.metallic);
+  }
+  float3 eff_diff_albedo = surf.albedo * diff_k;
+  if (include_metallic_bounce && !include_sky_specular) {
+    /* HDRP metallic bounce interaction: rough/colored metals contribute tinted indirect energy. */
+    eff_diff_albedo += surf.albedo * surf.metallic * mix(0.35f, 1.0f, surf.roughness) * 0.5f;
+  }
+  bounce_lit += diff_amb * eff_diff_albedo;
+
+  const float3 direct_ao_fac = mix(float3(1.0f), diff_ao, clamp(ao_direct_str, 0.0f, 1.0f));
+  const float dir_s = max(direct_scale, 0.0f);
+
+  /* Reuse screen-space RTDI diffuse irradiance when available; otherwise add extra emissive
+   * triangle direct lighting traced for this hit. */
+  if (has_rtdi_diff) {
+    bounce_lit += max(rtdi_diff_rad, float3(0.0f)) * eff_diff_albedo * direct_ao_fac;
+  }
+  else {
+    bounce_lit += max(extra_direct_diff, float3(0.0f)) * eff_diff_albedo * direct_ao_fac;
+  }
+  if (include_sky_specular) {
+    bounce_lit += max(extra_direct_spec, float3(0.0f)) * F_hit;
+  }
+
+  /* 2. Evaluate ALL directional SUN lights first so >=64 local lights never drop the sun! */
+  const LightCullingData &cull = lights.light_cull_buf;
+  for (uint i = cull.local_lights_len; i < cull.items_count; i++) {
+    float3 ld, ls;
+    rt_eval_single_light_split(
+        tlas, rt_bufs, lights.light_buf[i], true, surf, P_orig, V_to_cam, bias, max_dist, ld, ls);
+    /* Suppress mirror-angle specular fireflies on diffuse GI hits while keeping full specular for
+     * RTR reflection hits (include_sky_specular == true). */
+    float3 ls_eff = include_sky_specular ? ls : min(ls, ld * 0.5f + float3(0.25f));
+    bounce_lit += has_rtdi_diff ? (ls_eff * dir_s) : ((ld * direct_ao_fac + ls_eff) * dir_s);
+  }
+
+  /* 3. Evaluate local lights (capped at 64 for bounded RT hit-shading cost). */
+  const uint local_count = min(cull.local_lights_len, 64u);
+  for (uint i = 0u; i < local_count; i++) {
+    float3 ld, ls;
+    rt_eval_single_light_split(
+        tlas, rt_bufs, lights.light_buf[i], false, surf, P_orig, V_to_cam, bias, max_dist, ld, ls);
+    float3 ls_eff = include_sky_specular ? ls : min(ls, ld * 0.5f + float3(0.25f));
+    bounce_lit += has_rtdi_diff ? (ls_eff * dir_s) : ((ld * direct_ao_fac + ls_eff) * dir_s);
+  }
+
+  /* Clamp bounce fireflies ONLY so emissive shader Strength scales linearly without hitting
+   * gi_clamp (keep a high NaN/Inf safety ceiling for emission). */
+  float max_b = max(max(bounce_lit.r, bounce_lit.g), bounce_lit.b);
+  if (max_b > gi_clamp && gi_clamp > 0.0f) {
+    bounce_lit *= gi_clamp / max_b;
+  }
+  float3 em = (any(isnan(surf.emission)) || any(isinf(surf.emission))) ?
+                  float3(0.0f) :
+                  max(surf.emission, float3(0.0f));
+  const float em_cap = max(gi_clamp * 32.0f, 1000.0f);
+  float max_e = max(max(em.r, em.g), em.b);
+  if (max_e > em_cap) {
+    em *= em_cap / max_e;
+  }
+  float3 total = bounce_lit + em;
+  return any(isnan(total)) || any(isinf(total)) ? float3(0.0f) : max(total, float3(0.0f));
+}
+
+float3 rt_eval_hit_lights(const accelerationStructure tlas,
+                          const RTSceneBuffers &rt_bufs,
+                          const LightRenderData &lights,
+                          const LightprobeSphereRenderData &spheres,
+                          const LightprobeVolumeRenderData &volumes,
+                          const RTHitSurface &surf,
+                          float3 V_to_cam,
+                          float bias,
+                          float max_dist,
+                          float gi_clamp,
+                          float ambient_dimmer,
+                          bool include_metallic_bounce,
+                          bool include_sky_specular)
+{
+  return rt_eval_hit_lights_ext(tlas,
+                                rt_bufs,
+                                lights,
+                                spheres,
+                                volumes,
+                                surf,
+                                V_to_cam,
+                                bias,
+                                max_dist,
+                                gi_clamp,
+                                ambient_dimmer,
+                                include_metallic_bounce,
+                                include_sky_specular,
+                                1.0f,
+                                0.0f,
+                                0.0f,
+                                false,
+                                float3(0.0f),
+                                false,
+                                float3(0.0f),
+                                1.0f,
+                                float3(0.0f),
+                                float3(0.0f));
+}
+
+/* Exact ray-vs-light intersection for glossy/mirror RTR primary rays so analytic LTC glare
+ * never leaks through closer occluders (e.g., characters standing under an AREA light). */
+bool rt_intersect_lights(const LightRenderData &lights,
+                         float3 orig,
+                         float3 dir,
+                         bool hit_geom,
+                         float geom_hit_t,
+                         float &r_light_t,
+                         float3 &r_light_rad)
+{
+  const LightCullingData &cull = lights.light_cull_buf;
+  float best_t = hit_geom ? geom_hit_t : 1e30f;
+  bool found = false;
+  float3 best_rad = float3(0.0f);
+
+  /* 1. Local lights (AREA rect/ellipse, POINT/SPOT sphere/disk). */
+  const uint local_count = min(cull.local_lights_len, 64u);
+  for (uint i = 0u; i < local_count; i++) {
+    const LightData l = lights.light_buf[i];
+    if (l.power_factor.y <= 0.0f || l.shape_power <= 0.0f) {
+      continue;
+    }
+    if (is_area_light(l.type)) {
+      float denom = dot(dir, l.z_axis());
+      if (denom <= 1e-6f) {
+        continue;
+      }
+      float t = dot(l.position() - orig, l.z_axis()) / denom;
+      if (t <= 0.0f || t >= best_t) {
+        continue;
+      }
+      float3 hp = orig + dir * t - l.position();
+      float2 half_sz = max(l.area.size, float2(1e-5f));
+      float2 lp = float2(dot(hp, l.x_axis()), dot(hp, l.y_axis())) / half_sz;
+      bool inside = (l.type == LIGHT_ELLIPSE) ? (dot(lp, lp) <= 1.0f) :
+                                                (abs(lp.x) <= 1.0f && abs(lp.y) <= 1.0f);
+      if (inside) {
+        best_t = t;
+        best_rad = l.color * (l.shape_power * l.power_factor.y);
+        found = true;
+      }
+    }
+    else if (is_point_light(l.type)) {
+      float r = max(l.local.local.shape_radius, 0.001f);
+      float3 oc = orig - l.position();
+      float b = dot(oc, dir);
+      float c = dot(oc, oc) - r * r;
+      float h = b * b - c;
+      if (h < 0.0f) {
+        continue;
+      }
+      float t = -b - sqrt(h);
+      if (t <= 0.0f) {
+        t = -b + sqrt(h);
+      }
+      if (t <= 0.0f || t >= best_t) {
+        continue;
+      }
+      float atten = l.power_factor.y;
+      if (is_spot_light(l.type)) {
+        atten *= light_spot_attenuation(l, dir);
+      }
+      if (atten > 0.0f) {
+        best_t = t;
+        best_rad = l.color * (l.shape_power * atten);
+        found = true;
+      }
+    }
+  }
+
+  /* 2. Directional SUN disks only when no geometry or closer local light blocked the ray. */
+  if (!hit_geom && !found) {
+    for (uint i = cull.local_lights_len; i < cull.items_count; i++) {
+      const LightData l = lights.light_buf[i];
+      if (l.power_factor.y <= 0.0f || l.shape_power <= 0.0f) {
+        continue;
+      }
+      float sun_cos = cos_from_tan(l.sun.shape_radius);
+      if (dot(dir, l.sun.direction) >= sun_cos) {
+        best_t = 1e6f;
+        best_rad = l.color * (l.shape_power * l.power_factor.y);
+        found = true;
+        break;
+      }
+    }
+  }
+
+  if (found) {
+    r_light_t = best_t;
+    r_light_rad = any(isnan(best_rad)) || any(isinf(best_rad)) ? float3(0.0f) :
+                                                                 max(best_rad, float3(0.0f));
+  }
+  return found;
+}
+
+/* -------------------------------------------------------------------- */
+/* Shared SVGF (Spatiotemporal Variance-Guided Filtering) Utilities     */
+/* -------------------------------------------------------------------- */
+
+float svgf_luma(float3 c)
+{
+  return dot(max(c, float3(0.0f)), float3(0.2126729f, 0.7151522f, 0.0721750f));
+}
+
+/* NaN-safe & denormal-safe 2x15-bit octahedral normal packed into a normal finite float32. */
+float svgf_pack_normal_f32(float3 n_in)
+{
+  float2 e = oct_encode_f2(n_in);
+  uint ux = uint(clamp(round((e.x * 0.5f + 0.5f) * 30000.0f), 0.0f, 30000.0f));
+  uint uy = uint(clamp(round((e.y * 0.5f + 0.5f) * 30000.0f), 0.0f, 30000.0f));
+  return uintBitsToFloat(0x40000000u | ux | (uy << 15u));
+}
+
+float3 svgf_unpack_normal_f32(float packed_f)
+{
+  uint bits = floatBitsToUint(packed_f);
+  if ((bits & 0x40000000u) == 0u) {
+    return float3(0.0f, 0.0f, 1.0f);
+  }
+  float ex = (float(bits & 0x7FFFu) * (1.0f / 30000.0f)) * 2.0f - 1.0f;
+  float ey = (float((bits >> 15u) & 0x7FFFu) * (1.0f / 30000.0f)) * 2.0f - 1.0f;
+  return oct_to_dir(clamp(float2(ex, ey), float2(-1.0f), float2(1.0f)));
+}
+
+bool svgf_is_sky_zn(float2 zn)
+{
+  return (floatBitsToUint(zn.y) & 0x40000000u) == 0u;
+}
+
+float4 svgf_pack_depth_normal(float lin_z, float3 N_geom)
+{
+  return float4(lin_z, svgf_pack_normal_f32(N_geom), 0.0f, 0.0f);
+}
+
+/* Pack RTDI diffuse normal (2x12b), specular normal (2x12b), and roughness (10b) into RG32F. */
+float4 svgf_pack_rtdi_guide(float3 Nd, float3 Ns, float rough)
+{
+  float2 ed = oct_encode_f2(Nd);
+  float2 es = oct_encode_f2(Ns);
+  uint uxd = uint(clamp(round((ed.x * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+  uint uyd = uint(clamp(round((ed.y * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+  uint uxs = uint(clamp(round((es.x * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+  uint uys = uint(clamp(round((es.y * 0.5f + 0.5f) * 4095.0f), 0.0f, 4095.0f));
+  uint qr = uint(clamp(round(clamp(rough, 0.0f, 1.0f) * 900.0f), 0.0f, 900.0f));
+  uint b0 = 0x40000000u | uxd | (uyd << 12u) | ((qr >> 5u) << 24u);
+  uint b1 = 0x40000000u | uxs | (uys << 12u) | ((qr & 31u) << 24u);
+  return float4(uintBitsToFloat(b0), uintBitsToFloat(b1), 0.0f, 0.0f);
+}
+
+void svgf_unpack_rtdi_guide(
+    float2 g, float3 fallback_N, float3 &r_Nd, float3 &r_Ns, float &r_rough)
+{
+  uint b0 = floatBitsToUint(g.x);
+  uint b1 = floatBitsToUint(g.y);
+  if ((b0 & 0x40000000u) == 0u || (b1 & 0x40000000u) == 0u) {
+    r_Nd = fallback_N;
+    r_Ns = fallback_N;
+    r_rough = 0.5f;
+    return;
+  }
+  float2 ed = float2(float(b0 & 0xFFFu), float((b0 >> 12u) & 0xFFFu)) * (2.0f / 4095.0f) - 1.0f;
+  float2 es = float2(float(b1 & 0xFFFu), float((b1 >> 12u) & 0xFFFu)) * (2.0f / 4095.0f) - 1.0f;
+  uint qr = (((b0 >> 24u) & 31u) << 5u) | ((b1 >> 24u) & 31u);
+  r_Nd = oct_to_dir(ed);
+  r_Ns = oct_to_dir(es);
+  r_rough = clamp(float(qr) * (1.0f / 900.0f), 0.02f, 1.0f);
+}
+
+bool svgf_reproj_consistent(float2 prev_zn,
+                            float cur_z,
+                            float3 cur_N,
+                            float rel_z_thresh,
+                            float n_dot_thresh)
+{
+  if (svgf_is_sky_zn(prev_zn)) {
+    return false;
+  }
+  if (abs(prev_zn.x - cur_z) / max(cur_z, 0.05f) >= rel_z_thresh) {
+    return false;
+  }
+  float3 prev_N = svgf_unpack_normal_f32(prev_zn.y);
+  if (dot(cur_N, prev_N) < n_dot_thresh) {
+    return false;
+  }
+  return true;
+}
+
+/* Min-side screen-space linear depth gradient: tracks sloped floors/walls cleanly without
+ * blowing up across object silhouettes. */
+float2 svgf_depth_grad(float lin_z, float z_xp, float z_xm, float z_yp, float z_ym)
+{
+  return float2(min(abs(z_xp - lin_z), abs(lin_z - z_xm)),
+                min(abs(z_yp - lin_z), abs(lin_z - z_ym)));
+}
+
+/* Plane-aware SVGF depth edge-stopping weight. */
+float svgf_weight_depth(float lin_z, float sample_z, int2 off, float2 grad_z, float phi_z)
+{
+  float expected_dz = abs(float(off.x)) * grad_z.x + abs(float(off.y)) * grad_z.y;
+  float denom = max(phi_z * expected_dz, 0.0f) + max(lin_z * 0.012f, 1e-4f);
+  return exp(-abs(sample_z - lin_z) / denom);
+}
+
+/* SVGF normal edge-stopping weight. */
+float svgf_weight_normal(float3 N0, float3 sN, float phi_n)
+{
+  return pow(max(dot(N0, sN), 0.0f), phi_n);
+}
+
+/* Variance-guided SVGF luminance edge-stopping weight. */
+float svgf_weight_luma(float l0, float ls, float filtered_var, float phi_l)
+{
+  float sigma = sqrt(max(filtered_var, 0.0f));
+  return exp(-abs(l0 - ls) / max(phi_l * sigma + 1e-4f, 1e-4f));
+}
+
+}  // namespace eevee::rt_common
