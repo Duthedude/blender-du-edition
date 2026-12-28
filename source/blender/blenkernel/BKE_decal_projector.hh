@@ -169,14 +169,14 @@ void BKE_decal_material_settings_copy(Material *ma_dst, const Material *ma_src);
 void BKE_decal_material_settings_free(Material *ma);
 
 /**
- * Ensure `ma->nodetree` exists with a `Principled BSDF -> Material Output` graph, auto-wiring
- * any existing `decal_settings` maps into the Principled BSDF if the tree is empty/default.
+ * Ensure `ma->nodetree` exists with an untouched default `Principled BSDF -> Material Output`
+ * graph so the Shader Editor is ready to open without hijacking Inspector `decal_settings`.
  */
 void BKE_decal_material_ensure_nodetree(Material *ma);
 
 /**
- * Return true if `ma` has a connected non-default Shader Editor node tree that should be
- * live-compiled in EEVEE's deferred decal pass (`MAT_PIPE_DECAL`).
+ * Return true if `ma` has a user-edited Shader Editor node tree that should be
+ * live-compiled in EEVEE's deferred decal pass (`MAT_PIPE_DECAL`) instead of Inspector settings.
  */
 bool BKE_decal_material_uses_nodetree(const Material *ma);
 

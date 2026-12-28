@@ -858,6 +858,11 @@ class MATERIAL_PT_decal(MaterialButtonsPanel, Panel):
 
         row_se = layout.row(align=True)
         row_se.operator("object.decal_open_shader_editor", text="Edit in Shader Editor", icon='NODETREE')
+        if getattr(mat, "decal_uses_shader_nodes", False):
+            row_sn = layout.row(align=True)
+            row_sn.use_property_split = False
+            row_sn.label(text="Driven by Shader Editor", icon='INFO')
+            row_sn.operator("material.decal_reset_shader_nodes", text="Use Inspector", icon='LOOP_BACK')
 
         layout.separator(factor=0.5)
         draw_decal_base(layout, mat.decal_settings)

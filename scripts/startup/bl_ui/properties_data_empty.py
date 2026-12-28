@@ -115,6 +115,12 @@ class DATA_PT_decal_projector(DataButtonsPanel, Panel):
 
         row_se = layout.row(align=True)
         row_se.operator("object.decal_open_shader_editor", text="Edit in Shader Editor", icon='NODETREE')
+        mat_check = dp.material
+        if mat_check is not None and getattr(mat_check, "decal_uses_shader_nodes", False):
+            row_sn = layout.row(align=True)
+            row_sn.use_property_split = False
+            row_sn.label(text="Driven by Shader Editor", icon='INFO')
+            row_sn.operator("material.decal_reset_shader_nodes", text="Use Inspector", icon='LOOP_BACK')
 
         if hasattr(wm, "decal_gizmo_mode"):
             row = layout.row(align=True)

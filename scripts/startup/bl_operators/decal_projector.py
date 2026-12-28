@@ -183,10 +183,48 @@ class OBJECT_OT_decal_open_shader_editor(Operator):
         return {'FINISHED'}
 
 
+class MATERIAL_OT_decal_reset_shader_nodes(Operator):
+    bl_idname = "material.decal_reset_shader_nodes"
+    bl_label = "Use Inspector Settings"
+    bl_description = "Reset custom Shader Editor nodes back to default so Decal Projector Inspector maps and parameters drive the decal"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        mat = None
+        if ob is not None and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL' and ob.decal_projector:
+            mat = ob.decal_projector.material
+        else:
+            mat = getattr(context, "material", None)
+        return mat is not None and getattr(mat, "is_decal", False)
+
+    def execute(self, context):
+        ob = context.object
+        mat = None
+        if ob is not None and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL' and ob.decal_projector:
+            mat = ob.decal_projector.material
+        else:
+            mat = getattr(context, "material", None)
+        if mat is None or mat.node_tree is None:
+            return {'CANCELLED'}
+        nt = mat.node_tree
+        nt.nodes.clear()
+        out = nt.nodes.new("ShaderNodeOutputMaterial")
+        out.location = (300.0, 300.0)
+        bsdf = nt.nodes.new("ShaderNodeBsdfPrincipled")
+        bsdf.location = (0.0, 300.0)
+        nt.links.new(bsdf.outputs["BSDF"], out.inputs["Surface"])
+        nt.nodes.active = out
+        mat.update_tag()
+        return {'FINISHED'}
+
+
 classes = (
     OBJECT_OT_decal_projector_add,
     MATERIAL_OT_decal_new,
     OBJECT_OT_decal_open_shader_editor,
+    MATERIAL_OT_decal_reset_shader_nodes,
 )
 
 

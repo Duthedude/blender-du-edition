@@ -188,7 +188,7 @@ namespace eevee {
   nodetree_surface(kg, sd, closure_rand);
 
   float node_alpha = saturate(1.0f - average(sd.transmittance));
-  node_alpha = deferred::decal::decal_sat(node_alpha * d.alpha_params.x);
+  node_alpha = deferred::decal::decal_sat(node_alpha * d.base_color.a * d.alpha_params.x);
   if (d.alpha_params.y > 1.0f) {
     float half_w = 0.5f / d.alpha_params.y;
     node_alpha = smoothstep(deferred::decal::decal_sat(0.5f - half_w),
@@ -286,6 +286,7 @@ namespace eevee {
     decal_rgb = dec_refl_col;
   }
 
+  decal_rgb *= d.base_color.rgb;
   if (abs(d.color_params.x - 1.0f) > 1e-4f) {
     decal_rgb = pow(max(decal_rgb, float3(0.0f)), float3(d.color_params.x));
   }

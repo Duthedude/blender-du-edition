@@ -161,7 +161,9 @@ static bool decal_socket_color_differs(const bNodeSocket *sock,
          std::fabs(v[2] - b) > 1e-4f;
 }
 
-static bool decal_bsdf_is_untouched_default(const bNodeTree &ntree, const bNode &bsdf)
+static bool decal_bsdf_is_untouched_default(const bNodeTree &ntree,
+                                            const bNode &bsdf,
+                                            const DecalMaterialSettings *dm)
 {
   if (bsdf.type_legacy != SH_NODE_BSDF_PRINCIPLED) {
     return false;
@@ -171,12 +173,21 @@ static bool decal_bsdf_is_untouched_default(const bNodeTree &ntree, const bNode 
       return false;
     }
   }
-  if (decal_socket_color_differs(bke::node_find_socket(bsdf, SOCK_IN, "Base Color"_ustr),
-                                 0.8f,
-                                 0.8f,
-                                 0.8f) ||
-      decal_socket_float_differs(bke::node_find_socket(bsdf, SOCK_IN, "Metallic"_ustr), 0.0f) ||
-      decal_socket_float_differs(bke::node_find_socket(bsdf, SOCK_IN, "Roughness"_ustr), 0.5f) ||
+  const bNodeSocket *bc = bke::node_find_socket(bsdf, SOCK_IN, "Base Color"_ustr);
+  /* Accept standard default gray (0.8) AND unlinked pure white (1.0) stamped by earlier builds. */
+  const bool bc_is_default = !decal_socket_color_differs(bc, 0.8f, 0.8f, 0.8f) ||
+                             !decal_socket_color_differs(bc, 1.0f, 1.0f, 1.0f);
+  if (!bc_is_default) {
+    return false;
+  }
+  const bNodeSocket *rough_sock = bke::node_find_socket(bsdf, SOCK_IN, "Roughness"_ustr);
+  const bool rough_is_default = !decal_socket_float_differs(rough_sock, 0.5f) ||
+                                (dm != nullptr &&
+                                 !decal_socket_float_differs(rough_sock, dm->roughness));
+  if (!rough_is_default) {
+    return false;
+  }
+  if (decal_socket_float_differs(bke::node_find_socket(bsdf, SOCK_IN, "Metallic"_ustr), 0.0f) ||
       decal_socket_float_differs(bke::node_find_socket(bsdf, SOCK_IN, "Alpha"_ustr), 1.0f) ||
       decal_socket_float_differs(bke::node_find_socket(bsdf, SOCK_IN, "Emission Strength"_ustr),
                                  0.0f) ||
@@ -205,7 +216,7 @@ bool BKE_decal_material_uses_nodetree(const Material *ma)
   if (!surf_link || !surf_link->fromnode) {
     return false;
   }
-  if (decal_bsdf_is_untouched_default(ntree, *surf_link->fromnode)) {
+  if (decal_bsdf_is_untouched_default(ntree, *surf_link->fromnode, ma->decal_settings)) {
     return false;
   }
   return true;
@@ -227,11 +238,9 @@ void BKE_decal_material_ensure_nodetree(Material *ma)
   if (output) {
     if (bNodeSocket *surf_in = bke::node_find_socket(*output, SOCK_IN, "Surface"_ustr)) {
       if (bNodeLink *link = decal_find_input_link_mut(*ntree, *surf_in)) {
-        if (link->fromnode && link->fromnode->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
-          bsdf = link->fromnode;
-        }
-        else {
-          /* User already wired a custom shader graph; never overwrite it. */
+        if (link->fromnode) {
+          /* Node tree already has a surface shader connected; leave it untouched so opening the
+           * Shader Editor never overrides Inspector `decal_settings` or clobbers user graphs. */
           return;
         }
       }
@@ -253,102 +262,10 @@ void BKE_decal_material_ensure_nodetree(Material *ma)
       bke::node_add_link(*ntree, *bsdf, *bsdf_out, *output, *surf_in);
     }
   }
-  if (!decal_bsdf_is_untouched_default(*ntree, *bsdf) || !ma->decal_settings) {
-    BKE_ntree_update_without_main(*ntree);
-    return;
-  }
-
-  const DecalMaterialSettings &dm = *ma->decal_settings;
-  auto add_tex_node = [&](Image *img, float x, float y) -> bNode * {
-    if (!img) {
-      return nullptr;
-    }
-    bNode *tn = bke::node_add_static_node(nullptr, *ntree, SH_NODE_TEX_IMAGE);
-    tn->location[0] = x;
-    tn->location[1] = y;
-    tn->id = &img->id;
-    id_us_plus(&img->id);
-    return tn;
-  };
-
-  if (bNodeSocket *bc_in = bke::node_find_socket(*bsdf, SOCK_IN, "Base Color"_ustr)) {
-    if (dm.base_color_map) {
-      bNode *tn = add_tex_node(dm.base_color_map, -360.0f, 360.0f);
-      if (bNodeSocket *col_out = bke::node_find_socket(*tn, SOCK_OUT, "Color"_ustr)) {
-        bke::node_add_link(*ntree, *tn, *col_out, *bsdf, *bc_in);
-      }
-      if (!dm.use_custom_alpha) {
-        if (bNodeSocket *a_in = bke::node_find_socket(*bsdf, SOCK_IN, "Alpha"_ustr)) {
-          if (bNodeSocket *a_out = bke::node_find_socket(*tn, SOCK_OUT, "Alpha"_ustr)) {
-            bke::node_add_link(*ntree, *tn, *a_out, *bsdf, *a_in);
-          }
-        }
-      }
-    }
-    else if (bc_in->default_value) {
-      float *dst = static_cast<bNodeSocketValueRGBA *>(bc_in->default_value)->value;
-      dst[0] = dm.base_color[0];
-      dst[1] = dm.base_color[1];
-      dst[2] = dm.base_color[2];
-      dst[3] = 1.0f;
-    }
-  }
-  if (dm.use_custom_alpha && dm.custom_alpha_map) {
-    if (bNodeSocket *a_in = bke::node_find_socket(*bsdf, SOCK_IN, "Alpha"_ustr)) {
-      bNode *tn = add_tex_node(dm.custom_alpha_map, -360.0f, 100.0f);
-      if (bNodeSocket *a_out = bke::node_find_socket(*tn, SOCK_OUT, "Alpha"_ustr)) {
-        bke::node_add_link(*ntree, *tn, *a_out, *bsdf, *a_in);
-      }
-    }
-  }
-  if (dm.normal_map) {
-    if (bNodeSocket *n_in = bke::node_find_socket(*bsdf, SOCK_IN, "Normal"_ustr)) {
-      bNode *tn = add_tex_node(dm.normal_map, -520.0f, -180.0f);
-      bNode *nmap = bke::node_add_static_node(nullptr, *ntree, SH_NODE_NORMAL_MAP);
-      nmap->location[0] = -220.0f;
-      nmap->location[1] = -180.0f;
-      if (bNodeSocket *str_in = bke::node_find_socket(*nmap, SOCK_IN, "Strength"_ustr)) {
-        static_cast<bNodeSocketValueFloat *>(str_in->default_value)->value = dm.normal_alpha;
-      }
-      if (bNodeSocket *col_out = bke::node_find_socket(*tn, SOCK_OUT, "Color"_ustr)) {
-        if (bNodeSocket *mc_in = bke::node_find_socket(*nmap, SOCK_IN, "Color"_ustr)) {
-          bke::node_add_link(*ntree, *tn, *col_out, *nmap, *mc_in);
-        }
-      }
-      if (bNodeSocket *nm_out = bke::node_find_socket(*nmap, SOCK_OUT, "Normal"_ustr)) {
-        bke::node_add_link(*ntree, *nmap, *nm_out, *bsdf, *n_in);
-      }
-    }
-  }
-  if (bNodeSocket *m_in = bke::node_find_socket(*bsdf, SOCK_IN, "Metallic"_ustr)) {
-    static_cast<bNodeSocketValueFloat *>(m_in->default_value)->value = dm.metallic;
-  }
-  if (bNodeSocket *r_in = bke::node_find_socket(*bsdf, SOCK_IN, "Roughness"_ustr)) {
-    static_cast<bNodeSocketValueFloat *>(r_in->default_value)->value = dm.roughness;
-  }
-  if (dm.emissive_map) {
-    if (bNodeSocket *e_in = bke::node_find_socket(*bsdf, SOCK_IN, "Emission Color"_ustr)) {
-      bNode *tn = add_tex_node(dm.emissive_map, -360.0f, -440.0f);
-      if (bNodeSocket *col_out = bke::node_find_socket(*tn, SOCK_OUT, "Color"_ustr)) {
-        bke::node_add_link(*ntree, *tn, *col_out, *bsdf, *e_in);
-      }
-    }
-    if (bNodeSocket *es_in = bke::node_find_socket(*bsdf, SOCK_IN, "Emission Strength"_ustr)) {
-      static_cast<bNodeSocketValueFloat *>(es_in->default_value)->value = dm.emission_strength;
-    }
-  }
-  else if ((dm.affects_flags & MA_DECAL_AFFECT_EMISSION) != 0 && dm.emission_strength > 0.0f) {
-    if (bNodeSocket *e_in = bke::node_find_socket(*bsdf, SOCK_IN, "Emission Color"_ustr)) {
-      float *dst = static_cast<bNodeSocketValueRGBA *>(e_in->default_value)->value;
-      dst[0] = dm.emission_color[0];
-      dst[1] = dm.emission_color[1];
-      dst[2] = dm.emission_color[2];
-      dst[3] = 1.0f;
-    }
-    if (bNodeSocket *es_in = bke::node_find_socket(*bsdf, SOCK_IN, "Emission Strength"_ustr)) {
-      static_cast<bNodeSocketValueFloat *>(es_in->default_value)->value = dm.emission_strength;
-    }
-  }
+  /* Keep the default Principled BSDF untouched (Base Color 0.8, unlinked) so
+   * BKE_decal_material_uses_nodetree() stays false and all Decal Projector Inspector settings
+   * (Base Map, Custom Alpha, Channel, Procedural Normal, etc.) continue working until the user
+   * explicitly edits nodes in the Shader Editor. */
   bke::node_set_active(*ntree, *output);
   BKE_ntree_update_without_main(*ntree);
 }
@@ -872,6 +789,7 @@ void BKE_decal_collect_scene_projectors(Depsgraph *depsgraph,
     e.slot_index = i;
     h = hash_combine_u64(h, uint64_t(e.session_uid));
     h = hash_combine_u64(h, uint64_t(e.slot_index));
+    h = hash_combine_u64(h, uint64_t(e.uses_nodetree ? 1u : 0u));
     h = hash_combine_u64(h, uint64_t(e.params.tex_flags));
     h = hash_combine_u64(h, uintptr_t(e.base_color_map));
     h = hash_combine_u64(h, uintptr_t(e.custom_alpha_map));

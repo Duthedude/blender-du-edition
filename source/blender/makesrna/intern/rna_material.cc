@@ -421,6 +421,12 @@ static bool rna_Material_is_decal_get(PointerRNA *ptr)
   return (ma->decal_flag & MA_DECAL_IS_DECAL) != 0 && ma->decal_settings != nullptr;
 }
 
+static bool rna_Material_decal_uses_shader_nodes_get(PointerRNA *ptr)
+{
+  const Material *ma = static_cast<Material *>(ptr->data);
+  return BKE_decal_material_uses_nodetree(ma);
+}
+
 static void rna_Material_is_decal_set(PointerRNA *ptr, bool value)
 {
   Material *ma = static_cast<Material *>(ptr->data);
@@ -1817,6 +1823,15 @@ void RNA_def_material(BlenderRNA *brna)
   RNA_def_property_struct_type(prop, "DecalMaterialSettings");
   RNA_def_property_pointer_sdna(prop, nullptr, "decal_settings");
   RNA_def_property_ui_text(prop, "Decal Settings", "Native decal projector material parameters");
+
+  prop = RNA_def_property(srna, "decal_uses_shader_nodes", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_Material_decal_uses_shader_nodes_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Using Shader Nodes",
+      "True when this decal material has a customized Shader Editor node graph overriding "
+      "Inspector texture maps");
 
   rna_def_material_greasepencil(brna);
   rna_def_material_lineart(brna);
