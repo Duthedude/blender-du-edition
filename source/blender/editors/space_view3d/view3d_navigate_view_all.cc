@@ -20,6 +20,7 @@
 #include "BLI_listbase.hh"
 #include "BLI_math_matrix.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_set.hh"
 
 #include "DEG_depsgraph_query.hh"
 
@@ -366,11 +367,61 @@ std::optional<Bounds<float3>> view3d_calc_minmax_selected(Depsgraph *depsgraph,
     *r_do_zoom = false;
   }
   else {
+    /* Unity-style hierarchy framing: include visible descendants of selected parents, and when
+     * a non-instancing Empty parent has visible children, frame those children tightly instead
+     * of inflating bounds with empty_drawsize. */
+    Set<const Object *> selected_obs;
+    for (Base &base_eval : *BKE_view_layer_object_bases_get(view_layer_eval)) {
+      if (BASE_SELECTED(v3d, &base_eval) && base_eval.object != nullptr) {
+        selected_obs.add(base_eval.object);
+      }
+    }
+
+    Set<const Object *> parents_with_visible_children;
+    Vector<Base *> descendant_bases;
+    if (!selected_obs.is_empty()) {
+      for (Base &base_eval : *BKE_view_layer_object_bases_get(view_layer_eval)) {
+        if (!BASE_VISIBLE(v3d, &base_eval) || base_eval.object == nullptr) {
+          continue;
+        }
+        if (selected_obs.contains(base_eval.object)) {
+          continue;
+        }
+        const Object *anc = base_eval.object->parent;
+        while (anc != nullptr) {
+          if (selected_obs.contains(anc)) {
+            descendant_bases.append(&base_eval);
+            parents_with_visible_children.add(anc);
+            break;
+          }
+          anc = anc->parent;
+        }
+      }
+    }
+
+    for (Base *base_eval : descendant_bases) {
+      bool only_center = false;
+      Object *ob = DEG_get_original(base_eval->object);
+      if (view3d_object_skip_minmax(v3d, rv3d, ob, skip_camera, &only_center)) {
+        continue;
+      }
+      if (ob->type == OB_EMPTY && ob->transflag == 0) {
+        continue;
+      }
+      view3d_object_calc_minmax(depsgraph, base_eval->object, only_center, min, max);
+      changed = true;
+    }
+
     for (Base &base_eval : *BKE_view_layer_object_bases_get(view_layer_eval)) {
       if (BASE_SELECTED(v3d, &base_eval)) {
         bool only_center = false;
         Object *ob = DEG_get_original(base_eval.object);
         if (view3d_object_skip_minmax(v3d, rv3d, ob, skip_camera, &only_center)) {
+          continue;
+        }
+        if (ob->type == OB_EMPTY && (ob->transflag & OB_DUPLI) == 0 &&
+            parents_with_visible_children.contains(base_eval.object) && changed)
+        {
           continue;
         }
         view3d_object_calc_minmax(depsgraph, base_eval.object, only_center, min, max);

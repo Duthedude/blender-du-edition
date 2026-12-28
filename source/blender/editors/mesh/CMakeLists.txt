@@ -52,6 +52,7 @@ set(SRC
   mesh_join.cc
   mesh_mirror.cc
   mesh_ops.cc
+  mesh_vg_ops.cc
   meshtools.cc
 
   mesh_intern.hh

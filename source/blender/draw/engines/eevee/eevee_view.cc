@@ -87,6 +87,9 @@ void ShadingView::render()
   update_view();
   inst_.shadows.set_view(render_view_, extent_);
   inst_.volume.set_view(main_view_, extent_);
+  inst_.visual_env.set_view(render_view_, extent_);
+  inst_.visual_env.render_cloud_shadows(render_view_);
+  inst_.visual_env.render_cloud_refl(render_view_, false);
   inst_.perf_volumetric.set_view(render_view_, extent_);
   inst_.uniform_data.data.push_update();
   /* Need to be set early for planar probe rendering (if using ray-cast node) and ray-cast nodes in
@@ -110,7 +113,8 @@ void ShadingView::render()
 
   const bool with_raycast = inst_.pipelines.has_raycast;
   const bool with_object_id = with_raycast || !inst_.uniform_data.decal_projectors.is_empty() ||
-                              inst_.edge_fusion.enabled() || inst_.custom_passes.needs_gbuffer();
+                              inst_.edge_fusion.enabled() || inst_.custom_passes.needs_gbuffer() ||
+                              inst_.vg.has_instances();
   const bool with_prepass_normal = with_object_id || inst_.edge_detection.enabled() ||
                                    inst_.rtao.enabled() || inst_.ssao.enabled() ||
                                    inst_.rt_shadows.enabled() || inst_.rtdi.enabled() ||
@@ -172,12 +176,18 @@ void ShadingView::render()
                                   rt_buffer_opaque_,
                                   rt_buffer_refract_);
 
+  if (inst_.vg.has_instances() && inst_.vg.debug_mode() != VG_DEBUG_OFF) {
+    inst_.vg.render_debug(render_view_, extent_, rbufs.combined_tx);
+  }
+
   inst_.pipelines.background.render(render_view_, combined_fb_);
   inst_.tdr_split_point();
 
   inst_.visual_env.render_pbr_sky(render_view_, extent_);
+  inst_.tdr_split_point();
 
   inst_.visual_env.render_clouds(render_view_, extent_);
+  inst_.tdr_split_point();
 
   inst_.edge_fusion.render(render_view_, extent_);
 
@@ -193,6 +203,7 @@ void ShadingView::render()
       inst_.dlss_rr.render_native(render_view_, extent_, rbufs.combined_tx);
     }
     inst_.rtr.release_hit_dist();
+    inst_.tdr_split_point();
   }
 
   inst_.custom_passes.render(CustomPassStage::AFTER_OPAQUE, render_view_, extent_);
@@ -205,6 +216,7 @@ void ShadingView::render()
   }
 
   inst_.volume.draw_compute(main_view_, extent_);
+  inst_.tdr_split_point();
 
   inst_.volume.draw_resolve(main_view_);
 
@@ -217,8 +229,10 @@ void ShadingView::render()
   inst_.tdr_split_point();
 
   inst_.visual_env.render_fog(render_view_, extent_);
+  inst_.tdr_split_point();
 
   inst_.perf_volumetric.render(render_view_, extent_);
+  inst_.tdr_split_point();
 
   inst_.edge_detection.render(render_view_, extent_);
   inst_.tdr_split_point();
@@ -285,6 +299,7 @@ void ShadingView::render()
   inst_.planar_probes.viewport_draw(render_view_, combined_fb_);
 
   gpu::Texture *combined_final_tx = render_postfx(rbufs.combined_tx);
+  inst_.tdr_split_point();
   const bool dlss_upscale = inst_.dlss_rr.is_upscaling();
   if (dlss_upscale) {
     combined_final_tx = inst_.dlss_rr.evaluate_upscale(
@@ -292,7 +307,9 @@ void ShadingView::render()
   }
   inst_.custom_passes.render(
       CustomPassStage::POST_FX, render_view_, output_extent_, combined_final_tx);
-  inst_.film.accumulate(jitter_view_, combined_final_tx);
+  if (!inst_.tdr.aborted) {
+    inst_.film.accumulate(jitter_view_, combined_final_tx);
+  }
   if (dlss_upscale) {
     inst_.dlss_rr.release_frame();
   }
@@ -437,6 +454,9 @@ void CaptureView::render_world()
   GPU_debug_group_begin("World.Capture");
 
   if (update_info->do_render) {
+    if (inst_.visual_env.any_clouds_enabled()) {
+      inst_.visual_env.render_cloud_refl(view, true);
+    }
     inst_.sphere_probes.ensure_cubemap_render_target(update_info->cube_target_extent);
 
     auto render_cubemap = [&](RayPipelineType ray_type) {
@@ -466,6 +486,9 @@ void CaptureView::render_world()
         }
         else {
           inst_.pipelines.world.render(view);
+          if (inst_.visual_env.any_clouds_enabled()) {
+            inst_.visual_env.render_clouds_probe_overlay(view);
+          }
         }
       }
     };
@@ -556,7 +579,8 @@ void CaptureView::render_probes()
 
       inst_.shadows.set_view(view, extent);
       inst_.volume.set_view(view, extent);
-      inst_.perf_volumetric.disable_tag_for_probe();
+      inst_.visual_env.disable_tag_for_probe();
+  inst_.perf_volumetric.disable_tag_for_probe();
       inst_.uniform_data.data.push_update();
 
       combined_fb_.ensure(GPU_ATTACHMENT_TEXTURE(inst_.render_buffers.depth_tx),

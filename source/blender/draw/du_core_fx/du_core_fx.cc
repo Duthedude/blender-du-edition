@@ -392,6 +392,7 @@ struct PPSettings {
   float bloom_anamorphic = 0.0f;
 
   bool use_ca = false;
+  int ca_mode = 0; /* 0 = RADIAL, 1 = HORIZONTAL */
   float ca_intensity = 0.0f;
   int ca_max_samples = 6;
 
@@ -516,6 +517,7 @@ static bool read_pp_settings(const DuSceneHandle *scene, bool use_eval, PPSettin
   s.bloom_anamorphic = clampf(g_host->idp_float(pp, "bloom_anamorphic", 0.0f), -1.0f, 1.0f);
 
   s.use_ca = g_host->idp_bool(pp, "use_chromatic_aberration", false);
+  s.ca_mode = clampi(g_host->idp_int(pp, "ca_mode", 0), 0, 1);
   s.ca_intensity = clampf(g_host->idp_float(pp, "ca_intensity", 0.0f), 0.0f, 1.0f);
   s.ca_max_samples = clampi(g_host->idp_int(pp, "ca_max_samples", 6), 3, 24);
 
@@ -567,12 +569,12 @@ static bool read_pp_settings(const DuSceneHandle *scene, bool use_eval, PPSettin
   s.smh_he = g_host->idp_float(pp, "smh_highlights_end", 1.0f);
 
   s.use_sharpen = g_host->idp_bool(pp, "use_sharpening_tools", false);
-  s.sh_cas_int = clampf(g_host->idp_float(pp, "st_cas_intensity", 0.5f), 0.0f, 1.0f);
+  s.sh_cas_int = clampf(g_host->idp_float(pp, "st_cas_intensity", 0.35f), 0.0f, 1.0f);
   s.sh_cas_rad = clampf(g_host->idp_float(pp, "st_cas_radius", 1.0f), 0.1f, 4.0f);
   s.sh_res_indep = g_host->idp_bool(pp, "st_resolution_independent", true);
-  s.sh_lce = g_host->idp_bool(pp, "st_enable_lce", true);
-  s.sh_lce_int = clampf(g_host->idp_float(pp, "st_lce_strength", 0.3f), 0.0f, 2.0f);
-  s.sh_lce_rad = clampf(g_host->idp_float(pp, "st_lce_radius", 2.0f), 0.5f, 8.0f);
+  s.sh_lce = g_host->idp_bool(pp, "st_enable_lce", false);
+  s.sh_lce_int = clampf(g_host->idp_float(pp, "st_lce_strength", 0.25f), 0.0f, 2.0f);
+  s.sh_lce_rad = clampf(g_host->idp_float(pp, "st_lce_radius", 2.5f), 0.5f, 8.0f);
 
   s.use_split = g_host->idp_bool(pp, "use_split_toning", false);
   s.split_s = read_f3(pp, "st_shadows", {0.5f, 0.5f, 0.5f});
@@ -738,6 +740,10 @@ struct PPResourcePool {
   DuGpuTexture *flare_out = nullptr;
   DuGpuTexture *black_fb = nullptr;
 
+  int sh_bw = 0, sh_bh = 0;
+  DuGpuTexture *sh_blur_a = nullptr;
+  DuGpuTexture *sh_blur_b = nullptr;
+
   int cp_w = 0, cp_h = 0;
   DuGpuTexture *cp_tmp_out = nullptr;
   struct PooledCPBuf {
@@ -786,6 +792,19 @@ struct PPResourcePool {
     flare_w = flare_h = 0;
   }
 
+  void free_sharpen()
+  {
+    if (sh_blur_a) {
+      g_host->tex_free(sh_blur_a);
+      sh_blur_a = nullptr;
+    }
+    if (sh_blur_b) {
+      g_host->tex_free(sh_blur_b);
+      sh_blur_b = nullptr;
+    }
+    sh_bw = sh_bh = 0;
+  }
+
   void free_all()
   {
     if (!g_host) {
@@ -797,6 +816,7 @@ struct PPResourcePool {
     free_le();
     free_bloom();
     free_flare();
+    free_sharpen();
     if (black_fb) { g_host->tex_free(black_fb); black_fb = nullptr; }
     if (cp_tmp_out) { g_host->tex_free(cp_tmp_out); cp_tmp_out = nullptr; }
     cp_w = cp_h = 0;
@@ -829,7 +849,7 @@ static void fx_apply_post_process(const DuSceneHandle *scene,
   if (!read_pp_settings(scene, use_eval, s, true) || !has_any_pp_effect(s)) {
     std::lock_guard pool_lock(g_pp_pool.mutex);
     if (g_pp_pool.ping || g_pp_pool.pong || g_pp_pool.ga || !g_pp_pool.b_mips.empty() ||
-        g_pp_pool.flare_out)
+        g_pp_pool.flare_out || g_pp_pool.sh_blur_a)
     {
       if (g_pp_pool.ping) { g_host->tex_free(g_pp_pool.ping); g_pp_pool.ping = nullptr; }
       if (g_pp_pool.pong) { g_host->tex_free(g_pp_pool.pong); g_pp_pool.pong = nullptr; }
@@ -837,6 +857,7 @@ static void fx_apply_post_process(const DuSceneHandle *scene,
       g_pp_pool.free_le();
       g_pp_pool.free_bloom();
       g_pp_pool.free_flare();
+      g_pp_pool.free_sharpen();
     }
     return;
   }
@@ -1147,7 +1168,8 @@ static void fx_apply_post_process(const DuSceneHandle *scene,
       black_fb = g_pp_pool.black_fb;
     }
     PPUberData u{};
-    u.flags0 = {do_ca ? 1 : 0, do_bloom ? 1 : 0, do_flare ? 1 : 0, do_vig ? 1 : 0};
+    const int ca_flag = do_ca ? ((s.ca_mode == 1) ? 2 : 1) : 0;
+    u.flags0 = {ca_flag, do_bloom ? 1 : 0, do_flare ? 1 : 0, do_vig ? 1 : 0};
     u.flags1 = {s.use_color_adj ? 1 : 0, s.use_wb ? 1 : 0, s.use_split ? 1 : 0, s.use_smh ? 1 : 0};
     u.flags2 = {s.use_lgg ? 1 : 0, s.use_tm ? s.tm_mode : PP_TONEMAP_NONE, s.tm_full_aces ? 1 : 0,
                 s.bloom_blend_mode};
@@ -1213,7 +1235,7 @@ static void fx_apply_post_process(const DuSceneHandle *scene,
     swap_buf();
   }
 
-  /* 5. Sharpening Tools */
+  /* 5. Sharpening Tools (Perceptual Separable LCE + Anti-Ringing AMD FidelityFX CAS) */
   if (s.use_sharpen) {
     const float rs = s.sh_res_indep ? (float(h) / 1080.0f) : 1.0f;
     const bool dlce = s.sh_lce && s.sh_lce_int > 1e-4f;
@@ -1224,28 +1246,76 @@ static void fx_apply_post_process(const DuSceneHandle *scene,
       }
       DuGpuUniformBuf *sh_ubo = g_pp_pool.sh_ubo;
       DuGpuShader *sh = g_host->shader_get_static("draw_pp_sharpen");
+
+      DuGpuTexture *lce_blur_tex = cur_src;
       if (dlce) {
-        PPSharpenData sd{{w, h, 1, 0}, {s.sh_lce_int, s.sh_lce_rad * rs, 0, 0}};
-        g_host->ubo_update(sh_ubo, &sd);
-        g_host->shader_bind(sh);
-        g_host->ubo_bind(sh_ubo, 0);
-        g_host->tex_bind_ex(cur_src, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 0);
-        g_host->tex_image_bind(cur_dst, 0);
-        g_host->compute_dispatch(sh, div_ceil(w, 8), div_ceil(h, 8), 1);
-        swap_buf();
+        const int hw = maxi(2, w / 2);
+        const int hh = maxi(2, h / 2);
+        if (g_pp_pool.sh_bw != hw || g_pp_pool.sh_bh != hh || !g_pp_pool.sh_blur_a ||
+            !g_pp_pool.sh_blur_b)
+        {
+          g_pp_pool.free_sharpen();
+          g_pp_pool.sh_blur_a = g_host->tex_create_2d("pp_sh_ba", hw, hh, DU_TEX_RGBA16F, true, nullptr);
+          g_pp_pool.sh_blur_b = g_host->tex_create_2d("pp_sh_bb", hw, hh, DU_TEX_RGBA16F, true, nullptr);
+          g_pp_pool.sh_bw = hw;
+          g_pp_pool.sh_bh = hh;
+        }
+        const float half_r = maxf(s.sh_lce_rad * rs * 0.5f, 0.5f);
+        /* Pass 1: Half-res Horizontal Gaussian blur of perceptual luma */
+        {
+          PPSharpenData sd{{hw, hh, 1, 0}, {half_r, 0.0f, 0.0f, 0.0f}};
+          g_host->ubo_update(sh_ubo, &sd);
+          g_host->shader_bind(sh);
+          g_host->ubo_bind(sh_ubo, 0);
+          g_host->tex_bind_ex(cur_src, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 0);
+          g_host->tex_bind_ex(cur_src, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 1);
+          g_host->tex_image_bind(g_pp_pool.sh_blur_a, 0);
+          g_host->compute_dispatch(sh, div_ceil(hw, 8), div_ceil(hh, 8), 1);
+          g_host->memory_barrier(DU_BARRIER_SHADER_IMAGE_ACCESS | DU_BARRIER_TEXTURE_FETCH);
+        }
+        /* Pass 2: Half-res Vertical Gaussian blur */
+        {
+          PPSharpenData sd{{hw, hh, 2, 0}, {half_r, 0.0f, 0.0f, 0.0f}};
+          g_host->ubo_update(sh_ubo, &sd);
+          g_host->shader_bind(sh);
+          g_host->ubo_bind(sh_ubo, 0);
+          g_host->tex_bind_ex(g_pp_pool.sh_blur_a, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 0);
+          g_host->tex_bind_ex(g_pp_pool.sh_blur_a, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 1);
+          g_host->tex_image_bind(g_pp_pool.sh_blur_b, 0);
+          g_host->compute_dispatch(sh, div_ceil(hw, 8), div_ceil(hh, 8), 1);
+          g_host->memory_barrier(DU_BARRIER_SHADER_IMAGE_ACCESS | DU_BARRIER_TEXTURE_FETCH);
+        }
+        lce_blur_tex = g_pp_pool.sh_blur_b;
       }
-      if (dcas) {
-        PPSharpenData sd{{w, h, 0, 1}, {0, 0, s.sh_cas_int, s.sh_cas_rad * rs}};
-        g_host->ubo_update(sh_ubo, &sd);
-        g_host->shader_bind(sh);
-        g_host->ubo_bind(sh_ubo, 0);
-        g_host->tex_bind_ex(cur_src, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 0);
-        g_host->tex_image_bind(cur_dst, 0);
-        g_host->compute_dispatch(sh, div_ceil(w, 8), div_ceil(h, 8), 1);
-        swap_buf();
+      else if (g_pp_pool.sh_blur_a) {
+        g_pp_pool.free_sharpen();
       }
+
+      /* Pass 3: Single Full-Res Combined LCE + Perceptual Anti-Ringing CAS.
+       * CAS stays pixel-anchored (max 1.25px at 4K when Resolution Independent is enabled)
+       * so high-res 4K/8K detail is NEVER skipped or double-edged. */
+      const float cas_rs = s.sh_res_indep ? lerpf(1.0f, clampf(rs, 1.0f, 2.5f), 0.25f) : 1.0f;
+      const int mode_bits = (dlce ? 1 : 0) | (dcas ? 2 : 0);
+      PPSharpenData sd{
+          {w, h, 0, mode_bits},
+          {s.sh_lce_int, s.sh_lce_rad * rs, s.sh_cas_int, s.sh_cas_rad * cas_rs},
+      };
+      g_host->ubo_update(sh_ubo, &sd);
+      g_host->shader_bind(sh);
+      g_host->ubo_bind(sh_ubo, 0);
+      g_host->tex_bind_ex(cur_src, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 0);
+      g_host->tex_bind_ex(lce_blur_tex, DU_SAMPLER_LINEAR, DU_SAMPLER_CLAMP, 1);
+      g_host->tex_image_bind(cur_dst, 0);
+      g_host->compute_dispatch(sh, div_ceil(w, 8), div_ceil(h, 8), 1);
       g_host->tex_image_unbind_all();
+      swap_buf();
     }
+    else if (g_pp_pool.sh_blur_a) {
+      g_pp_pool.free_sharpen();
+    }
+  }
+  else if (g_pp_pool.sh_blur_a) {
+    g_pp_pool.free_sharpen();
   }
 
   /* 6. Film Grain (Unity HDRP FinalPass + Ignore Timeline) */

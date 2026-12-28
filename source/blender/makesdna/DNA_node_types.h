@@ -513,6 +513,29 @@ enum eNodeShader_AttributeType : short {
   SHD_ATTRIBUTE_LIGHT = 4,
 };
 
+/* Triplanar shader node enums. */
+enum eNodeTriplanar_Space : uint8_t {
+  SHD_TRIPLANAR_SPACE_WORLD = 0,
+  SHD_TRIPLANAR_SPACE_OBJECT = 1,
+};
+
+enum eNodeTriplanar_Projection : uint8_t {
+  SHD_TRIPLANAR_PROJ_TRIPLANAR = 0,
+  SHD_TRIPLANAR_PROJ_PLANAR_Z = 1,
+  SHD_TRIPLANAR_PROJ_PLANAR_X = 2,
+  SHD_TRIPLANAR_PROJ_PLANAR_Y = 3,
+};
+
+enum eNodeTriplanar_SampleMode : uint8_t {
+  SHD_TRIPLANAR_SAMPLE_3TAP = 0,
+  SHD_TRIPLANAR_SAMPLE_1TAP = 1,
+};
+
+enum eNodeTriplanar_NormalBlend : uint8_t {
+  SHD_TRIPLANAR_NORMAL_WHITEOUT = 0,
+  SHD_TRIPLANAR_NORMAL_RNM = 1,
+};
+
 /* toon modes */
 enum eNodeToon_Mode : short {
   SHD_TOON_DIFFUSE = 0,
@@ -2928,6 +2951,17 @@ struct NodeRadialTiling {
 
   uint8_t normalize = 0;
   char _pad[7] = {};
+};
+
+struct NodeShaderTriplanar {
+  DNA_DEFINE_CXX_METHODS(NodeShaderTriplanar)
+
+  uint8_t space = SHD_TRIPLANAR_SPACE_WORLD;
+  uint8_t projection = SHD_TRIPLANAR_PROJ_TRIPLANAR;
+  uint8_t sample_mode = SHD_TRIPLANAR_SAMPLE_3TAP;
+  uint8_t normal_blend = SHD_TRIPLANAR_NORMAL_WHITEOUT;
+  uint8_t anti_tile = 0;
+  char _pad[3] = {};
 };
 
 struct NodeShaderUVMap {

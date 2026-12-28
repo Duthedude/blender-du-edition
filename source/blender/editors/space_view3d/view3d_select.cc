@@ -2977,8 +2977,9 @@ static bool ed_object_select_pick(bContext *C,
      * See: #115181 for details. */
     const bool select_passthrough = params.select_passthrough && (changed_object_mode == false);
     /* Prevent the release/click event of Click 1 from immediately drilling down into a mesh
-     * when Click 1 Press already selected the nearest parent collection. */
+     * when Click 1 Press already selected the root parent object or nearest parent collection. */
     static bool g_skip_next_collection_drilldown = false;
+    static Object *g_skip_next_parent_root = nullptr;
 
     bool found = (basact != nullptr) && BASE_SELECTABLE(v3d, basact);
     bool handled_collection_pick = false;
@@ -2988,58 +2989,127 @@ static bool ed_object_select_pick(bContext *C,
         found = false;
       }
       else if (found) {
-        Collection *parent_col = (!is_obedit && !has_pose_old && !changed_object_mode) ?
-                                     ed::object::nearest_parent_collection_get(
-                                         scene, view_layer, basact->object) :
-                                     nullptr;
-        Collection *active_col = ed::object::selected_collection_active_get(
-            *vc.bmain, scene, view_layer);
+        /* Unity-style parent-hierarchy click:
+         * Click 1 on any child mesh selects ONLY its topmost root parent object (moving it moves
+         * all children automatically without selecting every child). Click 2 drills into the child. */
+        Base *root_parent_base = nullptr;
+        bool clicked_is_parent_root = false;
+        if (!is_obedit && !has_pose_old && !changed_object_mode) {
+          if (basact->object->parent != nullptr) {
+            Object *root_ob = basact->object;
+            while (root_ob->parent != nullptr) {
+              root_ob = root_ob->parent;
+            }
+            Base *rb = BKE_view_layer_base_find(view_layer, root_ob);
+            if (rb != nullptr && BASE_SELECTABLE(v3d, rb)) {
+              root_parent_base = rb;
+            }
+          }
+          else {
+            for (Base &b_iter : *BKE_view_layer_object_bases_get(view_layer)) {
+              if (b_iter.object != nullptr && b_iter.object->parent == basact->object) {
+                clicked_is_parent_root = true;
+                break;
+              }
+            }
+          }
+        }
 
-        if (parent_col != nullptr && active_col == parent_col && g_skip_next_collection_drilldown)
+        const bool old_is_ancestor =
+            (root_parent_base != nullptr && oldbasact != nullptr &&
+             (oldbasact->flag & BASE_SELECTED) != 0 &&
+             (oldbasact == root_parent_base ||
+              BKE_object_is_child_recursive(oldbasact->object, basact->object)));
+
+        if (root_parent_base != nullptr && g_skip_next_parent_root == root_parent_base->object &&
+            oldbasact == root_parent_base)
         {
-          /* Same Click 1 release after Press selected the collection: keep collection selected. */
-          g_skip_next_collection_drilldown = false;
+          /* Same Click 1 release after Press selected root parent: keep root parent selected. */
+          g_skip_next_parent_root = nullptr;
           handled_collection_pick = true;
           found = false;
         }
-        else if (parent_col != nullptr && active_col != parent_col) {
-          /* Unity-style 1st click: select entire nearest parent collection recursively. */
-          BKE_view_layer_base_deselect_all(*vc.bmain, scene, view_layer);
-          Base *active_armature = nullptr;
-          FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (parent_col, col_ob) {
-            Base *b = BKE_view_layer_base_find(view_layer, col_ob);
-            if (b == nullptr) {
-              continue;
-            }
-            b->flag |= BASE_SELECTED;
-            BKE_scene_object_base_flag_sync_from_base(b);
-            if (active_armature == nullptr && col_ob->type == OB_ARMATURE) {
-              active_armature = b;
-            }
+        else if (root_parent_base != nullptr && !old_is_ancestor) {
+          /* Click 1 on a child mesh: select ONLY the root parent object (never all children). */
+          ed::object::selected_collection_clear();
+          g_skip_next_collection_drilldown = false;
+          g_skip_next_parent_root = select_passthrough ? root_parent_base->object : nullptr;
+          basact = root_parent_base;
+          if (object_deselect_all_except(*vc.bmain, scene, view_layer, basact)) {
+            changed_object = true;
           }
-          FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
-          if (active_armature != nullptr) {
-            basact = active_armature;
-          }
-          ed::object::selected_collection_set(scene, parent_col);
-          g_skip_next_collection_drilldown = select_passthrough;
+          ed::object::base_select(basact, ed::object::BA_SELECT);
           use_activate_selected_base |= (oldbasact != basact) && (is_obedit == false);
           changed_object = true;
           handled_collection_pick = true;
           found = false;
         }
-        else {
-          /* 2nd click inside active collection (drill down to mesh) or standalone Scene object. */
+        else if (clicked_is_parent_root) {
+          /* Clicked directly on a parent root object: select ONLY this parent (moves all children
+           * without selecting them all or grabbing unrelated sibling objects in the collection). */
           ed::object::selected_collection_clear();
           g_skip_next_collection_drilldown = false;
+          g_skip_next_parent_root = nullptr;
           if (object_deselect_all_except(*vc.bmain, scene, view_layer, basact)) {
             changed_object = true;
+          }
+        }
+        else {
+          g_skip_next_parent_root = nullptr;
+          Collection *parent_col =
+              (!is_obedit && !has_pose_old && !changed_object_mode && root_parent_base == nullptr) ?
+                  ed::object::nearest_parent_collection_get(scene, view_layer, basact->object) :
+                  nullptr;
+          Collection *active_col = ed::object::selected_collection_active_get(
+              *vc.bmain, scene, view_layer);
+
+          if (parent_col != nullptr && active_col == parent_col && g_skip_next_collection_drilldown)
+          {
+            /* Same Click 1 release after Press selected the collection: keep collection selected. */
+            g_skip_next_collection_drilldown = false;
+            handled_collection_pick = true;
+            found = false;
+          }
+          else if (parent_col != nullptr && active_col != parent_col) {
+            /* Unity-style 1st click: select entire nearest parent collection recursively. */
+            BKE_view_layer_base_deselect_all(*vc.bmain, scene, view_layer);
+            Base *active_armature = nullptr;
+            FOREACH_COLLECTION_OBJECT_RECURSIVE_BEGIN (parent_col, col_ob) {
+              Base *b = BKE_view_layer_base_find(view_layer, col_ob);
+              if (b == nullptr) {
+                continue;
+              }
+              b->flag |= BASE_SELECTED;
+              BKE_scene_object_base_flag_sync_from_base(b);
+              if (active_armature == nullptr && col_ob->type == OB_ARMATURE) {
+                active_armature = b;
+              }
+            }
+            FOREACH_COLLECTION_OBJECT_RECURSIVE_END;
+            if (active_armature != nullptr) {
+              basact = active_armature;
+            }
+            ed::object::selected_collection_set(scene, parent_col);
+            g_skip_next_collection_drilldown = select_passthrough;
+            use_activate_selected_base |= (oldbasact != basact) && (is_obedit == false);
+            changed_object = true;
+            handled_collection_pick = true;
+            found = false;
+          }
+          else {
+            /* 2nd click inside active collection/parent (drill down to mesh) or standalone object. */
+            ed::object::selected_collection_clear();
+            g_skip_next_collection_drilldown = false;
+            if (object_deselect_all_except(*vc.bmain, scene, view_layer, basact)) {
+              changed_object = true;
+            }
           }
         }
       }
       else if (params.deselect_all) {
         ed::object::selected_collection_clear();
         g_skip_next_collection_drilldown = false;
+        g_skip_next_parent_root = nullptr;
         /* Deselect everything. */
         /* `basact` may be nullptr. */
         if (object_deselect_all_except(*vc.bmain, scene, view_layer, basact)) {
@@ -3050,6 +3120,7 @@ static bool ed_object_select_pick(bContext *C,
     else if (found) {
       ed::object::selected_collection_clear();
       g_skip_next_collection_drilldown = false;
+      g_skip_next_parent_root = nullptr;
     }
 
     if (found && !handled_collection_pick) {

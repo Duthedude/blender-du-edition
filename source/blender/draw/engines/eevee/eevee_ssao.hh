@@ -42,6 +42,7 @@ class ScreenSpaceAO {
 
   /* Persistent ping-pong history textures (owned independently of RTSceneManager). */
   Texture dummy_rw_tx_ = {"ssao_dummy_rw_tx"};
+  Texture dummy_bent_rw_tx_ = {"ssao_dummy_bent_rw_tx"};
   Texture history_tx_[2] = {{"ssao_history_0"}, {"ssao_history_1"}};
   Texture history_bent_tx_[2] = {{"ssao_hist_bent_0"}, {"ssao_hist_bent_1"}};
   Texture lin_depth_tx_[2] = {{"ssao_lin_depth_0"}, {"ssao_lin_depth_1"}};

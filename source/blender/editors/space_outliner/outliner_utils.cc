@@ -394,8 +394,10 @@ float outliner_right_columns_width(const SpaceOutliner *space_outliner)
       if (space_outliner->show_restrict_flags & SO_RESTRICT_RENDER) {
         num_columns++;
       }
-      if (space_outliner->show_restrict_flags & (SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER)) {
-        num_columns++;
+      if (space_outliner->show_restrict_flags &
+          (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER))
+      {
+        num_columns += 2; /* Sync visibility + Virtual Geometry Static */
       }
       break;
   }

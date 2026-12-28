@@ -2108,7 +2108,10 @@ class USERPREF_PT_navigation_fly_walk(NavigationPanel, CenterAlignMixIn, Panel):
         prefs = context.preferences
         inputs = prefs.inputs
 
-        layout.row().prop(inputs, "navigation_mode", expand=True)
+        col = layout.column()
+        col.row().prop(inputs, "navigation_mode", expand=True)
+        col.separator()
+        col.prop(inputs, "use_unity_navigation")
 
 
 class USERPREF_PT_navigation_fly_walk_navigation(NavigationPanel, CenterAlignMixIn, Panel):
@@ -2131,9 +2134,22 @@ class USERPREF_PT_navigation_fly_walk_navigation(NavigationPanel, CenterAlignMix
         col.prop(walk, "mouse_speed")
         col.prop(walk, "teleport_time")
 
+        col.separator()
+        col.prop(walk, "use_easing", text="Easing")
+        sub = col.column(align=True)
+        sub.active = walk.use_easing
+        sub.prop(walk, "easing_duration", text="Easing Duration", slider=True)
+
+        col.prop(walk, "use_acceleration", text="Acceleration")
+        sub = col.column(align=True)
+        sub.active = walk.use_acceleration
+        sub.prop(walk, "acceleration_speed", text="Acceleration Speed", slider=True)
+
         col = layout.column(align=True)
-        col.prop(walk, "walk_speed")
-        col.prop(walk, "walk_speed_factor")
+        col.prop(walk, "walk_speed_factor", text="Speed Modifier", slider=True)
+        col.prop(walk, "walk_speed", text="Speed", slider=True)
+        col.prop(walk, "walk_speed_min", text="Min")
+        col.prop(walk, "walk_speed_max", text="Max")
 
 
 class USERPREF_PT_navigation_fly_walk_gravity(NavigationPanel, CenterAlignMixIn, Panel):

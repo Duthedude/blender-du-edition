@@ -8,9 +8,13 @@
  * Converts the different renderable object types to draw-calls.
  */
 
+#include "BKE_decal_projector.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
+#include "BKE_virtual_geometry.hh"
 #include "DNA_curves_types.h"
+#include "DNA_customdata_types.h"
+#include "DNA_key_types.h"
 #include "DNA_modifier_types.h"
 #include "DNA_particle_types.h"
 #include "DNA_pointcloud_types.h"
@@ -236,6 +240,181 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
 
   inst_.rt_scene.sync_mesh(ob_ref, material_array);
 
+  bool is_vg_handled = false;
+  const bool vg_force_off = (ob_handle.object->visibility_flag & OB_VG_STATIC_OFF) != 0;
+  const bool vg_force_on = (ob_handle.object->visibility_flag & OB_VG_STATIC_ON) != 0;
+  if (!vg_force_off && inst_.vg.enabled() && ob_handle.object->type == OB_MESH &&
+      ob_handle.object->data != nullptr &&
+      (ob_handle.object->visibility_flag & OB_HIDE_CAMERA) == 0)
+  {
+    Mesh *mesh = id_cast<Mesh *>(ob_handle.object->data);
+    const bool is_explicit_vg = BKE_mesh_vg_is_enabled(mesh);
+
+    bool allow_auto = false;
+    bool force_vg = false;
+    if (!is_explicit_vg && (vg_force_on || inst_.vg.auto_static_enabled()) &&
+        ob_handle.object != inst_.draw_ctx->object_edit &&
+        ob_handle.object->mode == OB_MODE_OBJECT && mesh->key == nullptr)
+    {
+      bool has_dynamic_deform = false;
+      for (const ModifierData &md : ob_handle.object->modifiers) {
+        if ((md.mode & eModifierMode_Realtime) == 0) {
+          continue;
+        }
+        if (ELEM(md.type,
+                 eModifierType_Armature,
+                 eModifierType_Cloth,
+                 eModifierType_Softbody,
+                 eModifierType_Fluid,
+                 eModifierType_DynamicPaint,
+                 eModifierType_Ocean,
+                 eModifierType_Wave,
+                 eModifierType_MeshCache,
+                 eModifierType_MeshSequenceCache,
+                 eModifierType_Lattice,
+                 eModifierType_Curve,
+                 eModifierType_Hook,
+                 eModifierType_LaplacianDeform,
+                 eModifierType_MeshDeform,
+                 eModifierType_SurfaceDeform))
+        {
+          has_dynamic_deform = true;
+          break;
+        }
+      }
+      if (!has_dynamic_deform) {
+        const StringRefNull active_uv = mesh->active_uv_map_name();
+        bool mats_opaque_compatible = !material_array.materials.is_empty();
+        for (auto i : material_array.gpu_materials.index_range()) {
+          const Material &mat = material_array.materials[i];
+          GPUMaterial *gpumat = material_array.gpu_materials[i];
+          if (mat.has_volume || mat.is_alpha_blend_transparent || !mat.has_surface ||
+              gpumat == nullptr)
+          {
+            mats_opaque_compatible = false;
+            break;
+          }
+          const eClosureBits cbits = shader_closure_bits_from_flag(gpumat);
+          if ((cbits & (CLOSURE_TRANSPARENCY | CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT)) != 0) {
+            mats_opaque_compatible = false;
+            break;
+          }
+          if (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_TO_RGBA | GPU_MATFLAG_LIGHTING)) {
+            mats_opaque_compatible = false;
+            break;
+          }
+          blender::Material *bl_mat = GPU_material_get_material(gpumat);
+          if (bl_mat != nullptr && GPU_material_has_displacement_output(gpumat) &&
+              bl_mat->displacement_method != MA_DISPLACEMENT_BUMP)
+          {
+            mats_opaque_compatible = false;
+            break;
+          }
+          /* Keep vertex-painted or secondary-UV meshes on native raster so attributes stay exact. */
+          ListBaseT<GPUMaterialAttribute> attrs = GPU_material_attributes(gpumat);
+          for (GPUMaterialAttribute &attr : attrs) {
+            if (ELEM(attr.type, CD_PROP_COLOR, CD_PROP_BYTE_COLOR)) {
+              mats_opaque_compatible = false;
+              break;
+            }
+            if (attr.type == CD_AUTO_FROM_NAME && attr.name[0] != '\0' &&
+                StringRef(attr.name) != active_uv)
+            {
+              mats_opaque_compatible = false;
+              break;
+            }
+            if (attr.type == CD_PROP_FLOAT2 && attr.name[0] != '\0' && !active_uv.is_empty() &&
+                StringRef(attr.name) != active_uv)
+            {
+              mats_opaque_compatible = false;
+              break;
+            }
+          }
+          if (!mats_opaque_compatible) {
+            break;
+          }
+        }
+        allow_auto = mats_opaque_compatible && inst_.vg.auto_static_enabled();
+        force_vg = mats_opaque_compatible && vg_force_on;
+      }
+    }
+
+    if (is_explicit_vg || allow_auto || force_vg) {
+      /* If any active alpha-clip (cutout) decal projector overlaps this mesh's world bounds,
+       * keep it on native EEVEE prepass+GBuffer so cutout holes punch cleanly through depth,
+       * shadows, and GBuffer. All standard decals (albedo/normal/mask/emission/Shader Editor)
+       * project natively onto Virtual Geometry meshes at full speed. */
+      bool overlapped_by_cutout_decal = false;
+      const Span<DecalProjectorEntry> decals = inst_.uniform_data.decal_projectors;
+      if (!decals.is_empty()) {
+        const std::optional<Bounds<float3>> local_bounds = mesh->bounds_min_max();
+        if (local_bounds.has_value()) {
+          const float3 bmin = local_bounds->min;
+          const float3 bmax = local_bounds->max;
+          for (int inst_i : IndexRange(ob_handle.instances_count())) {
+            const float4x4 &obmat = ob_handle.object_to_world(inst_i);
+            float3 wmin(1e30f), wmax(-1e30f);
+            for (int c = 0; c < 8; c++) {
+              const float3 corner((c & 1) ? bmax.x : bmin.x,
+                                  (c & 2) ? bmax.y : bmin.y,
+                                  (c & 4) ? bmax.z : bmin.z);
+              const float3 wp = math::transform_point(obmat, corner);
+              wmin = math::min(wmin, wp);
+              wmax = math::max(wmax, wp);
+            }
+            for (const DecalProjectorEntry &de : decals) {
+              if ((de.params.flags0 & DECAL_FLAG0_ALPHA_CLIP) == 0 ||
+                  de.params.size_opacity[3] <= 1e-4f)
+              {
+                continue;
+              }
+              const float4x4 dmat(de.params.decal_to_world);
+              const float3 hsz = float3(de.params.size_opacity[0],
+                                        de.params.size_opacity[1],
+                                        de.params.size_opacity[2]) *
+                                 0.5f;
+              const float3 dc = dmat.location();
+              const float3 ext(std::abs(dmat[0][0]) * hsz.x + std::abs(dmat[1][0]) * hsz.y +
+                                   std::abs(dmat[2][0]) * hsz.z,
+                               std::abs(dmat[0][1]) * hsz.x + std::abs(dmat[1][1]) * hsz.y +
+                                   std::abs(dmat[2][1]) * hsz.z,
+                               std::abs(dmat[0][2]) * hsz.x + std::abs(dmat[1][2]) * hsz.y +
+                                   std::abs(dmat[2][2]) * hsz.z);
+              const float3 dmin = dc - ext;
+              const float3 dmax = dc + ext;
+              if (wmin.x <= dmax.x && wmax.x >= dmin.x && wmin.y <= dmax.y && wmax.y >= dmin.y &&
+                  wmin.z <= dmax.z && wmax.z >= dmin.z)
+              {
+                overlapped_by_cutout_decal = true;
+                break;
+              }
+            }
+            if (overlapped_by_cutout_decal) {
+              break;
+            }
+          }
+        }
+      }
+
+      if (!overlapped_by_cutout_decal) {
+        bool all_synced = true;
+        for (int inst_i : IndexRange(ob_handle.instances_count())) {
+          if (!inst_.vg.sync_object(ob_handle.object,
+                                    mesh,
+                                    ob_handle.res_handle.sub_handle(inst_i).index(),
+                                    ob_handle.object_to_world(inst_i),
+                                    allow_auto,
+                                    force_vg))
+          {
+            all_synced = false;
+            break;
+          }
+        }
+        is_vg_handled = all_synced;
+      }
+    }
+  }
+
   Vector<Material *, 8> synced_materials;
 
   for (auto i : material_array.gpu_materials.index_range()) {
@@ -264,13 +443,24 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
       }
     }
 
-    sync_common_passes(material, [&](const MaterialPass &pass) {
-      geometry_call(pass.sub_pass, geom, ob_handle.res_handle);
-    });
+    if (is_vg_handled) {
+      /* Virtual Geometry handles main camera prepass & GBuffer; keep VSM shadows and lightprobes! */
+      geometry_call(material.shadow.sub_pass, geom, ob_handle.res_handle);
+      geometry_call(material.capture.sub_pass, geom, ob_handle.res_handle);
+      geometry_call(material.lightprobe_sphere_prepass.sub_pass, geom, ob_handle.res_handle);
+      geometry_call(material.lightprobe_sphere_shading.sub_pass, geom, ob_handle.res_handle);
+      geometry_call(material.planar_probe_prepass.sub_pass, geom, ob_handle.res_handle);
+      geometry_call(material.planar_probe_shading.sub_pass, geom, ob_handle.res_handle);
+    }
+    else {
+      sync_common_passes(material, [&](const MaterialPass &pass) {
+        geometry_call(pass.sub_pass, geom, ob_handle.res_handle);
+      });
 
-    sync_alpha_blended_passes(ob_handle, material, [&](const MaterialPass &pass, int instance) {
-      geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
-    });
+      sync_alpha_blended_passes(ob_handle, material, [&](const MaterialPass &pass, int instance) {
+        geometry_call(pass.sub_pass, geom, ob_handle.res_handle.sub_handle(instance));
+      });
+    }
   }
 
   sync_common(ob_handle, synced_materials.as_span(), material_array.gpu_materials);

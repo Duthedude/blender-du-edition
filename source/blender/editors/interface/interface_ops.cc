@@ -386,6 +386,8 @@ static bool reset_default_button_poll(bContext *C)
   return (ptr && prop && RNA_property_editable(&ptr, prop));
 }
 
+bool context_is_auto_allselect_prop(bContext *C, const PointerRNA *ptr, PropertyRNA *prop);
+
 static wmOperatorStatus reset_default_button_exec(bContext *C, wmOperator *op)
 {
   Main &bmain = *CTX_data_main(C);
@@ -405,6 +407,34 @@ static wmOperatorStatus reset_default_button_exec(bContext *C, wmOperator *op)
       /* Apply auto keyframe when property is successfully reset. */
       Scene *scene = CTX_data_scene(C);
       animrig::autokeyframe_property(C, scene, &ptr, prop, array_index, scene->r.cfra, true);
+
+      /* Also reset matching property across all selected objects (Unity-style multi-edit). */
+      if (context_is_auto_allselect_prop(C, &ptr, prop)) {
+        Vector<PointerRNA> lb;
+        bool use_path_from_id = false;
+        std::optional<std::string> path;
+        if (context_copy_to_selected_list(C, &ptr, prop, &lb, &use_path_from_id, &path)) {
+          for (PointerRNA &link : lb) {
+            PointerRNA lptr;
+            PropertyRNA *lprop = nullptr;
+            if (!context_copy_to_selected_check(&ptr,
+                                                &link,
+                                                prop,
+                                                path.has_value() ? path->c_str() : nullptr,
+                                                use_path_from_id,
+                                                &lptr,
+                                                &lprop))
+            {
+              continue;
+            }
+            if (RNA_property_reset(&bmain, &lptr, lprop, array_index)) {
+              animrig::autokeyframe_property(
+                  C, scene, &lptr, lprop, array_index, scene->r.cfra, true);
+              RNA_property_update(C, &lptr, lprop);
+            }
+          }
+        }
+      }
 
       return operator_button_property_finish_with_undo(C, &ptr, prop);
     }
@@ -1119,6 +1149,119 @@ static void ui_context_matched_tree_interface_items(PointerRNA *ptr,
   });
 }
 
+bool context_is_auto_allselect_prop(bContext *C, const PointerRNA *ptr, PropertyRNA *prop);
+
+bool context_is_auto_allselect_prop(bContext *C, const PointerRNA *ptr, PropertyRNA *prop)
+{
+  if (C == nullptr || ptr == nullptr || !(*ptr) || prop == nullptr) {
+    return false;
+  }
+
+  /* Never auto-propagate unique names or UIList active-row cursors. */
+  const char *prop_id = RNA_property_identifier(prop);
+  if (STR_ELEM(prop_id,
+               "name",
+               "active_index",
+               "active_material_index",
+               "active_shape_key_index",
+               "active_color_index",
+               "active_render_color_index"))
+  {
+    return false;
+  }
+
+  /* Outliner: only multi-edit if the clicked object row is itself selected and >= 2 are selected. */
+  if (CTX_wm_space_outliner(C) != nullptr) {
+    Object *target_ob = nullptr;
+    if (RNA_struct_is_a(ptr->type, RNA_ObjectBase)) {
+      Base *base = static_cast<Base *>(ptr->data);
+      target_ob = base ? base->object : nullptr;
+    }
+    else if (ptr->owner_id != nullptr && GS(ptr->owner_id->name) == ID_OB) {
+      target_ob = id_cast<Object *>(ptr->owner_id);
+    }
+    if (target_ob == nullptr) {
+      return false;
+    }
+
+    ListBaseT<LinkData> selected_objects = {nullptr};
+    ED_outliner_selected_objects_get(C, &selected_objects);
+    bool target_is_selected = false;
+    int selected_count = 0;
+    for (LinkData &link : selected_objects) {
+      selected_count++;
+      if (link.data == target_ob) {
+        target_is_selected = true;
+      }
+    }
+    BLI_freelistN(&selected_objects);
+    return target_is_selected && (selected_count >= 2);
+  }
+
+  /* Properties / 3D View Sidebar / Popovers: auto multi-edit Object and Object Data properties. */
+  ID *owner_id = ptr->owner_id;
+  if (owner_id == nullptr) {
+    return false;
+  }
+
+  const short id_code = GS(owner_id->name);
+  const bool is_object_prop = (id_code == ID_OB);
+  const bool is_obdata_prop = OB_DATA_SUPPORT_ID(id_code);
+  if (!is_object_prop && !is_obdata_prop) {
+    return false;
+  }
+
+  /* Pose bones in Pose Mode: auto multi-edit when >= 2 pose bones are selected. */
+  if (RNA_struct_is_a(ptr->type, RNA_PoseBone)) {
+    const Vector<PointerRNA> pose_bones = CTX_data_collection_get(C, "selected_pose_bones");
+    return pose_bones.size() >= 2;
+  }
+
+  const Main *bmain = CTX_data_main(C);
+  const Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  if (bmain == nullptr || scene == nullptr || view_layer == nullptr) {
+    return false;
+  }
+
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  Object *obact = BKE_view_layer_active_object_get(view_layer);
+
+  /* Ensure the edited property belongs to a selected (or active) object,
+   * so editing a pinned unselected object does not modify unrelated selected objects. */
+  bool target_matches_selection = false;
+  int selected_count = 0;
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    if ((base.flag & BASE_SELECTED) == 0 || base.object == nullptr) {
+      continue;
+    }
+    selected_count++;
+    if (is_object_prop) {
+      if (&base.object->id == owner_id) {
+        target_matches_selection = true;
+      }
+    }
+    else if (is_obdata_prop) {
+      if (base.object->data == owner_id) {
+        target_matches_selection = true;
+      }
+    }
+    if (target_matches_selection && selected_count >= 2) {
+      return true;
+    }
+  }
+
+  if (selected_count >= 2 && obact != nullptr) {
+    if ((is_object_prop && &obact->id == owner_id) ||
+        (is_obdata_prop && obact->data == owner_id))
+    {
+      return true;
+    }
+  }
+
+  return false;
+}
+
 bool context_copy_to_selected_list(bContext *C,
                                    PointerRNA *ptr,
                                    PropertyRNA *prop,
@@ -1337,16 +1480,38 @@ bool context_copy_to_selected_list(bContext *C,
     *r_lb = list_of_things;
   }
   else if (CTX_wm_space_outliner(C)) {
-    const ID *id = ptr->owner_id;
-    if (!(id && (GS(id->name) == ID_OB))) {
-      return false;
-    }
+    if (RNA_struct_is_a(ptr->type, RNA_ObjectBase)) {
+      const Main *bmain = CTX_data_main(C);
+      Scene *scene = CTX_data_scene(C);
+      ViewLayer *view_layer = CTX_data_view_layer(C);
+      if (bmain == nullptr || scene == nullptr || view_layer == nullptr) {
+        return false;
+      }
+      BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
 
-    ListBaseT<LinkData> selected_objects = {nullptr};
-    ED_outliner_selected_objects_get(C, &selected_objects);
-    for (LinkData &link : selected_objects) {
-      Object *ob = static_cast<Object *>(link.data);
-      r_lb->append(RNA_id_pointer_create(&ob->id));
+      ListBaseT<LinkData> selected_objects = {nullptr};
+      ED_outliner_selected_objects_get(C, &selected_objects);
+      for (LinkData &link : selected_objects) {
+        Object *ob = static_cast<Object *>(link.data);
+        if (Base *base = BKE_view_layer_base_find(view_layer, ob)) {
+          r_lb->append(RNA_pointer_create_discrete(&scene->id, RNA_ObjectBase, base));
+        }
+      }
+      BLI_freelistN(&selected_objects);
+    }
+    else {
+      const ID *id = ptr->owner_id;
+      if (!(id && (GS(id->name) == ID_OB))) {
+        return false;
+      }
+
+      ListBaseT<LinkData> selected_objects = {nullptr};
+      ED_outliner_selected_objects_get(C, &selected_objects);
+      for (LinkData &link : selected_objects) {
+        Object *ob = static_cast<Object *>(link.data);
+        r_lb->append(RNA_id_pointer_create(&ob->id));
+      }
+      BLI_freelistN(&selected_objects);
     }
   }
   else if (ptr->owner_id) {
@@ -1567,6 +1732,113 @@ bool context_copy_to_selected_check(PointerRNA *ptr,
   }
 
   return true;
+}
+
+bool context_property_is_mixed(bContext *C, PointerRNA *ptr, PropertyRNA *prop, int index)
+{
+  if (C == nullptr || ptr == nullptr || !(*ptr) || prop == nullptr) {
+    return false;
+  }
+  if (CTX_wm_space_outliner(C) != nullptr) {
+    return false;
+  }
+  if (!context_is_auto_allselect_prop(C, ptr, prop)) {
+    return false;
+  }
+
+  Vector<PointerRNA> lb;
+  bool use_path_from_id = false;
+  std::optional<std::string> path;
+  if (!context_copy_to_selected_list(C, ptr, prop, &lb, &use_path_from_id, &path)) {
+    return false;
+  }
+  if (lb.size() < 2) {
+    return false;
+  }
+
+  const PropertyType type = RNA_property_type(prop);
+  const bool is_array = RNA_property_array_check(prop);
+  const int arr_len = is_array ? RNA_property_array_length(ptr, prop) : 0;
+  const char *path_cstr = path.has_value() ? path->c_str() : nullptr;
+
+  auto compare_item = [&](PointerRNA &lptr, PropertyRNA *lprop) -> bool {
+    if (is_array) {
+      const int l_arr_len = RNA_property_array_length(&lptr, lprop);
+      if (l_arr_len != arr_len || arr_len <= 0) {
+        return false;
+      }
+      const int i_start = (index >= 0 && index < arr_len) ? index : 0;
+      const int i_end = (index >= 0 && index < arr_len) ? (index + 1) : arr_len;
+      switch (type) {
+        case PROP_FLOAT:
+          for (int i = i_start; i < i_end; i++) {
+            const float a = RNA_property_float_get_index(ptr, prop, i);
+            const float b = RNA_property_float_get_index(&lptr, lprop, i);
+            if (fabsf(a - b) > 1e-4f) {
+              return true;
+            }
+          }
+          return false;
+        case PROP_INT:
+          for (int i = i_start; i < i_end; i++) {
+            if (RNA_property_int_get_index(ptr, prop, i) !=
+                RNA_property_int_get_index(&lptr, lprop, i))
+            {
+              return true;
+            }
+          }
+          return false;
+        case PROP_BOOLEAN:
+          for (int i = i_start; i < i_end; i++) {
+            if (RNA_property_boolean_get_index(ptr, prop, i) !=
+                RNA_property_boolean_get_index(&lptr, lprop, i))
+            {
+              return true;
+            }
+          }
+          return false;
+        default:
+          return false;
+      }
+    }
+
+    switch (type) {
+      case PROP_FLOAT:
+        return fabsf(RNA_property_float_get(ptr, prop) - RNA_property_float_get(&lptr, lprop)) >
+               1e-4f;
+      case PROP_INT:
+        return RNA_property_int_get(ptr, prop) != RNA_property_int_get(&lptr, lprop);
+      case PROP_BOOLEAN:
+        return RNA_property_boolean_get(ptr, prop) != RNA_property_boolean_get(&lptr, lprop);
+      case PROP_ENUM:
+        return RNA_property_enum_get(ptr, prop) != RNA_property_enum_get(&lptr, lprop);
+      case PROP_STRING: {
+        std::string a = RNA_property_string_get(ptr, prop);
+        std::string b = RNA_property_string_get(&lptr, lprop);
+        return a != b;
+      }
+      case PROP_POINTER:
+        return RNA_property_pointer_get(ptr, prop).data !=
+               RNA_property_pointer_get(&lptr, lprop).data;
+      default:
+        return false;
+    }
+  };
+
+  for (PointerRNA &ptr_link : lb) {
+    PointerRNA lptr;
+    PropertyRNA *lprop = nullptr;
+    if (!context_copy_to_selected_check(
+            ptr, &ptr_link, prop, path_cstr, use_path_from_id, &lptr, &lprop))
+    {
+      continue;
+    }
+    if (compare_item(lptr, lprop)) {
+      return true;
+    }
+  }
+
+  return false;
 }
 
 /**

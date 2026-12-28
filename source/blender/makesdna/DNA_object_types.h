@@ -207,6 +207,7 @@ enum eObject_EmptyDrawType : char {
   OB_EMPTY_DECAL = 9,
   OB_EMPTY_MOTION_BLUR = 10,
   OB_EMPTY_LOCAL_FOG = 11,
+  OB_EMPTY_POST_PROCESS = 12,
 };
 
 /** #DecalProjectorData::scale_mode */
@@ -288,6 +289,8 @@ enum eObject_VisibilityFlag : int {
   OB_HIDE_PROBE_PLANAR = 1 << 13,
   OB_HIDE_SURFACE_PICK = 1 << 14,
   OB_HIDE_RAYCAST = 1 << 15,
+  OB_VG_STATIC_ON = 1 << 16,
+  OB_VG_STATIC_OFF = 1 << 17,
 };
 ENUM_OPERATORS(eObject_VisibilityFlag)
 

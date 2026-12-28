@@ -17,8 +17,12 @@
 #include "BKE_scene.hh"
 
 #include "BLI_rect.hh"
+#include "BLI_threads.hh"
 #include "BLI_time.hh"
 #include "BLI_timecode.hh"
+#ifdef _WIN32
+#  include "BLI_winstuff.hh"
+#endif
 
 #include "BLT_translation.hh"
 
@@ -38,6 +42,7 @@
 
 #include "RE_pipeline.h"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 
 #include "DNA_particle_types.h"
@@ -255,6 +260,7 @@ void Instance::init(const int2 &output_res,
   rtgi.init();
   visual_env.init();
   perf_volumetric.init();
+  vg.init();
   custom_passes.init();
   shadows.init();
   motion_blur.init();
@@ -307,6 +313,14 @@ void Instance::init(const int2 &output_res,
         shadows.get_data().step_count,
         DeferredLayer::do_split_direct_indirect_radiance(*this),
         DeferredLayer::do_merge_direct_indirect_eval(*this));
+    if (DeferredLayer::bypass_opaque_raytracing(*this)) {
+      ready &= shaders.request_specializations(is_image_render,
+                                               render_buffers.data.shadow_id,
+                                               shadows.get_data().ray_count,
+                                               shadows.get_data().step_count,
+                                               DeferredLayer::do_modify_radiance(*this),
+                                               true);
+    }
     SET_FLAG_FROM_TEST(loaded_shaders, ready, DEFERRED_LIGHTING_SHADERS);
   }
 
@@ -365,6 +379,7 @@ void Instance::init_light_bake(Depsgraph *depsgraph, draw::Manager *manager)
   rtgi.init();
   visual_env.init();
   perf_volumetric.init();
+  vg.init();
   custom_passes.init();
   shadows.init();
   motion_blur.init();
@@ -427,6 +442,10 @@ void Instance::begin_sync()
   GPU_bindless_textures_begin_frame();
   materials.begin_sync();
   velocity.begin_sync(); /* NOTE: Also syncs camera. */
+  {
+    const float3 pp_cam_pos = camera.position();
+    DRW_post_process_begin_view(depsgraph, scene, &pp_cam_pos.x, is_image_render || is_playback);
+  }
   lights.begin_sync();
   shadows.begin_sync();
   volume.begin_sync();
@@ -440,6 +459,7 @@ void Instance::begin_sync()
   rt_scene.begin_sync();
   visual_env.sync();
   perf_volumetric.begin_sync();
+  vg.begin_sync();
   raytracing.sync();
   motion_blur.sync();
   hiz_buffer.sync();
@@ -531,7 +551,7 @@ void Instance::end_sync()
     return;
   }
 
-  bool use_sss = pipelines.deferred.closure_bits_get() & CLOSURE_SSS;
+  bool use_sss = (pipelines.deferred.closure_bits_get() & CLOSURE_SSS) || vg.has_sss();
   bool use_volume = volume.will_enable();
 
   ShaderGroups request_bits = NONE;
@@ -544,8 +564,8 @@ void Instance::end_sync()
     loaded_shaders |= shaders.static_shaders_wait_ready(request_bits);
   }
 
-  /* Reset temporal accumulation if new textures will be loaded this frame to avoid ghosting. */
-  if (is_viewport() && manager->has_deferred_textures()) {
+  /* Reset temporal accumulation if new textures or Auto-VG clusters loaded this frame. */
+  if (is_viewport() && (manager->has_deferred_textures() || vg.just_uploaded_auto())) {
     sampling.reset();
   }
 
@@ -558,6 +578,7 @@ void Instance::end_sync()
   film.end_sync();
   cryptomatte.end_sync();
   rt_scene.end_sync();
+  vg.end_sync();
   rtao.sync();
   ssao.sync();
   rtdi.sync();
@@ -772,13 +793,63 @@ void Instance::tdr_settings_update()
   const int raw_delay = (packed >> 8) & 0x1FF;
   tdr.delay_ms = (raw_delay > 0) ? math::clamp(raw_delay, 1, 500) : 100;
   const int raw_bands = (packed >> 17) & 0xF;
-  tdr.rt_bands = ELEM(raw_bands, 1, 2, 4, 8) ? raw_bands : 0;
+  if (raw_bands == 15) {
+    tdr.rt_bands = 16;
+  }
+  else {
+    tdr.rt_bands = ELEM(raw_bands, 1, 2, 4, 8) ? raw_bands : 0;
+  }
 }
 
 void Instance::tdr_split_point()
 {
-  if (tdr.enabled && tdr.split_passes) {
-    GPU_flush();
+  if (!tdr.enabled || !tdr.split_passes) {
+    return;
+  }
+  if (tdr.aborted) {
+    return;
+  }
+  /* Always split the Vulkan command buffer into small submissions (zero stall, prevents TDR). */
+  GPU_flush();
+
+  if (tdr.engine != nullptr && RE_engine_test_break(tdr.engine)) {
+    tdr.aborted = true;
+    return;
+  }
+
+  /* Adaptive mid-sample GPU breather: always flush to keep Vulkan command buffers small, but only
+   * perform synchronous mid-sample GPU_finish() + DWM yield when samples are genuinely heavy
+   * (>= 100 ms GPU time, e.g. 4K/8K RT) or wall-clock time since last sync hit the budget.
+   * Fast samples (< 100 ms, e.g. 1080p) stay at 100% boost clocks with zero mid-sample stalls. */
+  if (tdr.gpu_wait && tdr.pacing_mode != SCE_EEVEE_TDR_PACING_OFF) {
+    tdr.submits_since_sync++;
+    const double now = BLI_time_now_seconds();
+    const double since_ms = (tdr.last_sync_time > 0.0) ? ((now - tdr.last_sync_time) * 1000.0) :
+                                                         0.0;
+    const double budget_ms = (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_FIXED) ? 150.0 : 60.0;
+    const bool heavy_samples = (tdr.smooth_gpu_ms >= 100.0);
+    if ((heavy_samples && tdr.submits_since_sync >= 4) || since_ms >= budget_ms) {
+      GPU_finish();
+      tdr.submits_since_sync = 0;
+      const double after_finish = BLI_time_now_seconds();
+      if (tdr.engine != nullptr && RE_engine_test_break(tdr.engine)) {
+        tdr.aborted = true;
+        tdr.last_sync_time = after_finish;
+        return;
+      }
+      const double burst_ms = (tdr.last_sync_time > 0.0) ?
+                                  ((after_finish - tdr.last_sync_time) * 1000.0) :
+                                  0.0;
+      if (burst_ms >= budget_ms) {
+        const int yield_ms = (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_ADAPTIVE) ?
+                                 int(math::clamp(burst_ms * 0.15, 10.0, 25.0)) :
+                                 15;
+        const double y0 = BLI_time_now_seconds();
+        BLI_time_sleep_ms(yield_ms);
+        tdr.sample_yield_ms += (BLI_time_now_seconds() - y0) * 1000.0;
+        tdr.last_sync_time = BLI_time_now_seconds();
+      }
+    }
   }
 }
 
@@ -791,16 +862,16 @@ int Instance::tdr_rt_band_count(int2 trace_extent) const
     return tdr.rt_bands;
   }
   const int64_t px = int64_t(math::max(trace_extent.x, 1)) * int64_t(math::max(trace_extent.y, 1));
-  if (px <= 2600000) { /* Up to 1440p. */
+  if (px <= 2500000) { /* Up to ~1080p: single dispatch is fast, avoid band overhead. */
     return 1;
   }
-  if (px <= 9000000) { /* Up to 4K UHD. */
+  if (px <= 5000000) { /* ~1440p. */
     return 2;
   }
-  if (px <= 20000000) { /* Up to ~6K. */
+  if (px <= 10000000) { /* ~4K UHD. */
     return 4;
   }
-  return 8;
+  return 8; /* 6K / 8K (16 bands available manually). */
 }
 
 void Instance::tdr_submit_banded(
@@ -810,17 +881,31 @@ void Instance::tdr_submit_banded(
   const int band_count = math::min(tdr_rt_band_count(extent), math::max(full_dispatch.y, 1));
   band_y = 0;
   dispatch = full_dispatch;
+  if (tdr.aborted) {
+    return;
+  }
   if (band_count <= 1) {
     manager->submit(ps, view);
     return;
   }
   const int groups_per_band = (full_dispatch.y + band_count - 1) / band_count;
   for (int g0 = 0; g0 < full_dispatch.y; g0 += groups_per_band) {
+    if (tdr.aborted) {
+      break;
+    }
     band_y = g0 * group_size;
     dispatch = int3(full_dispatch.x, math::min(groups_per_band, full_dispatch.y - g0), 1);
     manager->submit(ps, view);
-    /* Each band is its own queue submission so no single submission runs long. */
-    GPU_flush();
+    /* Drain GPU + yield brief DWM breather between bands so no single RT burst stalls the OS. */
+    if (tdr.split_passes) {
+      tdr_split_point();
+    }
+    else if (tdr.gpu_wait) {
+      GPU_finish();
+    }
+    else {
+      GPU_flush();
+    }
   }
   band_y = 0;
   dispatch = full_dispatch;
@@ -866,23 +951,61 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   DebugScope debug_scope(debug_scope_render_frame, "EEVEE.render_frame");
 
   const bool use_tdr = tdr.enabled;
+  tdr.engine = engine;
+  tdr.aborted = false;
+  tdr.smooth_gpu_ms = 0.0;
+
+#ifdef _WIN32
+  /* Lower render worker thread priority during interactive TDR renders so Windows UI, mouse,
+   * audio, and Blender's main UI thread never starve on CPU. */
+  struct ScopedBelowNormalPriority {
+    HANDLE thr = nullptr;
+    int prev_prio = THREAD_PRIORITY_NORMAL;
+    bool changed = false;
+    explicit ScopedBelowNormalPriority(bool enable)
+    {
+      if (enable) {
+        thr = GetCurrentThread();
+        prev_prio = GetThreadPriority(thr);
+        if (prev_prio != THREAD_PRIORITY_ERROR_RETURN && prev_prio > THREAD_PRIORITY_BELOW_NORMAL)
+        {
+          changed = SetThreadPriority(thr, THREAD_PRIORITY_BELOW_NORMAL) != 0;
+        }
+      }
+    }
+    ~ScopedBelowNormalPriority()
+    {
+      if (changed && thr != nullptr) {
+        SetThreadPriority(thr, prev_prio);
+      }
+    }
+  } prio_guard(use_tdr && !G.background);
+#endif
+
   double start_time = BLI_time_now_seconds();
   double last_preview_time = start_time;
   const int2 display_extent = film.display_extent_get();
   const int64_t display_px = int64_t(display_extent.x) * int64_t(display_extent.y);
-  /* Readback of large frames is expensive, preview less often above ~4K. */
-  const double preview_interval = (display_px > 8300000) ? 4.0 : 1.5;
+  /* Readback of large frames is expensive; keep preview updates crisp without stalling GPU. */
+  const double preview_interval = (display_px > 8300000) ? 6.0 : 3.0;
   bool cancelled = false;
+  int completed_samples = 0;
   double smooth_sample_ms = 0.0;
 
   while (!sampling.finished()) {
-    if (use_tdr && RE_engine_test_break(engine)) {
+    if (use_tdr && (tdr.aborted || RE_engine_test_break(engine))) {
       cancelled = true;
       break;
     }
 
     const double sample_start = BLI_time_now_seconds();
-    samples_in_flight->begin_work();
+    tdr.last_sync_time = sample_start;
+    tdr.sample_yield_ms = 0.0;
+    tdr.submits_since_sync = 0;
+    const bool use_work_in_flight = !(use_tdr && tdr.gpu_wait);
+    if (use_work_in_flight) {
+      samples_in_flight->begin_work();
+    }
     this->render_sample();
 
     if (!use_tdr && ((sampling.sample_index() == 1) || ((sampling.sample_index() % 25) == 0) ||
@@ -894,7 +1017,9 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       RE_engine_update_stats(engine, nullptr, re_info.c_str());
     }
 
-    samples_in_flight->end_work();
+    if (use_work_in_flight) {
+      samples_in_flight->end_work();
+    }
     GPU_render_step();
     if (use_tdr && tdr.gpu_wait) {
       /* Strict queue depth of one sample: the GPU never accumulates several heavy frames. */
@@ -902,49 +1027,76 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     }
     sampling.update_time();
 
+    if (use_tdr && tdr.aborted) {
+      cancelled = true;
+      break;
+    }
+    completed_samples++;
+
     if (use_tdr) {
-      const double sample_ms = (BLI_time_now_seconds() - sample_start) * 1000.0;
-      smooth_sample_ms = (smooth_sample_ms <= 0.0) ? sample_ms :
-                                                     (smooth_sample_ms * 0.7 + sample_ms * 0.3);
+      const double total_sample_ms = (BLI_time_now_seconds() - sample_start) * 1000.0;
+      const double gpu_work_ms = std::max(0.0, total_sample_ms - tdr.sample_yield_ms);
+      smooth_sample_ms = (smooth_sample_ms <= 0.0) ?
+                             total_sample_ms :
+                             (smooth_sample_ms * 0.7 + total_sample_ms * 0.3);
+      /* Skip sample #1 (often includes one-time probe bake / cold cache) when tracking steady-state
+       * GPU sample cost for mid-sample TDR splitting. */
+      if (completed_samples >= 2) {
+        tdr.smooth_gpu_ms = (tdr.smooth_gpu_ms <= 0.0) ?
+                                gpu_work_ms :
+                                (tdr.smooth_gpu_ms * 0.7 + gpu_work_ms * 0.3);
+      }
 
       int delay_ms = 0;
       if (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_FIXED) {
         delay_ms = tdr.delay_ms;
       }
-      else if (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_ADAPTIVE && sample_ms >= 40.0) {
-        delay_ms = int(math::clamp(sample_ms * 0.25, 30.0, 200.0));
+      else if (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_ADAPTIVE && gpu_work_ms >= 90.0) {
+        delay_ms = int(math::clamp(gpu_work_ms * 0.12, 12.0, 50.0));
       }
 
-      const int done = int(sampling.sample_index());
+      const int done = completed_samples;
       const int total = int(std::max<uint64_t>(uint64_t(sampling.sample_count()), 1));
       const double eta = double(math::max(total - done, 0)) * (smooth_sample_ms + delay_ms) /
                          1000.0;
       const std::string re_info = fmt::format(
-          "Rendering {} / {} samples | {:.0f} ms/sample | TDR Shield ({} bands, {} ms) | ETA {:.0f}s",
+          "Rendering {} / {} samples | {:.0f} ms GPU (+{:.0f} ms yield) | TDR Shield ({} bands) | ETA {:.0f}s",
           done,
           total,
-          sample_ms,
+          gpu_work_ms,
+          tdr.sample_yield_ms + delay_ms,
           tdr_rt_band_count(film.render_extent_get()),
-          delay_ms,
           eta);
       RE_engine_update_stats(engine, nullptr, re_info.c_str());
       RE_engine_update_progress(engine, float(done) / float(total));
 
       if (tdr.live_preview && !sampling.finished()) {
         const double now = BLI_time_now_seconds();
-        if (done == 1 || (now - last_preview_time) >= preview_interval) {
+        if (done == 1 || (done + 2 < total && (now - last_preview_time) >= preview_interval)) {
           this->render_read_preview(engine, render_layer, view_name);
           last_preview_time = BLI_time_now_seconds();
         }
       }
 
-      /* Give the OS compositor (DWM) idle GPU time. Sleep in slices to stay responsive to Esc. */
-      while (delay_ms > 0 && !sampling.finished()) {
-        const int slice = math::min(delay_ms, 10);
-        BLI_time_sleep_ms(slice);
-        delay_ms -= slice;
-        if (RE_engine_test_break(engine)) {
-          break;
+      /* Release render GPU context while sleeping so Blender's UI / Image Editor redraws freely
+       * and Windows DWM gets completely uncontended GPU time. */
+      if (delay_ms > 0 && !sampling.finished()) {
+        const bool release_ctx = !G.background && !BLI_thread_is_main() && render != nullptr &&
+                                 render->re != nullptr;
+        if (release_ctx) {
+          DRW_render_context_disable(render->re);
+        }
+        while (delay_ms > 0) {
+          const int slice = math::min(delay_ms, 10);
+          BLI_time_sleep_ms(slice);
+          delay_ms -= slice;
+          if (RE_engine_test_break(engine)) {
+            tdr.aborted = true;
+            break;
+          }
+        }
+        if (release_ctx) {
+          DRW_render_context_enable(render->re);
         }
       }
     }
@@ -967,17 +1119,29 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   }
 
   if (cancelled) {
-    if (!tdr.keep_partial || sampling.sample_index() == 0) {
+    tdr.engine = nullptr;
+    if (!tdr.keep_partial || completed_samples == 0) {
+      DRW_post_process_end_view();
       return;
     }
     CLOG_INFO(&Instance::log,
               "Render cancelled, keeping %d accumulated samples.",
-              int(sampling.sample_index()));
+              completed_samples);
   }
+  tdr.engine = nullptr;
+
+  /* Release persistent RT temporal/ReSTIR history buffers before cryptomatte sort, final
+   * readback, and Compositor so GPU VRAM is immediately available for post-processing & saving. */
+  rtao.free_history();
+  rtgi.free_history();
+  rtr.free_history();
+  rtdi.free_history();
+  GPU_render_step(true);
 
   this->film.cryptomatte_sort();
 
   this->render_read_result(render_layer, view_name);
+  DRW_post_process_end_view();
 
   if (!is_viewport()) {
     double time_elapsed = BLI_time_now_seconds() - start_time;
@@ -1024,6 +1188,11 @@ void Instance::draw_viewport()
    * playback rate. This is in order to preserve motion blur aspect and also to avoid TAA reset
    * that can show flickering. */
   if (!sampling.finished_viewport() && !is_playback) {
+    DRW_viewport_request_redraw();
+  }
+
+  if (vg.pending_auto_builds() > 0) {
+    info_append_i18n("Building Virtual Geometry ({} remaining)", vg.pending_auto_builds());
     DRW_viewport_request_redraw();
   }
 

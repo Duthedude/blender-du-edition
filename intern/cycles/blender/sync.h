@@ -123,6 +123,7 @@ class BlenderSync {
  private:
   /* sync */
   void sync_decals(blender::Depsgraph &b_depsgraph);
+  void sync_cloud_shadow_gobo(blender::Depsgraph &b_depsgraph, blender::View3D *b_v3d);
   void sync_lights(blender::Depsgraph &b_depsgraph, bool update_all, bool update_time);
   void sync_materials(blender::Depsgraph &b_depsgraph, bool update_all, bool update_time);
   void sync_objects(blender::Depsgraph &b_depsgraph,
@@ -265,6 +266,10 @@ class BlenderSync {
   uint32_t decal_shader_caps_ = 0;
   bool decal_shader_caps_changed_ = false;
   bool decals_need_sync_ = true;
+  Shader *cloud_shadow_shader_ = nullptr;
+  Mesh *cloud_shadow_mesh_ = nullptr;
+  Object *cloud_shadow_obj_ = nullptr;
+  uint64_t last_cloud_shadow_hash_ = 0;
   id_map<ObjectKey, Object> object_map;
   id_map<void *, Procedural> procedural_map;
   id_map<GeometryKey, Geometry> geometry_map;

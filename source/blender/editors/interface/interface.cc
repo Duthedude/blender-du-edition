@@ -36,6 +36,7 @@
 #include "BKE_animsys.hh"
 #include "BKE_context.hh"
 #include "BKE_idprop.hh"
+#include "BKE_layer.hh"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
 #include "BKE_screen.hh"
@@ -2189,6 +2190,33 @@ void block_end_ex(const bContext *C,
 
   block_update_from_old(C, block);
 
+  /* Unity-style Mixed Values ('—') detection on Inspector/Sidebar panels when >= 2 objects
+   * (or Pose bones) are selected. Skips Outliner rows and popup menus. */
+  bool check_mixed_values = false;
+  if (C != nullptr && bmain != nullptr && scene != nullptr && (block->flag & BLOCK_LOOP) == 0 &&
+      CTX_wm_space_outliner(C) == nullptr)
+  {
+    if (ViewLayer *view_layer = CTX_data_view_layer(C)) {
+      BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+      int sel_count = 0;
+      for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+        if ((base.flag & BASE_SELECTED) != 0 && base.object != nullptr) {
+          if (++sel_count >= 2) {
+            check_mixed_values = true;
+            break;
+          }
+        }
+      }
+      if (!check_mixed_values) {
+        if (Object *obact = BKE_view_layer_active_object_get(view_layer)) {
+          if (obact->mode & OB_MODE_POSE) {
+            check_mixed_values = true;
+          }
+        }
+      }
+    }
+  }
+
   /* inherit flags from 'old' buttons that was drawn here previous, based
    * on matching buttons, we need this to make button event handling non
    * blocking, while still allowing buttons to be remade each redraw as it
@@ -2214,6 +2242,29 @@ void block_end_ex(const bContext *C,
         depsgraph, (scene) ? BKE_scene_frame_get(scene) : 0.0f);
     button_anim_flag(&but, &anim_eval_context);
     button_override_flag(bmain, &but);
+    if (check_mixed_values && but.rnaprop != nullptr && but.rnapoin.data != nullptr &&
+        but.editstr == nullptr && but.active == nullptr &&
+        ELEM(but.type,
+             ButtonType::Num,
+             ButtonType::NumSlider,
+             ButtonType::Checkbox,
+             ButtonType::CheckboxN,
+             ButtonType::Toggle,
+             ButtonType::ToggleN,
+             ButtonType::IconToggle,
+             ButtonType::IconToggleN,
+             ButtonType::Row,
+             ButtonType::Menu,
+             ButtonType::Text,
+             ButtonType::Color,
+             ButtonType::SearchMenu))
+    {
+      if (context_property_is_mixed(
+              const_cast<bContext *>(C), &but.rnapoin, but.rnaprop, but.rnaindex))
+      {
+        but.drawflag |= BUT_INDETERMINATE;
+      }
+    }
     if (button_is_decorator(&but)) {
       button_anim_decorate_update_from_flag(static_cast<ButtonDecorator *>(&but));
     }

@@ -20,6 +20,7 @@
 #include "eevee_engine.h" /* Own include. */
 
 #include "draw_view_data.hh"
+#include "draw_vg_pool.hh"
 
 #include "eevee_instance.hh"
 
@@ -35,6 +36,7 @@ DrawEngine *Engine::create_instance()
 void Engine::free_static()
 {
   CustomPassManager::free_static();
+  draw::vg::vg_paged_pool_get().free_buffers();
   ShaderModule::module_free();
 }
 

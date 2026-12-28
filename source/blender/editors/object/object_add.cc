@@ -45,6 +45,7 @@
 #include "BLI_string_utf8.hh"
 #include "BLI_utildefines.hh"
 #include "BLI_vector.hh"
+#include "BLI_vector_set.hh"
 
 #include "BLT_translation.hh"
 
@@ -2621,9 +2622,32 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
 
   BKE_main_id_tag_all(bmain, ID_TAG_DOIT, false);
 
+  /* Unity-style hierarchy delete: collect selected objects + all recursive child descendants
+   * (including hidden children) so deleting a parent never leaves orphaned child meshes. */
+  VectorSet<Object *> to_delete;
+  CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+    to_delete.add(ob);
+  }
+  CTX_DATA_END;
+
+  bool added_child = true;
+  while (added_child) {
+    added_child = false;
+    for (Object *ob_iter = bmain->objects.first(); ob_iter;
+         ob_iter = static_cast<Object *>(ob_iter->id.next))
+    {
+      if (ob_iter->parent != nullptr && to_delete.contains(ob_iter->parent) &&
+          !to_delete.contains(ob_iter))
+      {
+        to_delete.add(ob_iter);
+        added_child = true;
+      }
+    }
+  }
+
   /* Cancel light probe baking when deleting a volumetric light probe. */
   bool has_volume_lightprobe = false;
-  CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+  for (Object *ob : to_delete) {
     if (ob->type == OB_LIGHTPROBE &&
         id_cast<LightProbe *>(ob->data)->type == LIGHTPROBE_TYPE_VOLUME)
     {
@@ -2631,7 +2655,6 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       break;
     }
   }
-  CTX_DATA_END;
 
   if (has_volume_lightprobe && WM_jobs_has_running(wm, scene, WM_JOB_TYPE_LIGHT_BAKE)) {
     WM_jobs_stop_type(wm, scene, WM_JOB_TYPE_LIGHT_BAKE);
@@ -2640,7 +2663,7 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
                "Light probe baking canceled because a volume light probe was deleted");
   }
 
-  CTX_DATA_BEGIN (C, Object *, ob, selected_objects) {
+  for (Object *ob : to_delete) {
     if (ob->id.tag & ID_TAG_INDIRECT) {
       /* Can this case ever happen? */
       BKE_reportf(op->reports,
@@ -2681,7 +2704,6 @@ static wmOperatorStatus object_delete_exec(bContext *C, wmOperator *op)
       changed_count += 1;
     }
   }
-  CTX_DATA_END;
 
   if ((changed_count + tagged_count) == 0) {
     return OPERATOR_CANCELLED;
@@ -5112,25 +5134,56 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
    * we also want to remap pointers between those... */
   BKE_main_id_newptr_and_tag_clear(bmain);
 
-  /* Duplicate the selected objects, remember data needed to process
-   * after the sync. */
+  /* Duplicate the selected objects and their recursive child hierarchies (Unity-style),
+   * remembering root selection state and data needed to process after the sync. */
   struct DuplicateObjectLink {
     Base *base_src = nullptr;
+    Object *object_src = nullptr;
     Object *object_new = nullptr;
+    bool is_root = false;
+    bool was_hidden = false;
 
-    DuplicateObjectLink(Base *base_src) : base_src(base_src) {}
+    DuplicateObjectLink(Base *base_src, Object *object_src, bool is_root)
+        : base_src(base_src),
+          object_src(object_src),
+          is_root(is_root),
+          was_hidden(base_src ? ((base_src->flag & BASE_HIDDEN) != 0) : false)
+    {
+    }
   };
 
   Vector<DuplicateObjectLink> object_base_links;
+  Set<Object *> included_obs;
   CTX_DATA_BEGIN (C, Base *, base, selected_bases) {
-    object_base_links.append(DuplicateObjectLink(base));
+    if (included_obs.add(base->object)) {
+      object_base_links.append(DuplicateObjectLink(base, base->object, true));
+    }
   }
   CTX_DATA_END;
+
+  /* Recursively include all child descendants (including hidden bodygroups/submeshes) so
+   * duplicating a parent duplicates its full hierarchy cleanly. */
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  bool added_child = true;
+  while (added_child) {
+    added_child = false;
+    for (Object *ob_iter = bmain->objects.first(); ob_iter;
+         ob_iter = static_cast<Object *>(ob_iter->id.next))
+    {
+      if (ob_iter->parent && included_obs.contains(ob_iter->parent) &&
+          included_obs.add(ob_iter))
+      {
+        Base *child_base = BKE_view_layer_base_find(view_layer, ob_iter);
+        object_base_links.append(DuplicateObjectLink(child_base, ob_iter, false));
+        added_child = true;
+      }
+    }
+  }
 
   bool new_objects_created = false;
   for (DuplicateObjectLink &link : object_base_links) {
     object_add_duplicate_internal(bmain,
-                                  link.base_src->object,
+                                  link.object_src,
                                   dupflag,
                                   LIB_ID_DUPLICATE_IS_SUBPROCESS | LIB_ID_DUPLICATE_IS_ROOT_ID,
                                   &link.object_new);
@@ -5147,10 +5200,17 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
   for (DuplicateObjectLink &link : object_base_links) {
     /* note that this is safe to do with this context iterator,
      * the list is made in advance */
-    base_select(link.base_src, BA_DESELECT);
+    if (link.base_src && link.is_root) {
+      base_select(link.base_src, BA_DESELECT);
+    }
     if (link.object_new) {
-      object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
-      object_add_sync_rigid_body(bmain, link.base_src->object, link.object_new);
+      if (link.base_src != nullptr) {
+        object_add_sync_base_collection(bmain, scene, view_layer, link.base_src, link.object_new);
+      }
+      else {
+        BKE_collection_object_add_from(bmain, scene, link.object_src, link.object_new);
+      }
+      object_add_sync_rigid_body(bmain, link.object_src, link.object_new);
     }
   }
 
@@ -5163,21 +5223,34 @@ static wmOperatorStatus duplicate_exec(bContext *C, wmOperator *op)
     }
 
     Base *base_new = BKE_view_layer_base_find(view_layer, link.object_new);
-    BLI_assert(base_new);
-    base_select(base_new, BA_SELECT);
-    if (active_base == link.base_src) {
-      base_activate(C, base_new);
+    if (base_new) {
+      if (link.was_hidden) {
+        base_new->flag |= BASE_HIDDEN;
+      }
+      if (link.is_root) {
+        base_select(base_new, BA_SELECT);
+        if (active_base == link.base_src) {
+          base_activate(C, base_new);
+        }
+      }
+      if (link.base_src) {
+        object_add_sync_local_view(link.base_src, base_new);
+      }
     }
 
     if (link.object_new->data) {
       DEG_id_tag_update(link.object_new->data, 0);
     }
-
-    object_add_sync_local_view(link.base_src, base_new);
   }
 
-  /* Note that this will also clear newid pointers and tags. */
-  copy_object_set_idnew(C);
+  /* Relink internal hierarchy pointers (parent, modifiers, constraints, etc.) for ALL duplicated
+   * objects including unselected/hidden children, then clear newid pointers and tags. */
+  for (DuplicateObjectLink &link : object_base_links) {
+    if (link.object_new) {
+      BKE_libblock_relink_to_newid(bmain, &link.object_new->id, ID_REMAP_SKIP_USER_CLEAR);
+    }
+  }
+  BKE_main_id_newptr_and_tag_clear(bmain);
 
   ED_outliner_select_sync_from_object_tag(C);
 

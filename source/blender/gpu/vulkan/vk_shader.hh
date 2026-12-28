@@ -53,6 +53,8 @@ class VKShader : public Shader {
   bool has_precompiled_pipelines_ = false;
   bool use_ray_query_ = false;
   bool use_bindless_ = false;
+  bool use_int64_atomics_ = false;
+  bool use_vg_bindless_ = false;
 
   /**
    * Maximum input attachment index used by this shader's subpass inputs.
@@ -142,6 +144,11 @@ class VKShader : public Shader {
   bool use_bindless_get() const
   {
     return use_bindless_;
+  }
+
+  bool use_vg_bindless_get() const
+  {
+    return use_vg_bindless_;
   }
 
  private:

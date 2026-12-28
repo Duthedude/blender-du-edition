@@ -261,6 +261,7 @@ class OUTLINER_MT_collection(Menu):
         space = context.space_data
 
         layout.operator("outliner.collection_new", text="New", text_ctxt=i18n_contexts.id_collection)
+        layout.operator("outliner.create_empty", text="Create Empty", icon='EMPTY_AXIS').as_child = False
         layout.operator("outliner.collection_duplicate", text="Duplicate Collection", icon='DUPLICATE')
         layout.operator("outliner.collection_duplicate_linked", text="Duplicate Linked")
         layout.operator("outliner.id_copy", text="Copy", icon='COPYDOWN')
@@ -310,6 +311,7 @@ class OUTLINER_MT_collection_new(Menu):
 
     @staticmethod
     def draw_without_context_menu(_context, layout):
+        layout.operator("outliner.create_empty", text="Create Empty", icon='EMPTY_AXIS').as_child = False
         layout.operator("outliner.collection_new", text="New Collection")
         layout.operator("outliner.id_paste", text="Paste Data-Blocks", icon='PASTEDOWN')
 
@@ -330,6 +332,13 @@ class OUTLINER_MT_object(Menu):
         layout = self.layout
 
         space = context.space_data
+
+        layout.operator("outliner.create_empty", text="Create Empty Child", icon='EMPTY_AXIS').as_child = True
+        layout.operator("outliner.duplicate_hierarchy", text="Duplicate Hierarchy", icon='DUPLICATE')
+        layout.operator("outliner.group_under_empty", text="Group Under New Empty", icon='OUTLINER_OB_EMPTY')
+        layout.operator("outliner.unparent", text="Unparent (Keep Transform)", icon='UNLINKED')
+
+        layout.separator()
 
         layout.operator("outliner.id_copy", text="Copy", icon='COPYDOWN')
         layout.operator("outliner.id_paste", text="Paste", icon='PASTEDOWN')

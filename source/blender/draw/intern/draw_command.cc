@@ -263,6 +263,23 @@ void DrawIndirect::execute(RecordingState &state) const
   GPU_batch_draw_indirect(batch, *indirect_buf, 0);
 }
 
+void DrawIndirectCount::execute(RecordingState &state) const
+{
+  state.front_facing_set(false);
+  GPU_batch_multi_draw_indirect_count(batch,
+                                      args->indirect_buf,
+                                      intptr_t(args->indirect_offset),
+                                      args->count_buf,
+                                      args->count_offset,
+                                      args->max_draw_count,
+                                      args->stride);
+}
+
+std::string DrawIndirectCount::serialize() const
+{
+  return ".draw_indirect_count()";
+}
+
 void Dispatch::execute(RecordingState &state) const
 {
   if (is_reference) {

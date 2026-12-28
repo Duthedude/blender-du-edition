@@ -2602,7 +2602,7 @@ static void widget_draw_text(const uiFontStyle *fstyle,
     }
   }
 
-  /* If not editing and indeterminate, show dash. */
+  /* If not editing and indeterminate, show dash (preserving left axis/label prefix before ':'). */
   if (but->drawflag & BUT_INDETERMINATE && !but->editstr &&
       ELEM(but->type,
            ButtonType::Menu,
@@ -2611,9 +2611,19 @@ static void widget_draw_text(const uiFontStyle *fstyle,
            ButtonType::Text,
            ButtonType::SearchMenu))
   {
-    drawstr = indeterminate_str;
-    drawstr_left_len = strlen(drawstr);
-    align = UI_STYLE_TEXT_CENTER;
+    const char *colon = ((but->drawflag & BUT_TEXT_LEFT) &&
+                         ELEM(but->type, ButtonType::Num, ButtonType::NumSlider)) ?
+                            strrchr(drawstr + but->ofs, ':') :
+                            nullptr;
+    if (colon != nullptr) {
+      drawstr_left_len = int(colon - drawstr);
+      drawstr_right = indeterminate_str;
+    }
+    else {
+      drawstr = indeterminate_str;
+      drawstr_left_len = strlen(drawstr);
+      align = UI_STYLE_TEXT_CENTER;
+    }
   }
 
   /* text button selection, cursor, composite underline */

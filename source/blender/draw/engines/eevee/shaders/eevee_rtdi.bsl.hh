@@ -24,6 +24,7 @@
 #include "eevee_rt_scene_shared.hh"
 #include "eevee_rtdi_shared.hh"
 #include "eevee_utility_tx.bsl.hh"
+#include "eevee_visual_env_shared.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
 
@@ -36,10 +37,12 @@ struct EmissiveTriBuffer {
 /* Note: UtilityTexture binds sampler(RBUFS_UTILITY_TEX_SLOT == 2); keep slots disjoint. */
 struct TraceResources {
   [[uniform(0)]] const RTDIData &rtdi;
+  [[uniform(1)]] const VisualEnvData &ve;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[sampler(1)]] sampler2D prepass_normal_tx;
   [[sampler(3)]] sampler2D prev_res0_tx;
   [[sampler(4)]] sampler2D prev_res1_tx;
+  [[sampler(5)]] sampler2D cloud_shadow_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_diff_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D raw_spec_img;
@@ -491,7 +494,22 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
   float3 spec_sum = float3(0.0f);
 
   /* 1. Analytic lights: ALL SUN lights + up to 64 visible local lights (native EEVEE LTC + RT
-   * soft shadows). */
+   * soft shadows + Expanse Cloud Shadows). */
+  float cloud_sun_vis = 1.0f;
+  if (srt.ve.vc_shadow_right.w > 0.5f) {
+    float3 cs_L = safe_normalize(srt.ve.sun_dir_energy.xyz);
+    if (cs_L.z > 0.03f) {
+      float3 cs_rel = P - srt.ve.vc_shadow_origin.xyz;
+      float3 cs_proj = cs_rel - cs_L * dot(cs_rel, cs_L);
+      float2 cs_uv = float2(dot(cs_proj, srt.ve.vc_shadow_right.xyz),
+                            dot(cs_proj, srt.ve.vc_shadow_up.xyz)) *
+                         (srt.ve.vc_shadow_origin.w * 0.5f) +
+                     0.5f;
+      if (all(greaterThanEqual(cs_uv, float2(0.0f))) && all(lessThanEqual(cs_uv, float2(1.0f)))) {
+        cloud_sun_vis = clamp(textureLod(srt.cloud_shadow_tx, cs_uv, 0.0f).r, 0.0f, 1.0f);
+      }
+    }
+  }
   const LightCullingData &cull = lights.light_cull_buf;
   for (uint i = cull.local_lights_len; i < cull.items_count; i++) {
     const LightData l = lights.light_buf[i];
@@ -551,6 +569,7 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
         vis = (active_s > 0.0f) ? (vsum / active_s) : 0.0f;
       }
     }
+    vis *= cloud_sun_vis;
     if (vis > 0.0f) {
       if (has_diff && ltc_d > 0.0f) {
         diff_sum += l.color * (d_pow * vis * ltc_d);

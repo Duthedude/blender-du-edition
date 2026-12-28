@@ -100,5 +100,11 @@ void BUTTONS_OT_file_browse(wmOperatorType *ot);
  */
 void BUTTONS_OT_directory_browse(wmOperatorType *ot);
 void BUTTONS_OT_context_menu(wmOperatorType *ot);
+void BUTTONS_OT_addons_sort_cycle(wmOperatorType *ot);
+void BUTTONS_OT_addons_manage_toggle(wmOperatorType *ot);
+void BUTTONS_OT_addons_category_add(wmOperatorType *ot);
+void BUTTONS_OT_addons_category_rename(wmOperatorType *ot);
+void BUTTONS_OT_addons_category_delete(wmOperatorType *ot);
+void BUTTONS_OT_addons_category_assign(wmOperatorType *ot);
 
 }  // namespace blender

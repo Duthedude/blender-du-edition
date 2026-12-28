@@ -68,6 +68,8 @@ bool GPU_hdr_support();
 bool GPU_multi_viewport_support();
 bool GPU_stencil_export_support();
 bool GPU_ray_query_support();
+bool GPU_shader_int64_atomics_support();
+bool GPU_draw_indirect_count_support();
 bool GPU_vertex_pipeline_stores_and_atomics_support();
 
 bool GPU_mem_stats_supported();

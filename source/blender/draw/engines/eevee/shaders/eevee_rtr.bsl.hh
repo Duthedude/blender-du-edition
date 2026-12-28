@@ -21,6 +21,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_rt_light_loop.bsl.hh"
 #include "eevee_rtr_shared.hh"
+#include "eevee_visual_env_shared.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
 
@@ -28,6 +29,7 @@ namespace eevee::rtr {
 
 struct TraceResources {
   [[uniform(0)]] const RTRData &rtr;
+  [[uniform(1)]] const VisualEnvData &ve;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[sampler(1)]] sampler2D prepass_normal_tx;
   [[sampler(2)]] sampler2D feedback_tx;
@@ -37,6 +39,8 @@ struct TraceResources {
   [[sampler(8)]] sampler2D prev_res_pos_tx;
   [[sampler(9)]] sampler2D prev_res_rad_tx;
   [[sampler(10)]] sampler2D prev_res_meta_tx;
+  [[sampler(11)]] sampler2D cloud_shadow_tx;
+  [[sampler(12)]] sampler2D cloud_refl_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
   /* RGBA16F: rgb = raw linear reflected radiance, a = hit distance (meters, -1 = invalid/skip) */
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_rtr_img;
@@ -92,6 +96,40 @@ struct SpatialResources {
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_rtr_img;
   [[image(1, write, SFLOAT_16)]] image2D out_var_img;
 };
+
+float rtr_sample_cloud_shadow(const VisualEnvData &ve, sampler2D cloud_shadow_tx, float3 P)
+{
+  if (ve.vc_shadow_right.w < 0.5f) {
+    return 1.0f;
+  }
+  float3 L = safe_normalize(ve.sun_dir_energy.xyz);
+  if (L.z <= 0.03f) {
+    return 1.0f;
+  }
+  float3 rel = P - ve.vc_shadow_origin.xyz;
+  float3 proj = rel - L * dot(rel, L);
+  float2 uv = float2(dot(proj, ve.vc_shadow_right.xyz), dot(proj, ve.vc_shadow_up.xyz)) *
+                  (ve.vc_shadow_origin.w * 0.5f) +
+              0.5f;
+  if (any(lessThan(uv, float2(0.0f))) || any(greaterThan(uv, float2(1.0f)))) {
+    return 1.0f;
+  }
+  return clamp(textureLod(cloud_shadow_tx, uv, 0.0f).r, 0.0f, 1.0f);
+}
+
+float rtr_sample_cloud_sun_transmittance(const VisualEnvData &ve,
+                                         sampler2D cloud_refl_tx,
+                                         float3 dir)
+{
+  if ((ve.config.x & (VE_SHADER_FLAG_CLOUD_LAYER | VE_SHADER_FLAG_VOL_CLOUDS)) == 0) {
+    return 1.0f;
+  }
+  float3 d = safe_normalize(dir);
+  float phi = atan(d.y, d.x);
+  float u = fract(0.5f - phi * 0.15915494309f);
+  float v = clamp(1.0f - acos(clamp(d.z, -1.0f, 1.0f)) * 0.31830988618f, 0.0f, 1.0f);
+  return clamp(textureLod(cloud_refl_tx, float2(u, v), 0.0f).a, 0.0f, 1.0f);
+}
 
 int2 clamp_px(int2 c, int2 sz)
 {
@@ -741,6 +779,8 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
                         gi_em_s_unused);
                     gi_em_d *= rtdi_intensity;
                   }
+                  float gi_cloud_vis = rtr_sample_cloud_shadow(
+                      srt.ve, srt.cloud_shadow_tx, gi_surf.P);
                   gi_val = rt_common::rt_eval_hit_lights_ext(srt.scene_tlas,
                                                              rt_bufs,
                                                              lights,
@@ -763,7 +803,8 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
                                                              float3(0.0f),
                                                              rtdi_intensity,
                                                              gi_em_d,
-                                                             float3(0.0f));
+                                                             float3(0.0f),
+                                                             gi_cloud_vis);
                 }
                 else {
                   SphericalHarmonicL1<float4> gi_vol_sh = volumes.sample_probe_no_dithered(
@@ -810,6 +851,7 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
             }
           }
 
+          float hit_cloud_vis = rtr_sample_cloud_shadow(srt.ve, srt.cloud_shadow_tx, surf.P);
           float3 hit_col = rt_common::rt_eval_hit_lights_ext(srt.scene_tlas,
                                                              rt_bufs,
                                                              lights,
@@ -832,7 +874,8 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
                                                              rtdi_diff_rad,
                                                              rtdi_intensity,
                                                              em_direct_diff,
-                                                             em_direct_spec);
+                                                             em_direct_spec,
+                                                             hit_cloud_vis);
           sample_rad += throughput * hit_col;
 
           /* Multi-bounce specular continuation only on smooth metals/mirrors in Quality mode. */
@@ -872,6 +915,13 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
         if (rt_common::rt_intersect_lights(
                 lights, first_orig, first_dir, first_hit_geom, first_hit_t, light_t, light_rad))
         {
+          if (!first_hit_geom && light_t >= 9.9e5f) {
+            /* Attenuate reflected SUN disc by Expanse cloud transmittance so clouds occlude
+             * solar glare in mirrors & puddles. */
+            float cloud_T = rtr_sample_cloud_sun_transmittance(
+                srt.ve, srt.cloud_refl_tx, first_dir);
+            light_rad *= cloud_T;
+          }
           sample_rad = mix(sample_rad, light_rad, direct_fade);
           if (direct_fade > 0.5f) {
             first_hit_t = min(light_t, max_len);

@@ -1364,4 +1364,43 @@ struct SVMNodeDecalEval {
 static_assert(alignof(SVMNodeDecalEval) <= alignof(uint));
 static_assert(sizeof(SVMNodeDecalEval) % sizeof(uint) == 0);
 
+/* NODE_TRIPLANAR_UV */
+struct SVMNodeTriplanarUV {
+  SVMInputFloat3 pos;
+  SVMInputFloat3 nor;
+  SVMInputFloat3 tiling;
+  SVMInputFloat3 offset;
+  SVMInputFloat3 rotation;
+  SVMInputFloat blend;
+  uint flags; /* bit0: obj_space, bits1..2: proj, bit3: pos_linked, bit4: nor_linked */
+  SVMStackOffset vector_offset;
+  SVMStackOffset weights_offset;
+  uint8_t _pad[2];
+};
+static_assert(alignof(SVMNodeTriplanarUV) <= alignof(uint));
+static_assert(sizeof(SVMNodeTriplanarUV) % sizeof(uint) == 0);
+
+/* NODE_TEX_IMAGE_TRIPLANAR */
+struct SVMNodeTexImageTriplanar {
+  int id;
+  int height_id;
+  packed_float3 tiling;
+  packed_float3 offset;
+  packed_float3 rotation;
+  float blend;
+  float height_mul;
+  float height_contrast;
+  float anti_tile_scale;
+  float anti_tile_jitter;
+  SVMInputFloat3 missing;
+  SVMInputFloat missing_alpha;
+  uint tri_flags; /* bit0: obj_space, bits1..2: proj, bit3: 1tap, bit4: anti_tile, bits5..7: normal_mode */
+  uint8_t img_flags;
+  SVMStackOffset out_offset;
+  SVMStackOffset alpha_offset;
+  uint8_t _pad[1];
+};
+static_assert(alignof(SVMNodeTexImageTriplanar) <= alignof(uint));
+static_assert(sizeof(SVMNodeTexImageTriplanar) % sizeof(uint) == 0);
+
 CCL_NAMESPACE_END

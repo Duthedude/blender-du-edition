@@ -86,7 +86,7 @@ struct [[host_shared]] RTTriangleData {
   uint4 packed_uv01_tangent;
 };
 
-/* Physical material parameters + Vulkan 1.2 bindless texture slots (160 bytes). */
+/* Physical material parameters + Vulkan 1.2 bindless texture slots (208 bytes). */
 struct [[host_shared]] RTMaterialData {
   /* rgb: base_color (linear factor/tint), a: perceptual_roughness */
   float4 albedo_roughness;
@@ -114,6 +114,14 @@ struct [[host_shared]] RTMaterialData {
    * z: emission_strength_tex_id (-1 = none),
    * w: emission_strength_flags (bits 0..1: ch, bit 2: invert, bit 3: rgb_luma) */
   float4 uv_rot_alpha;
+  /* x: packed flags (bit0: triplanar, bit1: obj_space, bits2..3: proj, bit4: anti_tile,
+   *                  bit5: rnm_normal, bit6: dx_normal),
+   * y: blend exponent, z: tiling.z, w: offset.z */
+  float4 triplanar_params0;
+  /* xyz: rotation radians (X, Y, Z planes), w: anti_tile_scale */
+  float4 triplanar_params1;
+  /* x: anti_tile_jitter, y: height_contrast, z: height_mul, w: height_tex_id (-1 = none) */
+  float4 triplanar_params2;
 };
 
 #define RT_MAX_EMISSIVE_TRIS 32768

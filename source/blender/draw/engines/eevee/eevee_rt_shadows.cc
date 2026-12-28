@@ -9,6 +9,7 @@
 #include "GPU_debug.hh"
 #include "GPU_state.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_rt_shadows.hh"
 
@@ -18,15 +19,7 @@ namespace {
 
 static const IDProperty *rts_get_pp_group(const Scene *scene)
 {
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  const Scene *orig_scene = DEG_get_original(scene);
-  const Scene *src = orig_scene ? orig_scene : scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
-  return (pp != nullptr && pp->type == IDP_GROUP) ? pp : nullptr;
+  return DRW_post_process_get_effective_group(scene, false);
 }
 
 static bool rts_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -75,6 +68,11 @@ void RayTracedShadows::init()
   float4 white(1.0f);
   dummy_white_tx_.ensure_2d(
       gpu::TextureFormat::SFLOAT_16, int2(1, 1), GPU_TEXTURE_USAGE_SHADER_READ, white);
+  constexpr eGPUTextureUsage dummy_rw_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                             GPU_TEXTURE_USAGE_SHADER_WRITE;
+  if (dummy_rw_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, int2(1, 1), dummy_rw_usage)) {
+    dummy_rw_tx_.clear(float4(1.0f));
+  }
   primary_light_buf_.x = -1;
   primary_light_buf_.y = 0;
   primary_light_buf_.z = 0;
@@ -149,9 +147,6 @@ void RayTracedShadows::sync()
     history_tx_[0].free();
     history_tx_[1].free();
     history_extent_ = int2(0);
-    dummy_rw_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16,
-                           int2(1, 1),
-                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   }
   float normal_bias = math::clamp(rts_pp_float(pp, "rts_normal_bias", 0.006f), 1e-4f, 0.2f);
   float max_dist = math::clamp(rts_pp_float(pp, "rts_max_distance", 200.0f), 0.05f, 2000.0f);

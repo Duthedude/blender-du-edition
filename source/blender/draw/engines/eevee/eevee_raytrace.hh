@@ -303,6 +303,11 @@ class RayTraceModule {
     return use_raytracing() && ray_tracing_options_.trace_max_roughness < 1.0f;
   }
 
+  float trace_max_roughness() const
+  {
+    return ray_tracing_options_.trace_max_roughness;
+  }
+
   /**
    * Update screen space thickness parameters.
    * Needs to be called early in the frame to allow ray-cast node usage.

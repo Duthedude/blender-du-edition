@@ -14,6 +14,8 @@
 #include "DNA_layer_types.h"
 #include "DNA_light_types.h"
 #include "DNA_lightprobe_types.h"
+#include "DNA_mesh_types.h"
+#include "DNA_modifier_types.h"
 #include "DNA_object_types.h"
 #include "DNA_scene_types.h"
 #include "DNA_sequence_types.h"
@@ -37,6 +39,7 @@
 #include "BKE_curve.hh"
 #include "BKE_deform.hh"
 #include "BKE_grease_pencil.hh"
+#include "BKE_idprop.hh"
 #include "BKE_idtype.hh"
 #include "BKE_image.hh"
 #include "BKE_key.hh"
@@ -46,12 +49,14 @@
 #include "BKE_library.hh"
 #include "BKE_main.hh"
 #include "BKE_main_namemap.hh"
+#include "BKE_mesh.hh"
 #include "BKE_modifier.hh"
 #include "BKE_node.hh"
 #include "BKE_object.hh"
 #include "BKE_particle.h"
 #include "BKE_report.hh"
 #include "BKE_scene.hh"
+#include "BKE_virtual_geometry.hh"
 
 #include "ANIM_armature.hh"
 #include "ANIM_bone_collections.hh"
@@ -92,6 +97,10 @@
 #include "tree/tree_iterator.hh"
 
 namespace blender {
+
+namespace ui {
+bool drag_toggle_target_state_get(bool &r_state);
+}
 
 namespace ed::outliner {
 
@@ -332,42 +341,309 @@ static void outliner_object_sync_vis_fn(bContext *C, void *poin, void * /*poin2*
   const bool extend = (win && win->runtime->eventstate &&
                        (win->runtime->eventstate->modifier & KM_SHIFT));
   const bool hidden = (ob->visibility_flag & (OB_HIDE_VIEWPORT | OB_HIDE_RENDER)) != 0;
-  const bool value = !hidden;
+  bool drag_target_on = false;
+  const bool in_drag = ui::drag_toggle_target_state_get(drag_target_on);
+  /* drag_target_on == true means visible (hide=false); false means hidden (hide=true). */
+  const bool value = in_drag ? !drag_target_on : !hidden;
 
   PropertyRNA *prop_vp = RNA_struct_type_find_property(RNA_Object, "hide_viewport");
   PropertyRNA *prop_ren = RNA_struct_type_find_property(RNA_Object, "hide_render");
 
-  PointerRNA ptr = RNA_id_pointer_create(&ob->id);
-  if (prop_vp && RNA_property_editable(&ptr, prop_vp)) {
-    RNA_property_boolean_set(&ptr, prop_vp, value);
-  }
-  if (prop_ren && RNA_property_editable(&ptr, prop_ren)) {
-    RNA_property_boolean_set(&ptr, prop_ren, value);
-  }
-  DEG_id_tag_update(&ob->id, ID_RECALC_SYNC_TO_EVAL);
+  auto apply_to_obj = [&](Object *target) {
+    PointerRNA ptr = RNA_id_pointer_create(&target->id);
+    if (prop_vp && RNA_property_editable(&ptr, prop_vp)) {
+      RNA_property_boolean_set(&ptr, prop_vp, value);
+    }
+    if (prop_ren && RNA_property_editable(&ptr, prop_ren)) {
+      RNA_property_boolean_set(&ptr, prop_ren, value);
+    }
+    DEG_id_tag_update(&target->id, ID_RECALC_SYNC_TO_EVAL);
 
-  if (extend) {
-    for (Object *ob_iter = bmain->objects.first(); ob_iter;
-         ob_iter = static_cast<Object *>(ob_iter->id.next))
-    {
-      if (BKE_object_is_child_recursive(ob, ob_iter)) {
-        PointerRNA cptr = RNA_id_pointer_create(&ob_iter->id);
-        if (prop_vp && RNA_property_editable(&cptr, prop_vp)) {
-          RNA_property_boolean_set(&cptr, prop_vp, value);
+    if (extend) {
+      for (Object *ob_iter = bmain->objects.first(); ob_iter;
+           ob_iter = static_cast<Object *>(ob_iter->id.next))
+      {
+        if (BKE_object_is_child_recursive(target, ob_iter)) {
+          PointerRNA cptr = RNA_id_pointer_create(&ob_iter->id);
+          if (prop_vp && RNA_property_editable(&cptr, prop_vp)) {
+            RNA_property_boolean_set(&cptr, prop_vp, value);
+          }
+          if (prop_ren && RNA_property_editable(&cptr, prop_ren)) {
+            RNA_property_boolean_set(&cptr, prop_ren, value);
+          }
+          DEG_id_tag_update(&ob_iter->id, ID_RECALC_SYNC_TO_EVAL);
         }
-        if (prop_ren && RNA_property_editable(&cptr, prop_ren)) {
-          RNA_property_boolean_set(&cptr, prop_ren, value);
-        }
-        DEG_id_tag_update(&ob_iter->id, ID_RECALC_SYNC_TO_EVAL);
+      }
+    }
+  };
+
+  /* Apply to all selected objects on click (during LMB drag-swipe, only toggle the swept row). */
+  bool clicked_is_selected = false;
+  ListBaseT<LinkData> selected_objects = {nullptr};
+  if (!in_drag && CTX_wm_space_outliner(C) != nullptr) {
+    ED_outliner_selected_objects_get(C, &selected_objects);
+    for (LinkData &link : selected_objects) {
+      if (link.data == ob) {
+        clicked_is_selected = true;
+        break;
       }
     }
   }
+
+  if (clicked_is_selected) {
+    for (LinkData &link : selected_objects) {
+      if (Object *sel_ob = static_cast<Object *>(link.data)) {
+        apply_to_obj(sel_ob);
+      }
+    }
+  }
+  else {
+    apply_to_obj(ob);
+  }
+  BLI_freelistN(&selected_objects);
 
   BKE_main_collection_sync(bmain);
   DEG_relations_tag_update(bmain);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   WM_event_add_notifier(C, NC_SCENE | ND_OB_VISIBLE, scene);
   ED_undo_push(C, "Toggle Viewport and Render Visibility");
+}
+
+static void outliner_scene_vg_settings_get(const Scene *scene,
+                                           bool &r_vg_enabled,
+                                           bool &r_auto_static,
+                                           int &r_min_tris)
+{
+  r_vg_enabled = false;
+  r_auto_static = true;
+  r_min_tris = 4000;
+  if (scene == nullptr) {
+    return;
+  }
+  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&scene->id));
+  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
+                                    nullptr;
+  if (pp == nullptr || pp->type != IDP_GROUP) {
+    return;
+  }
+  if (const IDProperty *p_en = IDP_GetPropertyFromGroup_null(pp, "use_virtual_geometry")) {
+    if (p_en->type == IDP_BOOLEAN) {
+      r_vg_enabled = (IDP_bool_get(p_en) != 0);
+    }
+    else if (p_en->type == IDP_INT) {
+      r_vg_enabled = (IDP_int_get(p_en) != 0);
+    }
+  }
+  if (const IDProperty *p_scope = IDP_GetPropertyFromGroup_null(pp, "vg_scope")) {
+    if (p_scope->type == IDP_INT) {
+      r_auto_static = (IDP_int_get(p_scope) == 0);
+    }
+    else if (p_scope->type == IDP_STRING) {
+      const char *s = IDP_string_get(p_scope);
+      r_auto_static = (s == nullptr) || !STREQ(s, "MARKED_ONLY");
+    }
+  }
+  if (const IDProperty *p_min = IDP_GetPropertyFromGroup_null(pp, "vg_auto_min_tris")) {
+    if (p_min->type == IDP_INT) {
+      r_min_tris = std::clamp(IDP_int_get(p_min), 256, 1000000);
+    }
+  }
+}
+
+static bool outliner_object_has_dynamic_deform(const Object *ob)
+{
+  for (const ModifierData &md : ob->modifiers) {
+    if ((md.mode & eModifierMode_Realtime) == 0) {
+      continue;
+    }
+    if (ELEM(md.type,
+             eModifierType_Armature,
+             eModifierType_Cloth,
+             eModifierType_Softbody,
+             eModifierType_Fluid,
+             eModifierType_DynamicPaint,
+             eModifierType_Ocean,
+             eModifierType_Wave,
+             eModifierType_MeshCache,
+             eModifierType_MeshSequenceCache,
+             eModifierType_Lattice,
+             eModifierType_Curve,
+             eModifierType_Hook,
+             eModifierType_LaplacianDeform,
+             eModifierType_MeshDeform,
+             eModifierType_SurfaceDeform))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static bool outliner_object_is_vg_static_effective(const Object *ob,
+                                                   const bool auto_static,
+                                                   const int min_tris)
+{
+  if (ob == nullptr || ob->type != OB_MESH || ob->data == nullptr) {
+    return false;
+  }
+  if (ob->visibility_flag & OB_VG_STATIC_OFF) {
+    return false;
+  }
+  if (ob->visibility_flag & OB_VG_STATIC_ON) {
+    return true;
+  }
+  const Mesh *mesh = id_cast<const Mesh *>(ob->data);
+  if (BKE_mesh_vg_is_enabled(mesh)) {
+    return true;
+  }
+  if (!auto_static || mesh->key != nullptr || outliner_object_has_dynamic_deform(ob)) {
+    return false;
+  }
+  /* O(1) exact triangle count without triggering corner_tris cache build. */
+  const int64_t tri_count = int64_t(mesh->corners_num) - 2 * int64_t(mesh->faces_num);
+  return tri_count >= int64_t(min_tris);
+}
+
+static bool outliner_collection_has_vg_static_mesh(const Collection *collection,
+                                                   const bool auto_static,
+                                                   const int min_tris,
+                                                   int depth = 0)
+{
+  if (collection == nullptr || depth > 32) {
+    return false;
+  }
+  for (const CollectionObject &cob : collection->gobject) {
+    if (cob.ob != nullptr &&
+        outliner_object_is_vg_static_effective(cob.ob, auto_static, min_tris))
+    {
+      return true;
+    }
+  }
+  for (const CollectionChild &child : collection->children) {
+    if (outliner_collection_has_vg_static_mesh(
+            child.collection, auto_static, min_tris, depth + 1))
+    {
+      return true;
+    }
+  }
+  return false;
+}
+
+static void outliner_object_set_vg_static_flag(Object *ob, const bool enable)
+{
+  if (ob == nullptr || ob->type != OB_MESH || !ID_IS_EDITABLE(&ob->id)) {
+    return;
+  }
+  ob->visibility_flag &= ~(OB_VG_STATIC_ON | OB_VG_STATIC_OFF);
+  ob->visibility_flag |= enable ? OB_VG_STATIC_ON : OB_VG_STATIC_OFF;
+  DEG_id_tag_update(&ob->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
+}
+
+static void outliner_object_vg_static_fn(bContext *C, void *poin, void * /*poin2*/)
+{
+  Main *bmain = CTX_data_main(C);
+  wmWindow *win = CTX_wm_window(C);
+  Scene *scene = CTX_data_scene(C);
+  Object *ob = static_cast<Object *>(poin);
+  if (!ob || ob->type != OB_MESH) {
+    return;
+  }
+
+  bool vg_enabled = false;
+  bool auto_static = true;
+  int min_tris = 4000;
+  outliner_scene_vg_settings_get(scene, vg_enabled, auto_static, min_tris);
+
+  const bool extend = (win && win->runtime->eventstate &&
+                       (win->runtime->eventstate->modifier & KM_SHIFT));
+  const bool currently_on = outliner_object_is_vg_static_effective(ob, auto_static, min_tris);
+  bool drag_target_on = false;
+  const bool in_drag = ui::drag_toggle_target_state_get(drag_target_on);
+  const bool target_on = in_drag ? drag_target_on : !currently_on;
+
+  auto apply_to_obj = [&](Object *target) {
+    outliner_object_set_vg_static_flag(target, target_on);
+    if (extend) {
+      for (Object *ob_iter = bmain->objects.first(); ob_iter;
+           ob_iter = static_cast<Object *>(ob_iter->id.next))
+      {
+        if (ob_iter->type == OB_MESH && BKE_object_is_child_recursive(target, ob_iter)) {
+          outliner_object_set_vg_static_flag(ob_iter, target_on);
+        }
+      }
+    }
+  };
+
+  /* Apply to all selected mesh objects on click (during LMB drag-swipe, only toggle swept row). */
+  bool clicked_is_selected = false;
+  ListBaseT<LinkData> selected_objects = {nullptr};
+  if (!in_drag && CTX_wm_space_outliner(C) != nullptr) {
+    ED_outliner_selected_objects_get(C, &selected_objects);
+    for (LinkData &link : selected_objects) {
+      if (link.data == ob) {
+        clicked_is_selected = true;
+        break;
+      }
+    }
+  }
+
+  if (clicked_is_selected) {
+    for (LinkData &link : selected_objects) {
+      if (Object *sel_ob = static_cast<Object *>(link.data)) {
+        apply_to_obj(sel_ob);
+      }
+    }
+  }
+  else {
+    apply_to_obj(ob);
+  }
+  BLI_freelistN(&selected_objects);
+
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_VISIBLE, scene);
+  ED_undo_push(C, "Toggle Virtual Geometry (Static)");
+}
+
+static void outliner_collection_vg_static_apply_recursive(Collection *collection,
+                                                          const bool target_on,
+                                                          int depth = 0)
+{
+  if (collection == nullptr || depth > 32) {
+    return;
+  }
+  for (CollectionObject &cob : collection->gobject) {
+    if (cob.ob != nullptr && cob.ob->type == OB_MESH) {
+      outliner_object_set_vg_static_flag(cob.ob, target_on);
+    }
+  }
+  for (CollectionChild &child : collection->children) {
+    outliner_collection_vg_static_apply_recursive(child.collection, target_on, depth + 1);
+  }
+}
+
+static void outliner_collection_vg_static_fn(bContext *C, void * /*poin*/, void *poin2)
+{
+  Scene *scene = CTX_data_scene(C);
+  Collection *collection = static_cast<Collection *>(poin2);
+  if (!collection) {
+    return;
+  }
+
+  bool vg_enabled = false;
+  bool auto_static = true;
+  int min_tris = 4000;
+  outliner_scene_vg_settings_get(scene, vg_enabled, auto_static, min_tris);
+
+  const bool any_on = outliner_collection_has_vg_static_mesh(collection, auto_static, min_tris);
+  bool drag_target_on = false;
+  const bool in_drag = ui::drag_toggle_target_state_get(drag_target_on);
+  const bool target_on = in_drag ? drag_target_on : !any_on;
+
+  outliner_collection_vg_static_apply_recursive(collection, target_on);
+
+  WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_VISIBLE, scene);
+  ED_undo_push(C, "Toggle Collection Virtual Geometry (Static)");
 }
 
 static void outliner_collection_sync_vis_apply_recursive(LayerCollection *layer_collection,
@@ -450,7 +726,9 @@ static void outliner_collection_sync_vis_fn(bContext *C, void *poin, void *poin2
                        (win->runtime->eventstate->modifier & KM_SHIFT));
   const bool hidden = (collection->flag & (COLLECTION_HIDE_VIEWPORT | COLLECTION_HIDE_RENDER)) !=
                       0;
-  const bool value = !hidden;
+  bool drag_target_on = false;
+  const bool in_drag = ui::drag_toggle_target_state_get(drag_target_on);
+  const bool value = in_drag ? !drag_target_on : !hidden;
 
   PropertyRNA *col_vp = RNA_struct_type_find_property(RNA_Collection, "hide_viewport");
   PropertyRNA *col_ren = RNA_struct_type_find_property(RNA_Collection, "hide_render");
@@ -1379,10 +1657,16 @@ static void outliner_draw_restrictbuts(ui::Block *block,
     int viewport;
     int render;
     int sync_vis;
+    int vg_static;
     int indirect_only;
     int holdout;
   } restrict_offsets = {0};
   int restrict_column_offset = 0;
+
+  bool vg_enabled = false;
+  bool vg_auto_static = true;
+  int vg_min_tris = 4000;
+  outliner_scene_vg_settings_get(scene, vg_enabled, vg_auto_static, vg_min_tris);
 
   /* This will determine the order of drawing from RIGHT to LEFT. */
   if (ELEM(space_outliner->outlinevis, SO_VIEW_LAYER, SO_SCENES)) {
@@ -1399,7 +1683,10 @@ static void outliner_draw_restrictbuts(ui::Block *block,
       restrict_offsets.holdout = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
     }
   }
-  if (space_outliner->show_restrict_flags & (SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER)) {
+  if (space_outliner->show_restrict_flags &
+      (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER))
+  {
+    restrict_offsets.vg_static = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
     restrict_offsets.sync_vis = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
   }
   if (space_outliner->show_restrict_flags & SO_RESTRICT_RENDER) {
@@ -1561,7 +1848,9 @@ static void outliner_draw_restrictbuts(ui::Block *block,
           }
         }
 
-        if (space_outliner->show_restrict_flags & (SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER)) {
+        if (space_outliner->show_restrict_flags &
+            (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER))
+        {
           const bool sync_hidden = (ob->visibility_flag & (OB_HIDE_VIEWPORT | OB_HIDE_RENDER)) !=
                                    0;
           bt = uiDefIconBut(block,
@@ -1577,11 +1866,35 @@ static void outliner_draw_restrictbuts(ui::Block *block,
                             TIP_("Toggle viewport and render visibility (Monitor + Camera)\n"
                                  " \u2022 Shift to set children"));
           button_func_set(bt, outliner_object_sync_vis_fn, ob, nullptr);
-          button_flag_enable(bt, ui::BUT_DRAG_LOCK);
+          button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
           if (sync_hidden || (!props_active.object_hide_viewport &&
                               !props_active.object_hide_render))
           {
             button_flag_enable(bt, ui::BUT_INACTIVE);
+          }
+
+          if (ob->type == OB_MESH) {
+            const bool vg_on = vg_enabled &&
+                               outliner_object_is_vg_static_effective(
+                                   ob, vg_auto_static, vg_min_tris);
+            bt = uiDefIconBut(block,
+                              ui::ButtonType::But,
+                              ICON_MESH_ICOSPHERE,
+                              int(region->v2d.cur.xmax - restrict_offsets.vg_static),
+                              te.ys,
+                              UI_UNIT_X,
+                              UI_UNIT_Y,
+                              nullptr,
+                              0.0f,
+                              0.0f,
+                              TIP_("Virtual Geometry (Static)\n"
+                                   " \u2022 Toggle GPU-driven LOD virtualization for this mesh\n"
+                                   " \u2022 Shift to set children"));
+            button_func_set(bt, outliner_object_vg_static_fn, ob, nullptr);
+            button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
+            if (!vg_on) {
+              button_flag_enable(bt, ui::BUT_INACTIVE);
+            }
           }
         }
 
@@ -2055,7 +2368,8 @@ static void outliner_draw_restrictbuts(ui::Block *block,
           }
 
           if (collection != nullptr &&
-              (space_outliner->show_restrict_flags & (SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER)))
+              (space_outliner->show_restrict_flags &
+               (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER)))
           {
             const bool sync_hidden = (collection->flag &
                                       (COLLECTION_HIDE_VIEWPORT | COLLECTION_HIDE_RENDER)) != 0;
@@ -2072,10 +2386,31 @@ static void outliner_draw_restrictbuts(ui::Block *block,
                               TIP_("Toggle viewport and render visibility (Monitor + Camera)\n"
                                    " \u2022 Shift to set inside collections and objects"));
             button_func_set(bt, outliner_collection_sync_vis_fn, layer_collection, collection);
-            button_flag_enable(bt, ui::BUT_DRAG_LOCK);
+            button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
             if (sync_hidden || (!props_active.collection_hide_viewport &&
                                 !props_active.collection_hide_render))
             {
+              button_flag_enable(bt, ui::BUT_INACTIVE);
+            }
+
+            const bool coll_vg_on = vg_enabled &&
+                                    outliner_collection_has_vg_static_mesh(
+                                        collection, vg_auto_static, vg_min_tris);
+            bt = uiDefIconBut(block,
+                              ui::ButtonType::But,
+                              ICON_MESH_ICOSPHERE,
+                              int(region->v2d.cur.xmax - restrict_offsets.vg_static),
+                              te.ys,
+                              UI_UNIT_X,
+                              UI_UNIT_Y,
+                              nullptr,
+                              0.0f,
+                              0.0f,
+                              TIP_("Virtual Geometry (Static)\n"
+                                   " \u2022 Toggle virtualization for all meshes in collection"));
+            button_func_set(bt, outliner_collection_vg_static_fn, layer_collection, collection);
+            button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
+            if (!coll_vg_on) {
               button_flag_enable(bt, ui::BUT_INACTIVE);
             }
           }

@@ -72,25 +72,36 @@ class NODE_HT_header(Header):
 
                 layout.separator_spacer()
 
+                is_decal = (
+                    ob_type == 'EMPTY'
+                    and ob.empty_display_type == 'DECAL'
+                    and getattr(ob, "decal_projector", None) is not None
+                )
+
                 # disable material slot buttons when pinned, cannot find correct slot within id_from (#36589)
                 # disable also when the selected object does not support materials
                 has_material_slots = not snode.pin and ob_type in types_that_support_material
 
-                if ob_type != 'LIGHT':
+                if is_decal:
+                    row = layout.row()
+                    row.enabled = not snode.pin
+                    row.template_ID(ob.decal_projector, "material", new="material.decal_new")
+                else:
+                    if ob_type != 'LIGHT':
+                        row = layout.row()
+                        row.enabled = has_material_slots
+                        row.ui_units_x = 4
+                        row.popover(panel="NODE_PT_material_slots")
+
                     row = layout.row()
                     row.enabled = has_material_slots
-                    row.ui_units_x = 4
-                    row.popover(panel="NODE_PT_material_slots")
 
-                row = layout.row()
-                row.enabled = has_material_slots
-
-                # Show material.new when no active ID/slot exists
-                if not id_from and ob_type in types_that_support_material:
-                    row.template_ID(ob, "active_material", new="material.new")
-                # Material ID, but not for Lights
-                if id_from and ob_type != 'LIGHT':
-                    row.template_ID(id_from, "active_material", new="material.new")
+                    # Show material.new when no active ID/slot exists
+                    if not id_from and ob_type in types_that_support_material:
+                        row.template_ID(ob, "active_material", new="material.new")
+                    # Material ID, but not for Lights
+                    if id_from and ob_type != 'LIGHT':
+                        row.template_ID(id_from, "active_material", new="material.new")
 
             if snode.shader_type == 'WORLD':
                 NODE_MT_editor_menus.draw_collapsible(context, layout)

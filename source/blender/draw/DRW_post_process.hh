@@ -14,11 +14,31 @@
 namespace blender {
 
 struct Depsgraph;
+struct IDProperty;
 struct Scene;
 
 namespace gpu {
 class Texture;
 }  // namespace gpu
+
+/**
+ * Evaluates active Local/Global Post-Processing Volumes (OB_EMPTY_POST_PROCESS) for the
+ * current camera position and caches the blended IDProperty group on the calling thread.
+ */
+void DRW_post_process_begin_view(Depsgraph *depsgraph,
+                                 const Scene *scene,
+                                 const float cam_world_pos[3],
+                                 bool use_evaluated);
+
+/** Releases the calling thread's cached blended Post-Processing Volume group. */
+void DRW_post_process_end_view();
+
+/**
+ * Returns the effective (blended) `post_processing` IDProperty group for \a scene.
+ * Returns the active Local Volume blended group when bound on this thread, otherwise falls back
+ * to \a scene's global `post_processing` group.
+ */
+const IDProperty *DRW_post_process_get_effective_group(const Scene *scene, bool use_evaluated);
 
 /**
  * Returns true if at least one post-processing override is enabled on \a scene.

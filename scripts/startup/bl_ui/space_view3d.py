@@ -1121,6 +1121,13 @@ class VIEW3D_HT_header(Header):
             text="",
         )
 
+        # Unity-style Camera Navigation popover.
+        layout.popover(
+            panel="VIEW3D_PT_camera_navigation",
+            icon='CAMERA_DATA',
+            text="",
+        )
+
         # Gizmo toggle & popover.
         row = layout.row(align=True)
         # FIXME: place-holder icon.
@@ -2850,6 +2857,7 @@ class VIEW3D_MT_rendering_add(Menu):
         layout.operator("object.decal_projector_add", text="Decal Projector", icon='MOD_UVPROJECT')
         layout.operator("object.local_volumetric_fog_add", text="Local Volumetric Fog", icon='VOLUME_DATA')
         layout.operator("object.motion_blur_volume_add", text="Motion Blur Volume", icon='TIME')
+        layout.operator("object.post_process_volume_add", text="Post-Processing Volume", icon='SHADERFX')
         layout.operator("object.billboard_sprite_add", text="Sprite (Billboard)", icon='IMAGE_PLANE')
 
 
@@ -6710,6 +6718,41 @@ class VIEW3D_PT_collections(Panel):
         self._draw_collection(layout, view_layer, view.use_local_collections, view_layer.layer_collection, 0)
 
 
+class VIEW3D_PT_camera_navigation(Panel):
+    bl_space_type = 'VIEW_3D'
+    bl_region_type = 'HEADER'
+    bl_label = "Camera Navigation"
+    bl_ui_units_x = 14
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        inputs = context.preferences.inputs
+        walk = inputs.walk_navigation
+
+        layout.label(text="Camera Navigation")
+        col = layout.column(align=True)
+        col.column(heading="Easing").prop(walk, "use_easing", text="")
+        sub = col.column(align=True)
+        sub.active = walk.use_easing
+        sub.prop(walk, "easing_duration", text="Easing Duration", slider=True)
+
+        col.column(heading="Acceleration").prop(walk, "use_acceleration", text="")
+        sub = col.column(align=True)
+        sub.active = walk.use_acceleration
+        sub.prop(walk, "acceleration_speed", text="Acceleration Speed", slider=True)
+
+        col.prop(walk, "walk_speed_factor", text="Speed Modifier", slider=True)
+        col.prop(walk, "walk_speed", text="Speed", slider=True)
+        col.prop(walk, "walk_speed_min", text="Min")
+        col.prop(walk, "walk_speed_max", text="Max")
+
+        layout.separator()
+        layout.column(heading="Unity Controls").prop(inputs, "use_unity_navigation", text="QWER + RMB Fly")
+
+
 class VIEW3D_PT_object_type_visibility(Panel):
     bl_space_type = 'VIEW_3D'
     bl_region_type = 'HEADER'
@@ -9615,6 +9658,7 @@ classes = (
     VIEW3D_PT_view3d_lock,
     VIEW3D_PT_view3d_cursor,
     VIEW3D_PT_collections,
+    VIEW3D_PT_camera_navigation,
     VIEW3D_PT_object_type_visibility,
     VIEW3D_PT_grease_pencil,
     VIEW3D_PT_annotation_onion,

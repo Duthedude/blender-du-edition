@@ -634,6 +634,12 @@ static void buttons_operatortypes()
   WM_operatortype_append(BUTTONS_OT_context_menu);
   WM_operatortype_append(BUTTONS_OT_file_browse);
   WM_operatortype_append(BUTTONS_OT_directory_browse);
+  WM_operatortype_append(BUTTONS_OT_addons_sort_cycle);
+  WM_operatortype_append(BUTTONS_OT_addons_manage_toggle);
+  WM_operatortype_append(BUTTONS_OT_addons_category_add);
+  WM_operatortype_append(BUTTONS_OT_addons_category_rename);
+  WM_operatortype_append(BUTTONS_OT_addons_category_delete);
+  WM_operatortype_append(BUTTONS_OT_addons_category_assign);
 }
 
 static void buttons_keymap(wmKeyConfig *keyconf)

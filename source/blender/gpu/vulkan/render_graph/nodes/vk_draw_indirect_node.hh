@@ -23,6 +23,11 @@ struct VKDrawIndirectData {
   VkDeviceSize offset;
   uint32_t draw_count;
   uint32_t stride;
+  /* Optional GPU draw count buffer (VK_KHR_draw_indirect_count). Stored outside VKRenderGraphNode
+   * so sizeof(VKRenderGraphNode) <= 104 invariant stays untouched. */
+  VKResourceWithHandle<VkBuffer> count_buffer;
+  VkDeviceSize count_buffer_offset;
+  uint32_t max_draw_count;
 
   void reset()
   {
@@ -32,6 +37,9 @@ struct VKDrawIndirectData {
     offset = 0;
     draw_count = 0;
     stride = 0;
+    count_buffer = {};
+    count_buffer_offset = 0;
+    max_draw_count = 0;
   }
 };
 
@@ -76,6 +84,10 @@ class VKDrawIndirectNode : public VKDrawNodeInfo<VKNodeType::DRAW_INDIRECT,
     vk_vertex_buffer_bindings_build_links(resources, links, data.vertex_buffers);
     ResourceWithStamp buffer_resource = resources.get_buffer(data.indirect_buffer);
     links.buffers.append({buffer_resource, VK_ACCESS_INDIRECT_COMMAND_READ_BIT});
+    if (data.count_buffer.vk_handle != VK_NULL_HANDLE) {
+      ResourceWithStamp count_resource = resources.get_buffer(data.count_buffer);
+      links.buffers.append({count_resource, VK_ACCESS_INDIRECT_COMMAND_READ_BIT});
+    }
   }
 
   /**
@@ -96,7 +108,15 @@ class VKDrawIndirectNode : public VKDrawNodeInfo<VKNodeType::DRAW_INDIRECT,
     vk_vertex_buffer_bindings_build_commands(
         command_buffer, data.vertex_buffers, r_bound_pipelines.graphics.vertex_buffers);
 
-    if (command_buffer.use_multi_draw_indirect) {
+    if (data.count_buffer.vk_handle != VK_NULL_HANDLE) {
+      command_buffer.draw_indirect_count(data.indirect_buffer,
+                                         data.offset,
+                                         data.count_buffer,
+                                         data.count_buffer_offset,
+                                         data.max_draw_count,
+                                         data.stride);
+    }
+    else if (command_buffer.use_multi_draw_indirect) {
       command_buffer.draw_indirect(
           data.indirect_buffer, data.offset, data.draw_count, data.stride);
     }

@@ -121,6 +121,7 @@ static const EnumPropertyItem rna_enum_mesh_remesh_mode_items[] = {
 #  include "BKE_mesh.hh"
 #  include "BKE_mesh_runtime.hh"
 #  include "BKE_report.hh"
+#  include "BKE_virtual_geometry.hh"
 
 #  include "DEG_depsgraph.hh"
 
@@ -1966,6 +1967,11 @@ static bool rna_Mesh_is_editmode_get(PointerRNA *ptr)
   return (mesh->runtime->edit_mesh != nullptr);
 }
 
+static bool rna_Mesh_vg_enabled_get(PointerRNA *ptr)
+{
+  return BKE_mesh_vg_is_enabled(rna_mesh(ptr));
+}
+
 static bool rna_Mesh_materials_override_apply(Main *bmain,
                                               RNAPropertyOverrideApplyContext &rnaapply_ctx)
 {
@@ -3397,6 +3403,37 @@ static void rna_def_mesh(BlenderRNA *brna)
   RNA_def_property_boolean_funcs(prop, "rna_Mesh_is_editmode_get", nullptr);
   RNA_def_property_clear_flag(prop, PROP_EDITABLE);
   RNA_def_property_ui_text(prop, "Is Editmode", "True when used in editmode");
+
+  /* Virtual Geometry read-only metadata. */
+  prop = RNA_def_property(srna, "vg_enabled", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop, "rna_Mesh_vg_enabled_get", nullptr);
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop,
+      "Virtual Geometry Enabled",
+      "True when this mesh uses a clustered Virtual Geometry DAG (.vgbin) cache");
+
+  prop = RNA_def_property(srna, "vg_orig_tri_count", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "vg_orig_tri_count");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Original Triangles", "Original triangle count stored in the .vgbin cache");
+
+  prop = RNA_def_property(srna, "vg_cluster_count", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "vg_cluster_count");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(
+      prop, "Cluster Count", "Total DAG clusters stored in the .vgbin cache");
+
+  prop = RNA_def_property(srna, "vg_lod_levels", PROP_INT, PROP_UNSIGNED);
+  RNA_def_property_int_sdna(prop, nullptr, "vg_lod_levels");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "LOD Levels", "Number of DAG hierarchy levels");
+
+  prop = RNA_def_property(srna, "vg_cache_path", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "vg_cache_relpath");
+  RNA_def_property_clear_flag(prop, PROP_EDITABLE);
+  RNA_def_property_ui_text(prop, "Cache Path", "Path to the .vgbin clustered geometry cache");
 
   /* pointers */
   rna_def_animdata_common(srna);

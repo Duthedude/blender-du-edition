@@ -89,7 +89,8 @@ void RenderBuffers::acquire(int2 extent, gpu::TextureFormat raycast_depth_format
   vector_tx.acquire_2d(extent, vector_tx_format(), usage_attachment_read_write);
   const bool need_raycast_depth = inst_.pipelines.has_raycast;
   const bool need_object_id = need_raycast_depth || !inst_.uniform_data.decal_projectors.is_empty() ||
-                              inst_.edge_fusion.enabled() || inst_.custom_passes.needs_gbuffer();
+                              inst_.edge_fusion.enabled() || inst_.custom_passes.needs_gbuffer() ||
+                              inst_.vg.has_instances();
   const bool need_prepass_normal = need_object_id || inst_.edge_detection.enabled() ||
                                    inst_.rtao.enabled() || inst_.ssao.enabled() ||
                                    inst_.rt_shadows.enabled() || inst_.rtdi.enabled() ||

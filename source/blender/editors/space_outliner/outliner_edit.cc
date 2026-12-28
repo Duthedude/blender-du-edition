@@ -1729,13 +1729,14 @@ void outliner_scroll_to_active(SpaceOutliner *space_outliner, ARegion *region, s
   }
 }
 
-static wmOperatorStatus outliner_show_active_exec(bContext *C, wmOperator * /*op*/)
+static wmOperatorStatus outliner_show_active_exec(bContext *C, wmOperator *op)
 {
   SpaceOutliner *space_outliner = CTX_wm_space_outliner(C);
   const Scene *scene = CTX_data_scene(C);
   ViewLayer *view_layer = CTX_data_view_layer(C);
   ARegion *region = CTX_wm_region(C);
   View2D *v2d = &region->v2d;
+  const bool frame_view3d = RNA_boolean_get(op->ptr, "frame_view3d");
 
   TreeElement *active_element = outliner_show_active_get_element(
       C, space_outliner, scene, view_layer);
@@ -1760,12 +1761,43 @@ static wmOperatorStatus outliner_show_active_exec(bContext *C, wmOperator * /*op
     int delta_y = ytop - v2d->cur.ymax;
 
     outliner_scroll_view(space_outliner, region, delta_y);
-  }
-  else {
-    return OPERATOR_CANCELLED;
+    ED_region_tag_redraw_no_rebuild(region);
   }
 
-  ED_region_tag_redraw_no_rebuild(region);
+  bool framed_any_view3d = false;
+  if (frame_view3d) {
+    if (bScreen *screen = CTX_wm_screen(C)) {
+      ScrArea *prev_area = CTX_wm_area(C);
+      ARegion *prev_region = CTX_wm_region(C);
+      wmOperatorType *ot_view_sel = WM_operatortype_find("VIEW3D_OT_view_selected", true);
+      if (ot_view_sel != nullptr) {
+        for (ScrArea &area : screen->areabase) {
+          if (area.spacetype != SPACE_VIEW3D) {
+            continue;
+          }
+          ARegion *win_region = BKE_area_find_region_type(&area, RGN_TYPE_WINDOW);
+          if (win_region == nullptr) {
+            continue;
+          }
+          CTX_wm_area_set(C, &area);
+          CTX_wm_region_set(C, win_region);
+          if (WM_operator_poll(C, ot_view_sel)) {
+            const wmOperatorStatus res = WM_operator_name_call_ptr(
+                C, ot_view_sel, wm::OpCallContext::ExecDefault, nullptr, nullptr);
+            if (res & OPERATOR_FINISHED) {
+              framed_any_view3d = true;
+            }
+          }
+        }
+        CTX_wm_area_set(C, prev_area);
+        CTX_wm_region_set(C, prev_region);
+      }
+    }
+  }
+
+  if (!active_element && !framed_any_view3d) {
+    return OPERATOR_CANCELLED;
+  }
 
   return OPERATOR_FINISHED;
 }
@@ -1781,6 +1813,14 @@ void OUTLINER_OT_show_active(wmOperatorType *ot)
   /* callbacks */
   ot->exec = outliner_show_active_exec;
   ot->poll = ED_operator_region_outliner_active;
+
+  PropertyRNA *prop = RNA_def_boolean(
+      ot->srna,
+      "frame_view3d",
+      false,
+      "Frame 3D View",
+      "Also frame selected object(s) in 3D Viewports (Unity Hierarchy F behavior)");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
 }
 
 /** \} */

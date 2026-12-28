@@ -70,6 +70,18 @@ enum {
 };
 
 enum {
+  HDRP_MAPPING_UV = 0,
+  HDRP_MAPPING_PLANAR = 1,
+  HDRP_MAPPING_TRIPLANAR = 2,
+};
+
+enum {
+  HDRP_PLANAR_AXIS_Z = 0,
+  HDRP_PLANAR_AXIS_X = 1,
+  HDRP_PLANAR_AXIS_Y = 2,
+};
+
+enum {
   HDRP_CUSTOM_BASE = 1 << 0,
   HDRP_CUSTOM_METALLIC = 1 << 1,
   HDRP_CUSTOM_ROUGHNESS = 1 << 2,
@@ -127,6 +139,42 @@ static const EnumPropertyItem rna_enum_hdrp_workflow_items[] = {
 static const EnumPropertyItem rna_enum_hdrp_height_mode_items[] = {
     {HDRP_HEIGHT_BUMP, "BUMP", 0, "Bump", "Screen/tangent-space bump mapping"},
     {HDRP_HEIGHT_DISPLACEMENT, "DISPLACEMENT", 0, "Displacement", "Surface displacement output"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem rna_enum_hdrp_mapping_mode_items[] = {
+    {HDRP_MAPPING_UV, "UV", 0, "UV", "Standard mesh UV coordinates"},
+    {HDRP_MAPPING_PLANAR, "PLANAR", 0, "Planar", "Single-axis World/Object planar projection"},
+    {HDRP_MAPPING_TRIPLANAR,
+     "TRIPLANAR",
+     0,
+     "Triplanar",
+     "HDRP 3-tap seamless triplanar projection (no UVs required)"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem rna_enum_hdrp_triplanar_space_items[] = {
+    {SHD_TRIPLANAR_SPACE_WORLD, "WORLD", 0, "World", "Project in World Space"},
+    {SHD_TRIPLANAR_SPACE_OBJECT, "OBJECT", 0, "Object", "Project in Object Space"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem rna_enum_hdrp_planar_axis_items[] = {
+    {HDRP_PLANAR_AXIS_Z, "Z", 0, "Z (Top)", "Project onto XY plane (top-down)"},
+    {HDRP_PLANAR_AXIS_X, "X", 0, "X", "Project onto YZ plane"},
+    {HDRP_PLANAR_AXIS_Y, "Y", 0, "Y", "Project onto XZ plane"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem rna_enum_hdrp_triplanar_sample_items[] = {
+    {SHD_TRIPLANAR_SAMPLE_3TAP, "TAP_3", 0, "3-Tap", "Exact 3-tap HDRP blending"},
+    {SHD_TRIPLANAR_SAMPLE_1TAP, "TAP_1", 0, "1-Tap", "Fast 1-tap stochastic blending"},
+    {0, nullptr, 0, nullptr, nullptr},
+};
+
+static const EnumPropertyItem rna_enum_hdrp_triplanar_normal_items[] = {
+    {SHD_TRIPLANAR_NORMAL_WHITEOUT, "WHITEOUT", 0, "Whiteout", "Fast Whiteout normal blending"},
+    {SHD_TRIPLANAR_NORMAL_RNM, "RNM", 0, "RNM", "Reoriented Normal Mapping (RNM)"},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -500,6 +548,7 @@ struct HDRPGraphInfo {
   bNode *emission_node = nullptr;
   bNode *blend_shader = nullptr;
   bNode *mapping = nullptr;
+  bNode *triplanar = nullptr;
   bNode *detail_mapping = nullptr;
 
   bNode *base_tex = nullptr;
@@ -917,6 +966,9 @@ static void inspect_hdrp_graph(const Material *ma, HDRPGraphInfo &info)
       if (STREQ(n->name, "du_hdrp_mapping")) {
         info.mapping = n;
       }
+      else if (STREQ(n->name, "du_hdrp_triplanar")) {
+        info.triplanar = n;
+      }
       else if (STREQ(n->name, "du_hdrp_detail_mapping")) {
         info.detail_mapping = n;
       }
@@ -1084,13 +1136,21 @@ static void inspect_hdrp_graph(const Material *ma, HDRPGraphInfo &info)
     }
   }
 
-  /* Also find an existing shared Mapping node if not named du_hdrp_mapping. */
-  if (!info.mapping && info.base_tex) {
-    const bNodeSocket *vin = sock_in_c(info.base_tex, "Vector"_ustr);
-    if (vin && vin->link && vin->link->fromnode &&
-        vin->link->fromnode->type_legacy == SH_NODE_MAPPING)
-    {
-      info.mapping = vin->link->fromnode;
+  /* Also find an existing shared Mapping or Triplanar node if not named du_hdrp_*. */
+  bNode *probe_texs[] = {info.base_tex, info.norm_tex, info.mask_tex, info.rough_tex, info.emis_tex};
+  for (bNode *pt : probe_texs) {
+    if (!pt) {
+      continue;
+    }
+    const bNodeSocket *vin = sock_in_c(pt, "Vector"_ustr);
+    if (vin && vin->link && vin->link->fromnode) {
+      bNode *fn = vin->link->fromnode;
+      if (!info.triplanar && fn->type_legacy == SH_NODE_TRIPLANAR) {
+        info.triplanar = fn;
+      }
+      else if (!info.mapping && fn->type_legacy == SH_NODE_MAPPING) {
+        info.mapping = fn;
+      }
     }
   }
 
@@ -1170,6 +1230,52 @@ static bNode *ensure_mapping_node(HDRPGraphInfo &info, const bool detail)
   return target;
 }
 
+static void set_triplanar_height_image(bNode *tri, Image *ima)
+{
+  if (!tri) {
+    return;
+  }
+  ID *new_id = ima ? &ima->id : nullptr;
+  if (tri->id == new_id) {
+    return;
+  }
+  if (tri->id) {
+    id_us_min(tri->id);
+  }
+  tri->id = new_id;
+  if (tri->id) {
+    id_us_plus(tri->id);
+  }
+}
+
+static bNode *ensure_triplanar_node(HDRPGraphInfo &info)
+{
+  bNodeTree *ntree = info.ntree;
+  if (!ntree) {
+    return nullptr;
+  }
+  if (!info.triplanar) {
+    const float bx = info.principled ? info.principled->location[0] : 0.0f;
+    const float by = info.principled ? info.principled->location[1] : 200.0f;
+    info.triplanar = get_or_create_named_node(
+        ntree, "du_hdrp_triplanar", SH_NODE_TRIPLANAR, bx - 1080.0f, by - 120.0f);
+    if (info.triplanar && info.mapping) {
+      float sc[3] = {1.0f, 1.0f, 1.0f};
+      float loc[3] = {0.0f, 0.0f, 0.0f};
+      get_sock_vec(sock_in_c(info.mapping, "Scale"), sc, 1.0f);
+      get_sock_vec(sock_in_c(info.mapping, "Location"), loc, 0.0f);
+      const float tri_sc[3] = {sc[0], sc[1], sc[1]};
+      const float tri_loc[3] = {loc[0], loc[1], 0.0f};
+      set_sock_vec(sock_in(info.triplanar, "Tiling"), tri_sc);
+      set_sock_vec(sock_in(info.triplanar, "Offset"), tri_loc);
+    }
+    if (info.triplanar && info.height_tex && info.height_tex->id) {
+      set_triplanar_height_image(info.triplanar, reinterpret_cast<Image *>(info.height_tex->id));
+    }
+  }
+  return info.triplanar;
+}
+
 static void connect_tex_to_mapping(HDRPGraphInfo &info, bNode *tex, const bool detail)
 {
   if (!tex || !info.ntree) {
@@ -1179,7 +1285,10 @@ static void connect_tex_to_mapping(HDRPGraphInfo &info, bNode *tex, const bool d
   if (!vin) {
     return;
   }
-  if (!detail && info.mapping) {
+  if (!detail && info.triplanar) {
+    replace_link(info.ntree, info.triplanar, sock_out(info.triplanar, "Vector"), tex, vin);
+  }
+  else if (!detail && info.mapping) {
     replace_link(info.ntree, info.mapping, sock_out(info.mapping, "Vector"), tex, vin);
   }
   else if (detail && info.detail_mapping) {
@@ -2673,6 +2782,9 @@ static void rna_Material_hdrp_height_map_set(PointerRNA *ptr,
     }
     set_tex_node_image(info.height_tex, ima, false);
     connect_tex_to_mapping(info, info.height_tex, false);
+    if (info.triplanar) {
+      set_triplanar_height_image(info.triplanar, ima);
+    }
     const int mode = info.disp ? HDRP_HEIGHT_DISPLACEMENT :
                      info.bump ? HDRP_HEIGHT_BUMP :
                                  hdrp_idp_get_int(ma, IDP_HEIGHT_MODE, HDRP_HEIGHT_BUMP);
@@ -2683,6 +2795,9 @@ static void rna_Material_hdrp_height_map_set(PointerRNA *ptr,
     remove_named_node(info.ntree, "du_hdrp_disp");
     if (info.height_tex && is_hdrp_node(info.height_tex, "du_hdrp_height_tex")) {
       remove_named_node(info.ntree, "du_hdrp_height_tex");
+    }
+    if (info.triplanar && is_hdrp_node(info.triplanar, "du_hdrp_triplanar")) {
+      set_triplanar_height_image(info.triplanar, nullptr);
     }
     info.bump = info.disp = info.height_tex = nullptr;
     rebuild_normal_chain(info);
@@ -2971,7 +3086,10 @@ static void rna_Material_hdrp_tiling_get(PointerRNA *ptr, float values[2])
   HDRPGraphInfo info;
   inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
   float sc[3] = {1.0f, 1.0f, 1.0f};
-  if (info.mapping) {
+  if (info.triplanar) {
+    get_sock_vec(sock_in_c(info.triplanar, "Tiling"), sc, 1.0f);
+  }
+  else if (info.mapping) {
     get_sock_vec(sock_in_c(info.mapping, "Scale"), sc, 1.0f);
   }
   values[0] = sc[0];
@@ -2984,6 +3102,13 @@ static void rna_Material_hdrp_tiling_set(PointerRNA *ptr, const float values[2])
   HDRPGraphInfo info;
   inspect_hdrp_graph(ma, info);
   if (!info.ntree) {
+    return;
+  }
+  if (info.triplanar) {
+    const float sc[3] = {values[0], values[1], values[1]};
+    set_sock_vec(sock_in(info.triplanar, "Tiling"), sc);
+    connect_all_base_tex_to_mapping(info);
+    tag_ntree_dirty(ma);
     return;
   }
   bNode *mp = ensure_mapping_node(info, false);
@@ -3001,7 +3126,10 @@ static void rna_Material_hdrp_offset_get(PointerRNA *ptr, float values[2])
   HDRPGraphInfo info;
   inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
   float loc[3] = {0.0f, 0.0f, 0.0f};
-  if (info.mapping) {
+  if (info.triplanar) {
+    get_sock_vec(sock_in_c(info.triplanar, "Offset"), loc, 0.0f);
+  }
+  else if (info.mapping) {
     get_sock_vec(sock_in_c(info.mapping, "Location"), loc, 0.0f);
   }
   values[0] = loc[0];
@@ -3016,6 +3144,13 @@ static void rna_Material_hdrp_offset_set(PointerRNA *ptr, const float values[2])
   if (!info.ntree) {
     return;
   }
+  if (info.triplanar) {
+    const float loc[3] = {values[0], values[1], 0.0f};
+    set_sock_vec(sock_in(info.triplanar, "Offset"), loc);
+    connect_all_base_tex_to_mapping(info);
+    tag_ntree_dirty(ma);
+    return;
+  }
   bNode *mp = ensure_mapping_node(info, false);
   if (!mp) {
     return;
@@ -3024,6 +3159,308 @@ static void rna_Material_hdrp_offset_set(PointerRNA *ptr, const float values[2])
   set_sock_vec(sock_in(mp, "Location"), loc);
   connect_all_base_tex_to_mapping(info);
   tag_ntree_dirty(ma);
+}
+
+/* Triplanar / Planar Mapping Mode & Controls */
+static int rna_Material_hdrp_mapping_mode_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (!info.triplanar || !info.triplanar->storage) {
+    return HDRP_MAPPING_UV;
+  }
+  const auto *st = static_cast<const NodeShaderTriplanar *>(info.triplanar->storage);
+  return (st->projection == SHD_TRIPLANAR_PROJ_TRIPLANAR) ? HDRP_MAPPING_TRIPLANAR :
+                                                            HDRP_MAPPING_PLANAR;
+}
+
+static void rna_Material_hdrp_mapping_mode_set(PointerRNA *ptr, int val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (!ensure_output_and_principled(ma, info) || !info.ntree) {
+    return;
+  }
+  if (val == HDRP_MAPPING_UV) {
+    if (info.triplanar) {
+      float sc[3] = {1.0f, 1.0f, 1.0f};
+      float loc[3] = {0.0f, 0.0f, 0.0f};
+      get_sock_vec(sock_in_c(info.triplanar, "Tiling"), sc, 1.0f);
+      get_sock_vec(sock_in_c(info.triplanar, "Offset"), loc, 0.0f);
+      const bool non_default = (std::abs(sc[0] - 1.0f) > 1e-4f || std::abs(sc[1] - 1.0f) > 1e-4f ||
+                                std::abs(loc[0]) > 1e-4f || std::abs(loc[1]) > 1e-4f);
+      bNode *tri_old = info.triplanar;
+      info.triplanar = nullptr;
+      if (non_default || info.mapping) {
+        bNode *mp = ensure_mapping_node(info, false);
+        if (mp) {
+          const float m_sc[3] = {sc[0], sc[1], 1.0f};
+          const float m_loc[3] = {loc[0], loc[1], 0.0f};
+          set_sock_vec(sock_in(mp, "Scale"), m_sc);
+          set_sock_vec(sock_in(mp, "Location"), m_loc);
+        }
+        connect_all_base_tex_to_mapping(info);
+      }
+      else {
+        bNode *texs[] = {info.base_tex,
+                         info.mask_tex,
+                         info.metal_tex,
+                         info.rough_tex,
+                         info.ao_tex,
+                         info.norm_tex,
+                         info.height_tex,
+                         info.coat_tex,
+                         info.sss_tex,
+                         info.emis_tex};
+        for (bNode *t : texs) {
+          if (t) {
+            if (bNodeSocket *vin = sock_in(t, "Vector")) {
+              if (vin->link && vin->link->fromnode == tri_old) {
+                bke::node_remove_socket_links(*info.ntree, *vin);
+              }
+            }
+          }
+        }
+      }
+      if (is_hdrp_node(tri_old, "du_hdrp_triplanar")) {
+        remove_named_node(info.ntree, "du_hdrp_triplanar");
+      }
+    }
+    tag_ntree_dirty(ma);
+    return;
+  }
+
+  bNode *tri = ensure_triplanar_node(info);
+  if (!tri || !tri->storage) {
+    return;
+  }
+  auto *st = static_cast<NodeShaderTriplanar *>(tri->storage);
+  if (val == HDRP_MAPPING_TRIPLANAR) {
+    st->projection = SHD_TRIPLANAR_PROJ_TRIPLANAR;
+  }
+  else {
+    if (st->projection == SHD_TRIPLANAR_PROJ_TRIPLANAR) {
+      st->projection = SHD_TRIPLANAR_PROJ_PLANAR_Z;
+    }
+  }
+  BKE_ntree_update_tag_node_property(info.ntree, tri);
+  connect_all_base_tex_to_mapping(info);
+  tag_ntree_dirty(ma);
+}
+
+static int rna_Material_hdrp_triplanar_space_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (info.triplanar && info.triplanar->storage) {
+    return int(static_cast<const NodeShaderTriplanar *>(info.triplanar->storage)->space);
+  }
+  return SHD_TRIPLANAR_SPACE_WORLD;
+}
+
+static void rna_Material_hdrp_triplanar_space_set(PointerRNA *ptr, int val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar && info.triplanar->storage) {
+    static_cast<NodeShaderTriplanar *>(info.triplanar->storage)->space = uint8_t(val);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static int rna_Material_hdrp_triplanar_axis_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (info.triplanar && info.triplanar->storage) {
+    const uint8_t p = static_cast<const NodeShaderTriplanar *>(info.triplanar->storage)->projection;
+    if (p == SHD_TRIPLANAR_PROJ_PLANAR_X) {
+      return HDRP_PLANAR_AXIS_X;
+    }
+    if (p == SHD_TRIPLANAR_PROJ_PLANAR_Y) {
+      return HDRP_PLANAR_AXIS_Y;
+    }
+  }
+  return HDRP_PLANAR_AXIS_Z;
+}
+
+static void rna_Material_hdrp_triplanar_axis_set(PointerRNA *ptr, int val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar && info.triplanar->storage) {
+    auto *st = static_cast<NodeShaderTriplanar *>(info.triplanar->storage);
+    st->projection = (val == HDRP_PLANAR_AXIS_X) ? SHD_TRIPLANAR_PROJ_PLANAR_X :
+                     (val == HDRP_PLANAR_AXIS_Y) ? SHD_TRIPLANAR_PROJ_PLANAR_Y :
+                                                   SHD_TRIPLANAR_PROJ_PLANAR_Z;
+    BKE_ntree_update_tag_node_property(info.ntree, info.triplanar);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static int rna_Material_hdrp_triplanar_sample_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (info.triplanar && info.triplanar->storage) {
+    return int(static_cast<const NodeShaderTriplanar *>(info.triplanar->storage)->sample_mode);
+  }
+  return SHD_TRIPLANAR_SAMPLE_3TAP;
+}
+
+static void rna_Material_hdrp_triplanar_sample_set(PointerRNA *ptr, int val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar && info.triplanar->storage) {
+    static_cast<NodeShaderTriplanar *>(info.triplanar->storage)->sample_mode = uint8_t(val);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static int rna_Material_hdrp_triplanar_normal_blend_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (info.triplanar && info.triplanar->storage) {
+    return int(static_cast<const NodeShaderTriplanar *>(info.triplanar->storage)->normal_blend);
+  }
+  return SHD_TRIPLANAR_NORMAL_WHITEOUT;
+}
+
+static void rna_Material_hdrp_triplanar_normal_blend_set(PointerRNA *ptr, int val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar && info.triplanar->storage) {
+    static_cast<NodeShaderTriplanar *>(info.triplanar->storage)->normal_blend = uint8_t(val);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static float rna_Material_hdrp_triplanar_blend_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  return info.triplanar ? get_sock_float(sock_in_c(info.triplanar, "Blend"), 4.0f) : 4.0f;
+}
+
+static void rna_Material_hdrp_triplanar_blend_set(PointerRNA *ptr, float val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar) {
+    set_sock_float(sock_in(info.triplanar, "Blend"), std::clamp(val, 0.01f, 64.0f));
+    tag_ntree_dirty(ma);
+  }
+}
+
+static float rna_Material_hdrp_triplanar_height_contrast_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  return info.triplanar ? get_sock_float(sock_in_c(info.triplanar, "Height Contrast"), 0.0f) :
+                          0.0f;
+}
+
+static void rna_Material_hdrp_triplanar_height_contrast_set(PointerRNA *ptr, float val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar) {
+    set_sock_float(sock_in(info.triplanar, "Height Contrast"), std::clamp(val, 0.0f, 10.0f));
+    tag_ntree_dirty(ma);
+  }
+}
+
+static float rna_Material_hdrp_triplanar_rotation_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  float rot[3] = {0.0f, 0.0f, 0.0f};
+  if (info.triplanar) {
+    get_sock_vec(sock_in_c(info.triplanar, "Rotation"), rot, 0.0f);
+  }
+  return rot[2];
+}
+
+static void rna_Material_hdrp_triplanar_rotation_set(PointerRNA *ptr, float val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar) {
+    const float rot[3] = {val, val, val};
+    set_sock_vec(sock_in(info.triplanar, "Rotation"), rot);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static bool rna_Material_hdrp_triplanar_anti_tile_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  if (info.triplanar && info.triplanar->storage) {
+    return static_cast<const NodeShaderTriplanar *>(info.triplanar->storage)->anti_tile != 0;
+  }
+  return false;
+}
+
+static void rna_Material_hdrp_triplanar_anti_tile_set(PointerRNA *ptr, bool val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar && info.triplanar->storage) {
+    static_cast<NodeShaderTriplanar *>(info.triplanar->storage)->anti_tile = val ? 1 : 0;
+    BKE_ntree_update_tag_node_property(info.ntree, info.triplanar);
+    tag_ntree_dirty(ma);
+  }
+}
+
+static float rna_Material_hdrp_triplanar_anti_scale_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  return info.triplanar ? get_sock_float(sock_in_c(info.triplanar, "Anti-Tiling Scale"), 1.0f) :
+                          1.0f;
+}
+
+static void rna_Material_hdrp_triplanar_anti_scale_set(PointerRNA *ptr, float val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar) {
+    set_sock_float(sock_in(info.triplanar, "Anti-Tiling Scale"), std::clamp(val, 0.01f, 64.0f));
+    tag_ntree_dirty(ma);
+  }
+}
+
+static float rna_Material_hdrp_triplanar_anti_jitter_get(PointerRNA *ptr)
+{
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(static_cast<const Material *>(ptr->data), info);
+  return info.triplanar ? get_sock_float(sock_in_c(info.triplanar, "Anti-Tiling Jitter"), 1.0f) :
+                          1.0f;
+}
+
+static void rna_Material_hdrp_triplanar_anti_jitter_set(PointerRNA *ptr, float val)
+{
+  Material *ma = static_cast<Material *>(ptr->data);
+  HDRPGraphInfo info;
+  inspect_hdrp_graph(ma, info);
+  if (info.triplanar) {
+    set_sock_float(sock_in(info.triplanar, "Anti-Tiling Jitter"), std::clamp(val, 0.0f, 1.0f));
+    tag_ntree_dirty(ma);
+  }
 }
 
 static void rna_Material_hdrp_detail_tiling_get(PointerRNA *ptr, float values[2])
@@ -3776,6 +4213,108 @@ void rna_def_material_hdrp(StructRNA *srna)
   RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
 
   /* Tiling & Offset */
+  prop = RNA_def_property(srna, "hdrp_mapping_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_hdrp_mapping_mode_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_Material_hdrp_mapping_mode_get", "rna_Material_hdrp_mapping_mode_set", nullptr);
+  RNA_def_property_ui_text(prop, "Mapping", "Coordinate mapping mode for base surface textures");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING_LINKS, "rna_HDRPMaterial_update");
+
+  prop = RNA_def_property(srna, "hdrp_triplanar_space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_hdrp_triplanar_space_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_Material_hdrp_triplanar_space_get",
+                              "rna_Material_hdrp_triplanar_space_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Space", "World or Object space for planar/triplanar projection");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
+
+  prop = RNA_def_property(srna, "hdrp_triplanar_axis", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_hdrp_planar_axis_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_Material_hdrp_triplanar_axis_get",
+                              "rna_Material_hdrp_triplanar_axis_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Axis", "Projection axis for Planar mapping");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
+
+  prop = RNA_def_property(srna, "hdrp_triplanar_sample_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_hdrp_triplanar_sample_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_Material_hdrp_triplanar_sample_get",
+                              "rna_Material_hdrp_triplanar_sample_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Sampling", "3-Tap exact HDRP or 1-Tap stochastic triplanar");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
+
+  prop = RNA_def_property(srna, "hdrp_triplanar_normal_blend", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, rna_enum_hdrp_triplanar_normal_items);
+  RNA_def_property_enum_funcs(prop,
+                              "rna_Material_hdrp_triplanar_normal_blend_get",
+                              "rna_Material_hdrp_triplanar_normal_blend_set",
+                              nullptr);
+  RNA_def_property_ui_text(prop, "Normal Blend", "Triplanar normal map blending algorithm");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
+
+  def_hdrp_float_prop(srna,
+                      "hdrp_triplanar_blend",
+                      "Blend",
+                      "Triplanar transition sharpness exponent",
+                      "rna_Material_hdrp_triplanar_blend_get",
+                      "rna_Material_hdrp_triplanar_blend_set",
+                      0.01f,
+                      64.0f,
+                      16.0f,
+                      PROP_NONE);
+  def_hdrp_float_prop(srna,
+                      "hdrp_triplanar_height_contrast",
+                      "Height Blend",
+                      "Height-based triplanar seam contrast",
+                      "rna_Material_hdrp_triplanar_height_contrast_get",
+                      "rna_Material_hdrp_triplanar_height_contrast_set",
+                      0.0f,
+                      10.0f,
+                      5.0f,
+                      PROP_NONE);
+  def_hdrp_float_prop(srna,
+                      "hdrp_triplanar_rotation",
+                      "Rotation",
+                      "2D texture rotation angle for planar/triplanar projection",
+                      "rna_Material_hdrp_triplanar_rotation_get",
+                      "rna_Material_hdrp_triplanar_rotation_set",
+                      -1000.0f,
+                      1000.0f,
+                      6.2831853f,
+                      PROP_ANGLE);
+
+  prop = RNA_def_property(srna, "hdrp_triplanar_anti_tile", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(prop,
+                                 "rna_Material_hdrp_triplanar_anti_tile_get",
+                                 "rna_Material_hdrp_triplanar_anti_tile_set");
+  RNA_def_property_ui_text(prop, "Anti-Tiling", "Enable stochastic hexagonal anti-tiling");
+  RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_HDRPMaterial_update");
+
+  def_hdrp_float_prop(srna,
+                      "hdrp_triplanar_anti_tile_scale",
+                      "Scale",
+                      "Anti-tiling hex cell frequency",
+                      "rna_Material_hdrp_triplanar_anti_scale_get",
+                      "rna_Material_hdrp_triplanar_anti_scale_set",
+                      0.01f,
+                      64.0f,
+                      16.0f,
+                      PROP_NONE);
+  def_hdrp_float_prop(srna,
+                      "hdrp_triplanar_anti_tile_jitter",
+                      "Jitter",
+                      "Anti-tiling random offset and rotation variation",
+                      "rna_Material_hdrp_triplanar_anti_jitter_get",
+                      "rna_Material_hdrp_triplanar_anti_jitter_set",
+                      0.0f,
+                      1.0f,
+                      1.0f,
+                      PROP_FACTOR);
+
   prop = RNA_def_property(srna, "hdrp_tiling", PROP_FLOAT, PROP_XYZ);
   RNA_def_property_array(prop, 2);
   RNA_def_property_float_funcs(

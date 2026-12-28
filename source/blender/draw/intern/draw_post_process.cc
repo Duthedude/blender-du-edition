@@ -14,6 +14,24 @@
 
 namespace blender {
 
+void DRW_post_process_begin_view(Depsgraph *depsgraph,
+                                 const Scene *scene,
+                                 const float cam_world_pos[3],
+                                 bool use_evaluated)
+{
+  du_core_host::post_process_begin_view(depsgraph, scene, cam_world_pos, use_evaluated);
+}
+
+void DRW_post_process_end_view()
+{
+  du_core_host::post_process_end_view();
+}
+
+const IDProperty *DRW_post_process_get_effective_group(const Scene *scene, bool use_evaluated)
+{
+  return du_core_host::post_process_get_effective_group(scene, use_evaluated);
+}
+
 bool DRW_post_process_is_enabled(const Scene *scene, bool use_evaluated)
 {
   const DuCorePluginExports *fx = du_core_host::get_exports();

@@ -287,7 +287,9 @@ void combine_frag([[resource_table]] Combine &srt,
             if (srt.use_rtgi) {
               float4 rtgi_sample = texelFetch(srt.rtgi_tx, texel, 0);
               rtgi_w = clamp(rtgi_sample.a, 0.0f, 1.0f);
-              closure_indirect_light = mix(closure_indirect_light, rtgi_sample.rgb, rtgi_w);
+              closure_indirect_light = (rtgi_w >= 0.999f) ?
+                                           rtgi_sample.rgb :
+                                           mix(closure_indirect_light, rtgi_sample.rgb, rtgi_w);
             }
             if (rtao_active) {
               float3 alb_clamped = clamp(cl.color, float3(0.0f), float3(1.0f));
@@ -330,7 +332,9 @@ void combine_frag([[resource_table]] Combine &srt,
               rtr_used_w = clamp(rtr_sample.a, 0.0f, 1.0f);
               float direct_fade = 1.0f - smoothstep(0.15f, 0.35f, best_refl_rough);
               closure_direct_light *= (1.0f - rtr_used_w * direct_fade);
-              closure_indirect_light = mix(closure_indirect_light, rtr_sample.rgb, rtr_used_w);
+              closure_indirect_light = (rtr_used_w >= 0.999f) ?
+                                           rtr_sample.rgb :
+                                           mix(closure_indirect_light, rtr_sample.rgb, rtr_used_w);
             }
             if (rtao_active && cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
               if (rtao_spec_str > 1e-4f) {

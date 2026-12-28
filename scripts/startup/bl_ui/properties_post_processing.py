@@ -90,6 +90,13 @@ VOLUME_OVERRIDE_SPECS = {
         "icon": 'VIEWZOOM',
         "toggle": "use_pass_debug",
     },
+    "VIRTUAL_GEOMETRY": {
+        "category": "RENDERING",
+        "label": "Virtual Geometry",
+        "description": "Clustered micro-polygon LOD with 2-phase HZB culling & hybrid SW/HW Visibility Buffer (EEVEE Vulkan)",
+        "icon": 'MESH_ICOSPHERE',
+        "toggle": "use_virtual_geometry",
+    },
     "BLOOM": {
         "category": "POST_PROCESSING",
         "label": "Bloom",
@@ -632,11 +639,17 @@ def apply_profile_to_scene(profile, scene):
 
 
 def _on_scene_profile_changed(scene, context):
+    global _PROFILE_SYNCING
     if _PROFILE_SYNCING:
         return
     prof = getattr(scene, "post_processing_profile", None)
     if prof is not None:
         apply_profile_to_scene(prof, scene)
+        _PROFILE_SYNCING = True
+        try:
+            scene.post_processing_profile = None
+        finally:
+            _PROFILE_SYNCING = False
     _tag_redraw_context(context)
     _ensure_fg_timer(context)
 
@@ -703,6 +716,9 @@ class DuPostProcessProfile(bpy.types.NodeTree):
 
 
 def _on_pp_prop_update(_self, context):
+    owner = getattr(_self, "id_data", None)
+    if isinstance(owner, bpy.types.Object):
+        owner.update_tag()
     if not _PROFILE_SYNCING and context is not None and getattr(context, "scene", None) is not None:
         prof = getattr(context.scene, "post_processing_profile", None)
         if prof is not None and _self == context.scene.post_processing:
@@ -711,7 +727,51 @@ def _on_pp_prop_update(_self, context):
     _ensure_fg_timer(context)
 
 
+def _restore_all_vg_meshes_and_refresh(context):
+    scene = getattr(context, "scene", None) if context is not None else None
+    try:
+        if hasattr(bpy.ops.mesh, "vg_restore_all"):
+            bpy.ops.mesh.vg_restore_all()
+    except Exception:
+        pass
+    if scene is not None:
+        scene.update_tag()
+        for ob in scene.objects:
+            if ob.type == 'MESH':
+                ob.update_tag(refresh={'DATA'})
+    wm = getattr(context, "window_manager", None) if context is not None else None
+    if wm is not None:
+        for win in wm.windows:
+            scr = getattr(win, "screen", None)
+            if scr is None:
+                continue
+            for area in scr.areas:
+                if area.type in {'VIEW_3D', 'OUTLINER', 'PROPERTIES'}:
+                    area.tag_redraw()
+
+
+def _on_vg_toggle_update(self, context):
+    if not getattr(self, "use_virtual_geometry", False):
+        _restore_all_vg_meshes_and_refresh(context)
+    else:
+        scene = getattr(context, "scene", None) if context is not None else None
+        if scene is not None:
+            scene.update_tag()
+        wm = getattr(context, "window_manager", None) if context is not None else None
+        if wm is not None:
+            for win in wm.windows:
+                scr = getattr(win, "screen", None)
+                if scr is not None:
+                    for area in scr.areas:
+                        if area.type in {'VIEW_3D', 'OUTLINER', 'PROPERTIES'}:
+                            area.tag_redraw()
+    _on_pp_prop_update(self, context)
+
+
 def _on_lighting_pp_prop_update(_self, context):
+    owner = getattr(_self, "id_data", None)
+    if isinstance(owner, bpy.types.Object):
+        owner.update_tag()
     if context is not None and getattr(context, "scene", None) is not None:
         context.scene.update_tag()
     _on_pp_prop_update(_self, context)
@@ -1136,6 +1196,21 @@ def _reset_override_props(scene, override_id):
         pp.pd_show_sky_checker = True
         return
 
+    if override_id == "VIRTUAL_GEOMETRY":
+        pp = scene.post_processing
+        pp.use_virtual_geometry = True
+        pp.vg_pixel_error = 1.0
+        pp.vg_scope = 'AUTO_STATIC'
+        pp.vg_auto_min_tris = 4000
+        pp.vg_debug_view = 'OFF'
+        pp.vg_hzb_occlusion = True
+        pp.vg_sw_threshold_px = 32.0
+        pp.vg_vram_budget_mb = 768
+        pp.vg_rt_lod_tris = 8000
+        pp.vg_shadow_mode = 'RT_OR_PROXY'
+        pp.vg_use_workbench = True
+        return
+
     if override_id == "RT_SETTINGS":
         pp = scene.post_processing
         pp.use_rt_settings = True
@@ -1313,6 +1388,7 @@ def _reset_override_props(scene, override_id):
         pp.bloom_resolution_independent = True
         pp.bloom_anamorphic = 0.0
     elif override_id == "CHROMATIC_ABERRATION":
+        pp.ca_mode = 'RADIAL'
         pp.ca_intensity = 0.0
         pp.ca_max_samples = 6
     elif override_id == "COLOR_ADJUSTMENTS":
@@ -1359,12 +1435,12 @@ def _reset_override_props(scene, override_id):
         pp.smh_highlights_start = 0.55
         pp.smh_highlights_end = 1.0
     elif override_id == "SHARPENING_TOOLS":
-        pp.st_cas_intensity = 0.5
+        pp.st_cas_intensity = 0.35
         pp.st_cas_radius = 1.0
         pp.st_resolution_independent = True
-        pp.st_enable_lce = True
-        pp.st_lce_strength = 0.3
-        pp.st_lce_radius = 2.0
+        pp.st_enable_lce = False
+        pp.st_lce_strength = 0.25
+        pp.st_lce_radius = 2.5
     elif override_id == "SPLIT_TONING":
         pp.st_shadows = (0.5, 0.5, 0.5)
         pp.st_highlights = (0.5, 0.5, 0.5)
@@ -1414,6 +1490,15 @@ class ScenePostProcessingSettings(PropertyGroup):
 
     # 2. Chromatic Aberration
     use_chromatic_aberration: BoolProperty(name="Chromatic Aberration", default=False, update=_on_pp_prop_update)
+    ca_mode: EnumProperty(
+        name="Mode",
+        items=[
+            ('RADIAL', "Radial", "Radial lens edge dispersion"),
+            ('HORIZONTAL', "Horizontal", "Horizontal-only lateral dispersion (anamorphic / edge)"),
+        ],
+        default='RADIAL',
+        update=_on_pp_prop_update,
+    )
     ca_intensity: FloatProperty(name="Intensity", default=0.0, min=0.0, max=1.0, subtype='FACTOR', update=_on_pp_prop_update)
     ca_max_samples: IntProperty(name="Max Samples", default=6, min=3, max=24, update=_on_pp_prop_update)
 
@@ -1470,12 +1555,12 @@ class ScenePostProcessingSettings(PropertyGroup):
 
     # 7. Sharpening Tools
     use_sharpening_tools: BoolProperty(name="Sharpening Tools", default=False, update=_on_pp_prop_update)
-    st_cas_intensity: FloatProperty(name="Intensity", default=0.5, min=0.0, max=1.0, subtype='FACTOR', update=_on_pp_prop_update)
+    st_cas_intensity: FloatProperty(name="Intensity", default=0.35, min=0.0, max=1.0, subtype='FACTOR', update=_on_pp_prop_update)
     st_cas_radius: FloatProperty(name="Radius", default=1.0, min=0.1, max=4.0, update=_on_pp_prop_update)
     st_resolution_independent: BoolProperty(name="Resolution Independent", default=True, update=_on_pp_prop_update)
-    st_enable_lce: BoolProperty(name="Enable LCE", default=True, update=_on_pp_prop_update)
-    st_lce_strength: FloatProperty(name="Intensity", default=0.3, min=0.0, max=2.0, subtype='FACTOR', update=_on_pp_prop_update)
-    st_lce_radius: FloatProperty(name="Radius", default=2.0, min=0.5, max=8.0, update=_on_pp_prop_update)
+    st_enable_lce: BoolProperty(name="Enable LCE", default=False, update=_on_pp_prop_update)
+    st_lce_strength: FloatProperty(name="Intensity", default=0.25, min=0.0, max=2.0, subtype='FACTOR', update=_on_pp_prop_update)
+    st_lce_radius: FloatProperty(name="Radius", default=2.5, min=0.5, max=8.0, update=_on_pp_prop_update)
 
     # 8. Split Toning
     use_split_toning: BoolProperty(name="Split Toning", default=False, update=_on_pp_prop_update)
@@ -1581,6 +1666,110 @@ class ScenePostProcessingSettings(PropertyGroup):
         min=0.0,
         soft_max=4.0,
         subtype='FACTOR',
+        update=_on_pp_prop_update,
+    )
+
+    # Virtual Geometry (clustered DAG + VisBuffer)
+    use_virtual_geometry: BoolProperty(
+        name="Enable Virtual Geometry",
+        description="Enable GPU-driven clustered LOD & hybrid SW/HW Visibility Buffer rendering (EEVEE Vulkan)",
+        default=False,
+        update=_on_vg_toggle_update,
+    )
+    vg_pixel_error: FloatProperty(
+        name="Pixel Error",
+        description="Maximum allowed geometric error in screen pixels when selecting DAG LOD clusters",
+        default=1.0,
+        min=0.25,
+        max=8.0,
+        soft_max=4.0,
+        step=5,
+        precision=2,
+        subtype='PIXEL',
+        update=_on_pp_prop_update,
+    )
+    vg_scope: EnumProperty(
+        name="Mesh Scope",
+        description="Which meshes are rendered through Virtual Geometry",
+        items=(
+            ('AUTO_STATIC', "Auto Static Meshes", "Automatically virtualize static opaque meshes above Min Triangles (plus manually converted meshes)", 0),
+            ('MARKED_ONLY', "Marked Only", "Only meshes explicitly converted via Object Data > Virtual Geometry", 1),
+        ),
+        default='AUTO_STATIC',
+        update=_on_pp_prop_update,
+    )
+    vg_auto_min_tris: IntProperty(
+        name="Min Triangles",
+        description="Minimum triangle count for automatic static mesh virtualization",
+        default=4000,
+        min=256,
+        max=1000000,
+        step=500,
+        update=_on_pp_prop_update,
+    )
+    vg_debug_view: EnumProperty(
+        name="Debug View",
+        description="Visualize Virtual Geometry clusters, LOD levels, raster path, or overdraw",
+        items=(
+            ('OFF', "Off", "Normal shaded rendering", 0),
+            ('CLUSTERS', "Clusters", "Distinct hash color per cluster", 1),
+            ('LOD_LEVEL', "LOD Level", "Color ramp by DAG LOD depth", 2),
+            ('TRIANGLES', "Triangles", "Distinct hash color per micro-triangle", 3),
+            ('RASTER_SW_HW', "SW / HW Raster", "Green = Compute SW raster, Blue = HW indirect raster", 4),
+            ('OVERDRAW', "Overdraw", "Heatmap of pixel VisBuffer write contention", 5),
+            ('MATERIAL_PATH', "Material Path", "Cyan = Bindless Fast Path, Orange = GPUMaterial Fallback", 6),
+        ),
+        default='OFF',
+        update=_on_pp_prop_update,
+    )
+    vg_hzb_occlusion: BoolProperty(
+        name="2-Phase HZB Occlusion",
+        description="Cull occluded clusters using previous-frame HZB and re-test disoccluded clusters against current-frame HZB",
+        default=True,
+        update=_on_pp_prop_update,
+    )
+    vg_sw_threshold_px: FloatProperty(
+        name="SW Raster Threshold",
+        description="Screen-space cluster diameter (px) below which Compute SW rasterizer is used instead of HW indirect",
+        default=32.0,
+        min=4.0,
+        max=128.0,
+        subtype='PIXEL',
+        update=_on_pp_prop_update,
+    )
+    vg_vram_budget_mb: IntProperty(
+        name="VRAM Pool Budget (MB)",
+        description="Maximum VRAM budget for the paged Virtual Geometry cluster pool",
+        default=768,
+        min=128,
+        max=8192,
+        step=64,
+        update=_on_pp_prop_update,
+    )
+    vg_rt_lod_tris: IntProperty(
+        name="RT TLAS Budget / Mesh",
+        description="Target triangle budget of the RT-LOD slice fed into EEVEE RTSceneManager TLAS",
+        default=8000,
+        min=1000,
+        max=65000,
+        step=500,
+        update=_on_pp_prop_update,
+    )
+    vg_shadow_mode: EnumProperty(
+        name="Shadow Mode",
+        description="How Virtual Geometry meshes cast shadows",
+        items=(
+            ('RT_OR_PROXY', "RT / Proxy (Recommended)", "Use RT-LOD in RT Shadows/RTDI and Proxy LOD in VSM", 0),
+            ('PROXY_VSM', "Proxy VSM", "Cast VSM shadows from the lightweight proxy LOD", 1),
+            ('CLUSTER_VSM', "Cluster VSM", "Cull and rasterize clusters into active VSM shadow tiles", 2),
+        ),
+        default='RT_OR_PROXY',
+        update=_on_pp_prop_update,
+    )
+    vg_use_workbench: BoolProperty(
+        name="Use in Workbench",
+        description="Render Virtual Geometry meshes from the VisBuffer in Workbench viewport shading",
+        default=True,
         update=_on_pp_prop_update,
     )
 
@@ -2915,6 +3104,7 @@ class POST_PROCESSING_OT_add_override(Operator):
         elif self.override_id == "COLOR_CURVES":
             scene.view_settings.use_curve_mapping = True
         elif spec.get("toggle"):
+            _pp_materialize_override(scene.post_processing, self.override_id)
             setattr(scene.post_processing, spec["toggle"], True)
 
         prof = getattr(scene, "post_processing_profile", None)
@@ -2945,6 +3135,8 @@ class POST_PROCESSING_OT_remove_override(Operator):
             scene.view_settings.use_curve_mapping = False
         elif spec is not None and spec.get("toggle"):
             setattr(scene.post_processing, spec["toggle"], False)
+        if self.override_id == "VIRTUAL_GEOMETRY":
+            _restore_all_vg_meshes_and_refresh(context)
 
         items = [tok for tok in _get_active_overrides(scene) if tok != self.override_id]
         _set_active_overrides(scene, items)
@@ -3142,17 +3334,6 @@ class POST_PROCESSING_PT_volume_header(PostProcessingButtonsPanel, Panel):
 
     def draw(self, context):
         layout = self.layout
-        scene = context.scene
-
-        prow = layout.row(align=True)
-        prow.template_ID(
-            scene,
-            "post_processing_profile",
-            new="post_processing.profile_new",
-            unlink="post_processing.profile_unlink",
-        )
-        if getattr(scene, "post_processing_profile", None) is not None:
-            prow.operator("post_processing.profile_mark_asset", text="", icon='ASSET_MANAGER')
 
         row = layout.row(align=True)
         row.scale_y = 1.15
@@ -3280,6 +3461,7 @@ class POST_PROCESSING_PT_chromatic_aberration(_OverridePanelBase, Panel):
         layout.active = pp.use_chromatic_aberration
 
         col = layout.column(align=True)
+        col.prop(pp, "ca_mode")
         col.prop(pp, "ca_intensity")
         col.prop(pp, "ca_max_samples")
 
@@ -3692,6 +3874,10 @@ class POST_PROCESSING_PT_eevee_ssrt(PostProcessingButtonsPanel, Panel):
             if pp.use_rtgi:
                 over.append("Ray Traced Global Illumination")
             box.label(text=f"Overridden by {' & '.join(over)}.", icon='ERROR')
+        elif props.use_raytracing and pp.use_dlss_rr:
+            box = layout.box()
+            box.alert = True
+            box.label(text="Ray Reconstruction is disabled with Screen Space RT.", icon='INFO')
         elif props.use_raytracing and pp.use_ssr:
             box = layout.box()
             box.label(text="GGX reflections handled by Screen Space Reflections.", icon='INFO')
@@ -4025,6 +4211,54 @@ class POST_PROCESSING_PT_pass_debug_advanced(Panel):
         col.prop(pp, "pd_show_sky_checker")
 
 
+class POST_PROCESSING_PT_virtual_geometry(_OverridePanelBase, Panel):
+    bl_label = "Virtual Geometry"
+    _override_id = "VIRTUAL_GEOMETRY"
+    _toggle_prop = "use_virtual_geometry"
+
+    def draw(self, context):
+        pp = context.scene.post_processing
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        col = layout.column(align=True)
+        col.active = pp.use_virtual_geometry
+        col.prop(pp, "vg_pixel_error", slider=True)
+        col.prop(pp, "vg_scope")
+        if pp.vg_scope == 'AUTO_STATIC':
+            col.prop(pp, "vg_auto_min_tris")
+        col.prop(pp, "vg_debug_view")
+
+
+class POST_PROCESSING_PT_virtual_geometry_advanced(Panel):
+    bl_label = "Advanced"
+    bl_space_type = 'PROPERTIES'
+    bl_region_type = 'WINDOW'
+    bl_context = "post_processing"
+    bl_parent_id = "POST_PROCESSING_PT_virtual_geometry"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return context.scene is not None and _is_override_active(context.scene, "VIRTUAL_GEOMETRY")
+
+    def draw(self, context):
+        pp = context.scene.post_processing
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.active = pp.use_virtual_geometry
+
+        col = layout.column(align=True)
+        col.prop(pp, "vg_hzb_occlusion")
+        col.prop(pp, "vg_sw_threshold_px", slider=True)
+        col.prop(pp, "vg_vram_budget_mb")
+        col.prop(pp, "vg_rt_lod_tris")
+        col.prop(pp, "vg_shadow_mode")
+        col.prop(pp, "vg_use_workbench")
+
+
 class POST_PROCESSING_PT_edge_detection(_OverridePanelBase, Panel):
     bl_label = "Edge Detection Outline"
     _override_id = "EDGE_DETECTION_OUTLINE"
@@ -4219,7 +4453,12 @@ class POST_PROCESSING_PT_rt_ambient_occlusion(_OverridePanelBase, Panel):
         if pp.use_rtao and pp.use_ssao:
             box = layout.box()
             box.label(text="Overrides Screen Space Ambient Occlusion.", icon='INFO')
-        if pp.use_rtao and pp.use_dlss_rr and pp.dlss_rr_bypass_denoisers:
+        if (
+            pp.use_rtao
+            and pp.use_dlss_rr
+            and pp.dlss_rr_bypass_denoisers
+            and not context.scene.eevee.use_raytracing
+        ):
             box = layout.box()
             box.label(text="Denoise bypassed by Ray Reconstruction.", icon='INFO')
         layout.use_property_split = True
@@ -4425,7 +4664,12 @@ class POST_PROCESSING_PT_rt_shadows(_OverridePanelBase, Panel):
             box = layout.box()
             box.alert = True
             box.label(text="Bypassed: Direct Illumination traces shadows.", icon='ERROR')
-        elif pp.use_rt_shadows and pp.use_dlss_rr and pp.dlss_rr_bypass_denoisers:
+        elif (
+            pp.use_rt_shadows
+            and pp.use_dlss_rr
+            and pp.dlss_rr_bypass_denoisers
+            and not context.scene.eevee.use_raytracing
+        ):
             box = layout.box()
             box.label(text="Denoise bypassed by Ray Reconstruction.", icon='INFO')
         layout.use_property_split = True
@@ -4488,7 +4732,12 @@ class POST_PROCESSING_PT_rt_reflections(_OverridePanelBase, Panel):
             box = layout.box()
             box.alert = True
             box.label(text="Conflicts with Screen Space Ray Tracing.", icon='ERROR')
-        if pp.use_rtr and pp.use_dlss_rr and pp.dlss_rr_bypass_denoisers:
+        if (
+            pp.use_rtr
+            and pp.use_dlss_rr
+            and pp.dlss_rr_bypass_denoisers
+            and not scene.eevee.use_raytracing
+        ):
             box = layout.box()
             box.label(text="Denoise bypassed by Ray Reconstruction.", icon='INFO')
         layout.use_property_split = True
@@ -4557,7 +4806,12 @@ class POST_PROCESSING_PT_rt_direct_illumination(_OverridePanelBase, Panel):
             box = layout.box()
             box.alert = True
             box.label(text="Ray Traced Shadows override is redundant and bypassed.", icon='ERROR')
-        if pp.use_rtdi and pp.use_dlss_rr and pp.dlss_rr_bypass_denoisers:
+        if (
+            pp.use_rtdi
+            and pp.use_dlss_rr
+            and pp.dlss_rr_bypass_denoisers
+            and not context.scene.eevee.use_raytracing
+        ):
             box = layout.box()
             box.label(text="Denoise bypassed by Ray Reconstruction.", icon='INFO')
         layout.use_property_split = True
@@ -4634,8 +4888,14 @@ class POST_PROCESSING_PT_rt_ray_reconstruction(_OverridePanelBase, Panel):
             box = layout.box()
             box.label(text="Cycles is on, EEVEE required.", icon='INFO')
             return
-        pp = context.scene.post_processing
-        if pp.use_dlss_rr and not (
+        scene = context.scene
+        pp = scene.post_processing
+        ssrt_on = bool(scene.eevee.use_raytracing)
+        if pp.use_dlss_rr and ssrt_on:
+            box = layout.box()
+            box.alert = True
+            box.label(text="Disabled: not supported with Screen Space RT.", icon='ERROR')
+        elif pp.use_dlss_rr and not (
             pp.use_rtao or pp.use_rt_shadows or pp.use_rtdi or pp.use_rtr or pp.use_rtgi
         ):
             box = layout.box()
@@ -4643,7 +4903,7 @@ class POST_PROCESSING_PT_rt_ray_reconstruction(_OverridePanelBase, Panel):
         layout.use_property_split = True
         layout.use_property_decorate = False
         col = layout.column(align=True)
-        col.active = pp.use_dlss_rr
+        col.active = pp.use_dlss_rr and not ssrt_on
         col.prop(pp, "dlss_rr_quality")
         col.prop(pp, "dlss_rr_preset")
         col.prop(pp, "dlss_rr_bypass_denoisers")
@@ -4667,7 +4927,7 @@ class POST_PROCESSING_PT_rt_ray_reconstruction_advanced(PostProcessingButtonsPan
         pp = context.scene.post_processing
         layout.use_property_split = True
         layout.use_property_decorate = False
-        layout.active = pp.use_dlss_rr
+        layout.active = pp.use_dlss_rr and not context.scene.eevee.use_raytracing
         col = layout.column(align=True)
         col.prop(pp, "dlss_rr_use_hit_dist")
         col.operator("post_processing.dlss_rr_reset_history", icon='FILE_REFRESH')
@@ -4691,7 +4951,12 @@ class POST_PROCESSING_PT_rt_global_illumination(_OverridePanelBase, Panel):
             box = layout.box()
             box.alert = True
             box.label(text="Conflicts with Screen Space Ray Tracing.", icon='ERROR')
-        if pp.use_rtgi and pp.use_dlss_rr and pp.dlss_rr_bypass_denoisers:
+        if (
+            pp.use_rtgi
+            and pp.use_dlss_rr
+            and pp.dlss_rr_bypass_denoisers
+            and not scene.eevee.use_raytracing
+        ):
             box = layout.box()
             box.label(text="Denoise bypassed by Ray Reconstruction.", icon='INFO')
         layout.use_property_split = True
@@ -4776,6 +5041,8 @@ classes = (
     POST_PROCESSING_PT_depth_of_field,
     POST_PROCESSING_PT_pass_debug,
     POST_PROCESSING_PT_pass_debug_advanced,
+    POST_PROCESSING_PT_virtual_geometry,
+    POST_PROCESSING_PT_virtual_geometry_advanced,
     POST_PROCESSING_PT_edge_detection,
     POST_PROCESSING_PT_edge_detection_advanced,
     POST_PROCESSING_PT_edge_fusion,
@@ -5095,9 +5362,232 @@ def _poll_pp_profile(_self, nt):
     return nt.bl_idname == "DuPostProcessProfile"
 
 
+_OVERRIDE_PROP_EXACT = {
+    "CHROMATIC_ABERRATION": {"ca_intensity", "ca_max_samples", "ca_mode"},
+    "COLOR_ADJUSTMENTS": {"ca_post_exposure", "ca_contrast", "ca_color_filter", "ca_hue_shift", "ca_saturation"},
+    "SHARPENING_TOOLS": {
+        "st_cas_intensity", "st_cas_radius", "st_enable_lce",
+        "st_lce_radius", "st_lce_strength", "st_resolution_independent",
+    },
+    "SPLIT_TONING": {"st_balance", "st_highlights", "st_shadows"},
+}
+
+_OVERRIDE_PROP_PREFIX = {
+    "BLOOM": "bloom_",
+    "DEPTH_OF_FIELD": "dof_",
+    "FILM_GRAIN": "fg_",
+    "LIFT_GAMMA_GAIN": "lgg_",
+    "SCREEN_SPACE_LENS_FLARE": "lf_",
+    "SHADOWS_MIDTONES_HIGHLIGHTS": "smh_",
+    "TONEMAPPING": "tm_",
+    "VIGNETTE": "vig_",
+    "WHITE_BALANCE": "wb_",
+    "EDGE_DETECTION_OUTLINE": "ed_",
+    "PASS_DEBUG": "pd_",
+    "VIRTUAL_GEOMETRY": "vg_",
+    "INDIRECT_LIGHTING_CONTROLLER": "ilc_",
+    "SCREEN_SPACE_AMBIENT_OCCLUSION": "ssao_",
+    "SCREEN_SPACE_REFLECTIONS": "ssr_",
+    "RT_SETTINGS": "rt_",
+    "RT_AMBIENT_OCCLUSION": "rtao_",
+    "RT_SHADOWS": "rts_",
+    "RT_DIRECT_ILLUMINATION": "rtdi_",
+    "RT_REFLECTIONS": "rtr_",
+    "RT_GLOBAL_ILLUMINATION": "rtgi_",
+    "RT_RAY_RECONSTRUCTION": "dlss_rr_",
+}
+
+
+def _pp_prop_belongs_to_override(prop_name, override_id):
+    if prop_name in ("rna_type", "name", "tm_unified_mode"):
+        return False
+    spec = VOLUME_OVERRIDE_SPECS.get(override_id)
+    if spec is not None and spec.get("toggle") == prop_name:
+        return True
+    exact = _OVERRIDE_PROP_EXACT.get(override_id)
+    if exact is not None:
+        return prop_name in exact
+    pfx = _OVERRIDE_PROP_PREFIX.get(override_id)
+    if pfx is not None:
+        return prop_name.startswith(pfx)
+    low = override_id.lower()
+    return prop_name == f"use_cp_{low}" or prop_name.startswith(f"cp_{low}_")
+
+
+def _pp_materialize_override(pp, override_id):
+    if pp is None:
+        return
+    for prop in pp.bl_rna.properties:
+        ident = prop.identifier
+        if not _pp_prop_belongs_to_override(ident, override_id):
+            continue
+        if prop.is_readonly:
+            continue
+        try:
+            if ident not in pp.keys():
+                val = getattr(pp, ident)
+                if prop.type == 'FLOAT' and prop.is_array:
+                    setattr(pp, ident, tuple(float(x) for x in val))
+                elif prop.type == 'INT' and prop.is_array:
+                    setattr(pp, ident, tuple(int(x) for x in val))
+                elif prop.type != 'POINTER':
+                    setattr(pp, ident, val)
+        except Exception:
+            pass
+
+
+def _reset_override_props_on_pp(pp, override_id):
+    if pp is None:
+        return
+    spec = VOLUME_OVERRIDE_SPECS.get(override_id)
+    if spec is not None and spec.get("_is_custom_pass"):
+        for prop_name, default_val in spec.get("_cp_defaults", {}).items():
+            if hasattr(pp, prop_name):
+                try:
+                    setattr(pp, prop_name, default_val)
+                except Exception:
+                    pass
+        return
+    for prop in pp.bl_rna.properties:
+        ident = prop.identifier
+        if not _pp_prop_belongs_to_override(ident, override_id):
+            continue
+        if spec is not None and ident == spec.get("toggle"):
+            continue
+        if prop.is_readonly or prop.type == 'POINTER':
+            continue
+        try:
+            if prop.is_array:
+                setattr(pp, ident, tuple(prop.default_array))
+            else:
+                setattr(pp, ident, prop.default)
+        except Exception:
+            pass
+
+
+class _LocalPPSceneProxy:
+    def __init__(self, real_scene, ob):
+        self._real = real_scene
+        self.post_processing = ob.post_processing
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _LocalPPContextProxy:
+    def __init__(self, real_ctx, ob):
+        self._real = real_ctx
+        self.scene = _LocalPPSceneProxy(real_ctx.scene, ob)
+
+    def __getattr__(self, name):
+        return getattr(self._real, name)
+
+
+class _LocalPPFakePanel:
+    def __init__(self, layout):
+        self.layout = layout
+
+
+def _local_volume_panel_map():
+    panel_map = {
+        "BLOOM": (POST_PROCESSING_PT_bloom, None),
+        "CHROMATIC_ABERRATION": (POST_PROCESSING_PT_chromatic_aberration, None),
+        "COLOR_ADJUSTMENTS": (POST_PROCESSING_PT_color_adjustments, None),
+        "DEPTH_OF_FIELD": (POST_PROCESSING_PT_depth_of_field, None),
+        "FILM_GRAIN": (POST_PROCESSING_PT_film_grain, None),
+        "LIFT_GAMMA_GAIN": (POST_PROCESSING_PT_lift_gamma_gain, None),
+        "SCREEN_SPACE_LENS_FLARE": (POST_PROCESSING_PT_screen_space_lens_flare, None),
+        "SHADOWS_MIDTONES_HIGHLIGHTS": (POST_PROCESSING_PT_shadows_midtones_highlights, None),
+        "SHARPENING_TOOLS": (POST_PROCESSING_PT_sharpening_tools, None),
+        "SPLIT_TONING": (POST_PROCESSING_PT_split_toning, None),
+        "TONEMAPPING": (POST_PROCESSING_PT_tonemapping, POST_PROCESSING_PT_tonemapping_advanced),
+        "VIGNETTE": (POST_PROCESSING_PT_vignette, None),
+        "WHITE_BALANCE": (POST_PROCESSING_PT_white_balance, None),
+        "EDGE_DETECTION_OUTLINE": (POST_PROCESSING_PT_edge_detection, POST_PROCESSING_PT_edge_detection_advanced),
+        "PASS_DEBUG": (POST_PROCESSING_PT_pass_debug, POST_PROCESSING_PT_pass_debug_advanced),
+        "VIRTUAL_GEOMETRY": (POST_PROCESSING_PT_virtual_geometry, POST_PROCESSING_PT_virtual_geometry_advanced),
+        "INDIRECT_LIGHTING_CONTROLLER": (POST_PROCESSING_PT_indirect_lighting_controller, None),
+        "SCREEN_SPACE_AMBIENT_OCCLUSION": (POST_PROCESSING_PT_ssao, POST_PROCESSING_PT_ssao_advanced),
+        "SCREEN_SPACE_REFLECTIONS": (POST_PROCESSING_PT_ssr, POST_PROCESSING_PT_ssr_advanced),
+        "RT_SETTINGS": (POST_PROCESSING_PT_rt_settings, None),
+        "RT_AMBIENT_OCCLUSION": (POST_PROCESSING_PT_rt_ambient_occlusion, POST_PROCESSING_PT_rt_ambient_occlusion_advanced),
+        "RT_SHADOWS": (POST_PROCESSING_PT_rt_shadows, POST_PROCESSING_PT_rt_shadows_advanced),
+        "RT_DIRECT_ILLUMINATION": (POST_PROCESSING_PT_rt_direct_illumination, POST_PROCESSING_PT_rt_direct_illumination_advanced),
+        "RT_REFLECTIONS": (POST_PROCESSING_PT_rt_reflections, POST_PROCESSING_PT_rt_reflections_advanced),
+        "RT_GLOBAL_ILLUMINATION": (POST_PROCESSING_PT_rt_global_illumination, POST_PROCESSING_PT_rt_global_illumination_advanced),
+        "RT_RAY_RECONSTRUCTION": (POST_PROCESSING_PT_rt_ray_reconstruction, POST_PROCESSING_PT_rt_ray_reconstruction_advanced),
+    }
+    # Add dynamic Custom Passes
+    cp_by_id = {}
+    for cls in _dynamic_custom_pass_classes:
+        oid = getattr(cls, "_override_id", None)
+        if oid:
+            cp_by_id[oid] = [cls, None]
+    for cls in _dynamic_custom_pass_classes:
+        parent_id = getattr(cls, "bl_parent_id", "")
+        if parent_id:
+            for oid, pair in cp_by_id.items():
+                if getattr(pair[0], "bl_idname", "") == parent_id:
+                    pair[1] = cls
+    for oid, pair in cp_by_id.items():
+        panel_map[oid] = (pair[0], pair[1])
+    return panel_map
+
+
+def draw_local_volume_overrides(layout, context, ob):
+    if ob is None or not hasattr(ob, "post_processing"):
+        return
+    raw = ob.get(_OVERRIDES_PROP, "")
+    active_ids = [
+        tok for tok in str(raw).split(",")
+        if tok in VOLUME_OVERRIDE_SPECS and VOLUME_OVERRIDE_SPECS[tok].get("toggle")
+    ]
+    if not active_ids:
+        return
+
+    pp = ob.post_processing
+    proxy_ctx = _LocalPPContextProxy(context, ob)
+    panel_map = _local_volume_panel_map()
+
+    for oid in active_ids:
+        spec = VOLUME_OVERRIDE_SPECS[oid]
+        toggle = spec.get("toggle")
+        box = layout.box()
+        header, body = box.panel(f"ppv_ov_{oid}", default_closed=False)
+        hrow = header.row(align=True)
+        if toggle:
+            hrow.prop(pp, toggle, text="")
+        hrow.label(text=spec["label"])
+        rrow = hrow.row(align=True)
+        rrow.alignment = 'RIGHT'
+        op_rst = rrow.operator("object.pp_volume_reset_override", text="", icon='LOOP_BACK', emboss=False)
+        op_rst.override_id = oid
+        op_rem = rrow.operator("object.pp_volume_remove_override", text="", icon='X', emboss=False)
+        op_rem.override_id = oid
+
+        if body is not None:
+            pair = panel_map.get(oid)
+            if pair is not None:
+                main_cls, adv_cls = pair
+                try:
+                    main_cls.draw(_LocalPPFakePanel(body), proxy_ctx)
+                except Exception:
+                    pass
+                if adv_cls is not None:
+                    adv_hdr, adv_body = body.panel(f"ppv_ov_{oid}_adv", default_closed=True)
+                    adv_hdr.label(text="Advanced")
+                    if adv_body is not None:
+                        try:
+                            adv_cls.draw(_LocalPPFakePanel(adv_body), proxy_ctx)
+                        except Exception:
+                            pass
+
+
 def register_props():
     if not hasattr(bpy.types.Scene, "post_processing"):
         bpy.types.Scene.post_processing = PointerProperty(type=ScenePostProcessingSettings)
+    if not hasattr(bpy.types.Object, "post_processing"):
+        bpy.types.Object.post_processing = PointerProperty(type=ScenePostProcessingSettings)
     if not hasattr(DuPostProcessProfile, "post_processing"):
         DuPostProcessProfile.post_processing = PointerProperty(type=ScenePostProcessingSettings)
     if not hasattr(bpy.types.Scene, "post_processing_profile"):
@@ -5134,6 +5624,8 @@ def unregister_props():
         del bpy.types.Scene.post_processing_profile
     if hasattr(DuPostProcessProfile, "post_processing"):
         del DuPostProcessProfile.post_processing
+    if hasattr(bpy.types.Object, "post_processing"):
+        del bpy.types.Object.post_processing
     if hasattr(bpy.types.Scene, "post_processing"):
         del bpy.types.Scene.post_processing
 

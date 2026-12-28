@@ -28,6 +28,7 @@ class RayTracedAO {
   bool use_temporal_ = true;
   bool valid_history_ = false;
   int svgf_iterations_ = 4;
+  int progressive_count_ = 0;
   int2 history_extent_ = int2(0);
   uint32_t frame_counter_ = 0;
   float4x4 history_persmat_ = float4x4::identity();
@@ -38,6 +39,7 @@ class RayTracedAO {
 
   Texture dummy_white_tx_ = {"rtao_dummy_white_tx"};
   Texture dummy_rw_tx_ = {"rtao_dummy_rw_tx"};
+  Texture dummy_bent_rw_tx_ = {"rtao_dummy_bent_rw_tx"};
   /* Zero-copy ping-pong history textures: RGBA16F (vis, hit_norm, moment2, history_len). */
   Texture history_tx_[2] = {{"rtao_history_0"}, {"rtao_history_1"}};
   /* Persistent RG16F octahedral world-space Bent Normal history. */
@@ -90,6 +92,7 @@ class RayTracedAO {
   void sync();
   void render(View &view, int2 extent);
   void release_frame();
+  void free_history();
 
   void set_bypass_denoise(bool bypass)
   {

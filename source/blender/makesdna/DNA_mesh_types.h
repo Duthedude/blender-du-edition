@@ -344,6 +344,14 @@ struct Mesh {
    * free the data if they are passed to functions that expect run-time data.
    */
   bke::MeshRuntime *runtime = nullptr;
+
+  /* Virtual Geometry (Nanite) metadata — 280 bytes (35 * 8, SDNA-aligned). */
+  uint32_t vg_flag = 0;            /* bit 0: VG_ENABLED, bit 1: VG_HAS_BACKUP, bit 2: VG_AUTO */
+  uint32_t vg_orig_tri_count = 0;  /* Triangle count of the original high-poly mesh. */
+  uint32_t vg_cluster_count = 0;   /* Total cluster count across all DAG levels. */
+  uint32_t vg_lod_levels = 0;      /* DAG hierarchy depth. */
+  uint64_t vg_content_hash = 0;    /* XXH3_64 hash of geometry & material slots. */
+  char vg_cache_relpath[256] = {}; /* Path like "//vg_cache/<name>_<hash>.vgbin". */
 #ifdef __cplusplus
   /**
    * Array of vertex positions. Edges and face corners are defined by indices into this array.

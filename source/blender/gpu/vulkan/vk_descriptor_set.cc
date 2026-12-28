@@ -46,7 +46,8 @@ void VKDescriptorSetTracker::update_descriptor_set(VKContext &context,
   if ((shader.use_ray_query_get() || shader.use_bindless_get()) &&
       device.bindless_table().is_supported())
   {
-    device.bindless_table().append_access_info(access_info, shader.use_ray_query_get());
+    device.bindless_table().append_access_info(
+        access_info, shader.use_ray_query_get() || shader.use_vg_bindless_get());
   }
 
   /* Can we reuse previous descriptor set. */

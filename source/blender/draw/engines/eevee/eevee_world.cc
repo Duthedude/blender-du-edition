@@ -91,7 +91,9 @@ void World::sync()
     bl_world = scene_world_get();
   }
 
-  if (inst_.visual_env.pbr_sky_enabled() && inst_.visual_env.world_probe_needs_update()) {
+  if ((inst_.visual_env.pbr_sky_enabled() || inst_.visual_env.any_clouds_enabled()) &&
+      inst_.visual_env.world_probe_needs_update())
+  {
     has_update = true;
   }
 

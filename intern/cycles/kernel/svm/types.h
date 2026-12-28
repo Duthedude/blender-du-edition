@@ -420,6 +420,7 @@ enum NodeNormalMapSpace : uint {
   NODE_NORMAL_MAP_WORLD,
   NODE_NORMAL_MAP_BLENDER_OBJECT,
   NODE_NORMAL_MAP_BLENDER_WORLD,
+  NODE_NORMAL_MAP_TRIPLANAR,
 };
 
 enum NodeNormalMapConvention {

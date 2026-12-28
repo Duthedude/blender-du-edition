@@ -52,6 +52,7 @@ void eval_light([[resource_table]] EvalLight & /*srt*/,
   ctx.ray_step_count = uni.uniform_buf.shadow.step_count;
   ctx.rts_override_idx = -1;
   ctx.rts_override_vis = 1.0f;
+  ctx.cloud_sun_vis = 1.0f;
 
   ClosureUndetermined cl_reflect;
   cl_reflect.N = surfel.normal;

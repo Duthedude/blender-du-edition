@@ -146,6 +146,43 @@ void VKBatch::multi_draw_indirect(const VKStorageBuffer &indirect_buffer,
   }
 }
 
+void VKBatch::multi_draw_indirect_count(StorageBuf *indirect_buf,
+                                        intptr_t offset,
+                                        StorageBuf *count_buf,
+                                        intptr_t count_offset,
+                                        uint32_t max_draw_count,
+                                        intptr_t stride)
+{
+  ensure_data_uploaded();
+
+  VKContext &context = *VKContext::get();
+  render_graph::VKRenderGraph &graph = context.render_graph();
+  render_graph::VKResourceAccessInfo &resource_access_info = context.reset_and_get_access_info();
+
+  const VKVertexAttributeObject &vao = get_vertex_attribute_object(context);
+  VKFrameBuffer &framebuffer = *context.active_framebuffer_get();
+  framebuffer.rendering_ensure(context);
+
+  const VKStorageBuffer &indirect_buffer = *unwrap(unwrap(indirect_buf));
+  const VKStorageBuffer &count_buffer = *unwrap(unwrap(count_buf));
+
+  render_graph::VKNodeData<render_graph::VKDrawIndirectNode> node =
+      graph.alloc_node<render_graph::VKDrawIndirectNode>();
+  node.data.indirect_buffer = indirect_buffer.resource();
+  node.data.offset = offset;
+  node.data.draw_count = 0;
+  node.data.stride = uint32_t(stride);
+  node.data.count_buffer = count_buffer.resource();
+  node.data.count_buffer_offset = count_offset;
+  node.data.max_draw_count = max_draw_count;
+
+  vao.bind(node.data.vertex_buffers);
+  context.update_pipeline_data(framebuffer, prim_type, vao.vertex_input_key, node.data.graphics);
+
+  render_graph::VKDrawIndirectNode::CreateInfo create_info(resource_access_info);
+  node.finalize(graph, create_info);
+}
+
 const VKVertexAttributeObject &VKBatch::get_vertex_attribute_object(VKContext &context)
 {
   if (flag & GPU_BATCH_DIRTY) {

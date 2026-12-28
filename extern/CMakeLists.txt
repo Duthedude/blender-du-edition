@@ -107,6 +107,10 @@ if(WITH_VULKAN_BACKEND)
   add_subdirectory(volk)
 endif()
 
+if(EXISTS "${CMAKE_CURRENT_SOURCE_DIR}/meshoptimizer/src/clusterizer.cpp")
+  add_subdirectory(meshoptimizer_blender)
+endif()
+
 if(WITH_TRACY)
   add_subdirectory(tracy_profiler)
 endif()

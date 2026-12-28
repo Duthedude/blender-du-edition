@@ -150,6 +150,7 @@ class RTSceneManager {
     CachedMatTexRef tex_nrm{};
     CachedMatTexRef tex_alpha{};
     CachedMatTexRef tex_em_str{};
+    CachedMatTexRef tex_tri_height{};
     blender::Image *em_img = nullptr;
     blender::Image *em_str_img = nullptr;
     uint64_t last_seen_epoch = 0;
@@ -163,16 +164,17 @@ class RTSceneManager {
                                  uint32_t &r_tri_count,
                                  uint64_t &r_cache_key);
   bool is_mesh_closed_cached(uint64_t cache_key, const Mesh &mesh);
-  RTMaterialData extract_material_data(const blender::Material *bl_mat,
-                                       blender::Image *&r_em_image,
-                                       blender::Image *&r_em_str_image,
-                                       PersistentMaterialEntry *r_cache_out = nullptr) const;
   CachedFrameMaterial &get_cached_material_value(const blender::Material *bl_mat);
   uint32_t get_or_add_material(const blender::Material *bl_mat, RTMaterialData &r_mat);
   const EmissionTexGrid *get_emission_tex_grid(blender::Image *ima, int flags = 8) const;
 
  public:
   RTSceneManager(Instance &inst) : inst_(inst) {}
+
+  RTMaterialData extract_material_data(const blender::Material *bl_mat,
+                                       blender::Image *&r_em_image,
+                                       blender::Image *&r_em_str_image,
+                                       PersistentMaterialEntry *r_cache_out = nullptr) const;
 
   void init();
   void begin_sync();

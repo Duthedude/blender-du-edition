@@ -35,6 +35,7 @@ _modules = [
     "object_align",
     "object_quick_effects",
     "object_randomize_transform",
+    "post_process_volume",
     "presets",
     "render",
     "rigidbody",
@@ -71,6 +72,7 @@ def register():
         copy_global_transform,
         decal_projector,
         motion_blur_volume,
+        post_process_volume,
         volumetric_lighting,
     )
 
@@ -83,6 +85,7 @@ def register():
     copy_global_transform.register()
     decal_projector.register()
     motion_blur_volume.register()
+    post_process_volume.register()
     volumetric_lighting.register()
 
 
@@ -94,10 +97,12 @@ def unregister():
         copy_global_transform,
         decal_projector,
         motion_blur_volume,
+        post_process_volume,
         volumetric_lighting,
     )
 
     volumetric_lighting.unregister()
+    post_process_volume.unregister()
     motion_blur_volume.unregister()
     decal_projector.unregister()
     bone_selection_sets.unregister()

@@ -57,7 +57,8 @@ class Origins : Overlay {
       }
       if (ob->type == OB_EMPTY &&
           (ob->empty_drawtype == OB_EMPTY_DECAL || ob->empty_drawtype == OB_EMPTY_MOTION_BLUR ||
-           ob->empty_drawtype == OB_EMPTY_LOCAL_FOG || (ob->pd && ob->pd->forcefield != 0)))
+           ob->empty_drawtype == OB_EMPTY_LOCAL_FOG ||
+           ob->empty_drawtype == OB_EMPTY_POST_PROCESS || (ob->pd && ob->pd->forcefield != 0)))
       {
         return;
       }

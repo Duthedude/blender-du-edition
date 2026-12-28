@@ -29,6 +29,7 @@
 #include "BLI_vector.hh"
 
 #include "BKE_context.hh"
+#include "BKE_decal_projector.hh"
 #include "BKE_global.hh"
 #include "BKE_layer.hh"
 #include "BKE_lib_id.hh"
@@ -88,6 +89,9 @@ static void shader_get_from_context(const bContext *C,
                ob->decal_projector != nullptr && ob->decal_projector->material != nullptr)
       {
         Material *ma = ob->decal_projector->material;
+        if (ma->nodetree == nullptr || ma->nodetree->all_nodes().is_empty()) {
+          BKE_decal_material_ensure_nodetree(ma);
+        }
         *r_id = &ma->id;
         *r_ntree = ma->nodetree;
       }
@@ -1110,6 +1114,7 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat)
       iter_shader_to_rgba_depth_count(localtree, &node, max_depth);
     }
   }
+  node_shader_triplanar_gpu_cache_begin(mat, localtree);
   for (int depth = max_depth; depth >= 0; depth--) {
     ntreeExecGPUNodes(exec, mat, output, &depth);
     for (bNode &node : localtree->nodes) {
@@ -1118,6 +1123,7 @@ void ntreeGPUMaterialNodes(bNodeTree *localtree, GPUMaterial *mat)
       }
     }
   }
+  node_shader_triplanar_gpu_cache_end(mat);
   ntreeShaderEndExecTree(exec);
 }
 

@@ -25,6 +25,7 @@
 #include "BLI_math_base.hh"
 #include "BLI_math_base_safe.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_sampling.hh"
 
@@ -105,11 +106,7 @@ void Sampling::init(const Scene *scene)
   clamp_data_.reflection_lighting_scale = 1.0f;
   clamp_data_.reflection_probe_scale = 1.0f;
   {
-    const Scene *orig_scene = DEG_get_original(scene);
-    const Scene *src = orig_scene ? orig_scene : scene;
-    const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-    const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                      nullptr;
+    const IDProperty *pp = DRW_post_process_get_effective_group(scene, false);
     if (pp != nullptr && pp->type == IDP_GROUP) {
       auto read_bool = [&](const char *name) -> bool {
         const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, name);

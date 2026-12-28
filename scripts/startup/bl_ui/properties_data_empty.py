@@ -35,7 +35,7 @@ class DATA_PT_empty(DataButtonsPanel, Panel):
         ob = context.object
 
         layout.prop(ob, "empty_display_type", text="Display As")
-        if ob.empty_display_type not in {'DECAL', 'MOTION_BLUR', 'LOCAL_FOG'}:
+        if ob.empty_display_type not in {'DECAL', 'MOTION_BLUR', 'LOCAL_FOG', 'POST_PROCESS'}:
             layout.prop(ob, "empty_display_size", text="Size")
 
         if ob.empty_display_type == 'IMAGE':
@@ -112,6 +112,9 @@ class DATA_PT_decal_projector(DataButtonsPanel, Panel):
         row_lbl.alignment = 'RIGHT'
         row_lbl.label(text="Material")
         split.template_ID(dp, "material", new="material.decal_new")
+
+        row_se = layout.row(align=True)
+        row_se.operator("object.decal_open_shader_editor", text="Edit in Shader Editor", icon='NODETREE')
 
         if hasattr(wm, "decal_gizmo_mode"):
             row = layout.row(align=True)
@@ -393,6 +396,51 @@ class DATA_PT_local_volumetric_fog_advanced(DataButtonsPanel, Panel):
         sub.prop(lvf, "noise_speed")
 
 
+class DATA_PT_post_process_volume(DataButtonsPanel, Panel):
+    bl_label = "Post-Processing Volume"
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        return (
+            ob
+            and ob.type == 'EMPTY'
+            and ob.empty_display_type == 'POST_PROCESS'
+            and hasattr(ob, "post_process_volume")
+        )
+
+    def draw(self, context):
+        from bl_ui.properties_post_processing import draw_local_volume_overrides
+
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        ob = context.object
+        ppv = ob.post_process_volume
+
+        col = layout.column(align=True)
+        col.prop(ppv, "is_global", text="Is Global")
+        if not ppv.is_global:
+            col.prop(ppv, "shape", expand=True)
+            layout.separator(factor=0.3)
+            col = layout.column(align=True)
+            col.prop(ppv, "size")
+            col.prop(ppv, "blend_distance")
+
+        layout.separator(factor=0.3)
+        col = layout.column(align=True)
+        col.prop(ppv, "weight", slider=True)
+        col.prop(ppv, "priority")
+
+        layout.separator(factor=0.5)
+        row = layout.row(align=True)
+        row.scale_y = 1.15
+        row.menu("POST_PROCESS_VOLUME_MT_add_override", text="Add Override", icon='ADD')
+
+        draw_local_volume_overrides(layout, context, ob)
+
+
 classes = (
     DATA_PT_empty,
     DATA_PT_empty_image,
@@ -405,6 +453,7 @@ classes = (
     DATA_PT_motion_blur_volume,
     DATA_PT_local_volumetric_fog,
     DATA_PT_local_volumetric_fog_advanced,
+    DATA_PT_post_process_volume,
 )
 
 if __name__ == "__main__":  # only for live edit.

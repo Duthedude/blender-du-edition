@@ -65,9 +65,128 @@ class MATERIAL_OT_decal_new(Operator):
         return {'FINISHED'}
 
 
+class OBJECT_OT_decal_open_shader_editor(Operator):
+    bl_idname = "object.decal_open_shader_editor"
+    bl_label = "Edit in Shader Editor"
+    bl_description = "Open the Shader Editor focused on this decal's shader node graph"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        ob = context.object
+        if ob is not None and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL' and ob.decal_projector:
+            return True
+        mat = getattr(context, "material", None)
+        return mat is not None and getattr(mat, "is_decal", False)
+
+    def execute(self, context):
+        ob = context.object
+        mat = None
+        if ob is not None and ob.type == 'EMPTY' and ob.empty_display_type == 'DECAL' and ob.decal_projector:
+            mat = ob.decal_projector.material
+            if mat is None:
+                mat = _create_decal_material()
+                ob.decal_projector.material = mat
+            else:
+                mat.is_decal = True
+        else:
+            mat = getattr(context, "material", None)
+            if mat is not None:
+                mat.is_decal = True
+
+        if mat is None:
+            return {'CANCELLED'}
+
+        # Ensure node tree exists and is populated before focusing.
+        if mat.node_tree is None or len(mat.node_tree.nodes) == 0:
+            mat.is_decal = True
+
+        wm = context.window_manager
+        target_win = context.window
+        target_area = None
+
+        # 1. Reuse an already visible Shader Editor in any open window.
+        if wm:
+            for win in wm.windows:
+                if not win.screen:
+                    continue
+                for area in win.screen.areas:
+                    if area.type == 'NODE_EDITOR' and getattr(area.spaces.active, "tree_type", "") == 'ShaderNodeTree':
+                        target_win = win
+                        target_area = area
+                        break
+                if target_area is not None:
+                    break
+
+        # 2. Otherwise open a new Shader Editor (Unity tab when in Unity mode, or split in Classic mode).
+        if target_area is None and target_win and target_win.screen:
+            screen = target_win.screen
+            view_areas = [a for a in screen.areas if a.type == 'VIEW_3D']
+            other_areas = [a for a in screen.areas if a.type not in {'PROPERTIES', 'OUTLINER', 'TOPBAR', 'STATUSBAR'}]
+            candidates = view_areas or other_areas or list(screen.areas)
+            host_area = max(candidates, key=lambda a: a.width * a.height) if candidates else None
+
+            if host_area is not None:
+                use_unity_tabs = getattr(context.preferences.view, "window_management", 'CLASSIC') == 'UNITY'
+                if use_unity_tabs and hasattr(bpy.ops.screen, "unity_tab_add"):
+                    ax = host_area.x + host_area.width // 2
+                    ay = host_area.y + host_area.height // 2
+                    with context.temp_override(window=target_win, screen=screen, area=host_area):
+                        try:
+                            # SPACE_NODE = 16
+                            bpy.ops.screen.unity_tab_add(
+                                space_type=16,
+                                space_subtype=-1,
+                                tab_preset=0,
+                                area_x=ax,
+                                area_y=ay,
+                            )
+                            host_area.ui_type = 'ShaderNodeTree'
+                            target_area = host_area
+                        except RuntimeError:
+                            target_area = None
+
+                if target_area is None:
+                    before_areas = set(screen.areas)
+                    with context.temp_override(window=target_win, screen=screen, area=host_area):
+                        try:
+                            bpy.ops.screen.area_split(direction='HORIZONTAL', factor=0.45)
+                        except RuntimeError:
+                            pass
+                    new_areas = [a for a in screen.areas if a not in before_areas]
+                    target_area = new_areas[0] if new_areas else host_area
+                    target_area.ui_type = 'ShaderNodeTree'
+
+        if target_area is not None and target_area.spaces.active is not None:
+            snode = target_area.spaces.active
+            if hasattr(snode, "tree_type") and snode.tree_type != 'ShaderNodeTree':
+                target_area.ui_type = 'ShaderNodeTree'
+                snode = target_area.spaces.active
+            if hasattr(snode, "shader_type"):
+                snode.shader_type = 'OBJECT'
+            if hasattr(snode, "pin"):
+                snode.pin = False
+            region = next((r for r in target_area.regions if r.type == 'WINDOW'), None)
+            if region is not None and target_win and target_win.screen:
+                with context.temp_override(
+                    window=target_win,
+                    screen=target_win.screen,
+                    area=target_area,
+                    region=region,
+                ):
+                    try:
+                        bpy.ops.node.view_all()
+                    except RuntimeError:
+                        pass
+            target_area.tag_redraw()
+
+        return {'FINISHED'}
+
+
 classes = (
     OBJECT_OT_decal_projector_add,
     MATERIAL_OT_decal_new,
+    OBJECT_OT_decal_open_shader_editor,
 )
 
 

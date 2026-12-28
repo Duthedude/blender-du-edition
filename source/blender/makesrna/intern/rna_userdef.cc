@@ -1052,6 +1052,52 @@ static void rna_userdef_keyconfig_reload_update(bContext *C,
   USERDEF_TAG_DIRTY;
 }
 
+static void rna_WalkNavigation_speed_range(
+    PointerRNA *ptr, float *min, float *max, float *softmin, float *softmax)
+{
+  const WalkNavigation *wn = static_cast<const WalkNavigation *>(ptr->data);
+  const float lo = (wn->walk_speed_min > 0.0f) ? wn->walk_speed_min : 0.001f;
+  const float hi_fallback = (lo + 0.001f > 20.0f) ? (lo + 0.001f) : 20.0f;
+  const float hi = (wn->walk_speed_max > lo) ? wn->walk_speed_max : hi_fallback;
+  *min = lo;
+  *max = hi;
+  *softmin = lo;
+  *softmax = hi;
+}
+
+static void rna_WalkNavigation_speed_min_set(PointerRNA *ptr, float value)
+{
+  WalkNavigation *wn = static_cast<WalkNavigation *>(ptr->data);
+  const float v = (value < 0.001f) ? 0.001f : ((value > 1000.0f) ? 1000.0f : value);
+  wn->walk_speed_min = v;
+  if (wn->walk_speed_max < wn->walk_speed_min + 0.001f) {
+    wn->walk_speed_max = wn->walk_speed_min + 0.001f;
+  }
+  if (wn->walk_speed < wn->walk_speed_min) {
+    wn->walk_speed = wn->walk_speed_min;
+  }
+  else if (wn->walk_speed > wn->walk_speed_max) {
+    wn->walk_speed = wn->walk_speed_max;
+  }
+}
+
+static void rna_WalkNavigation_speed_max_set(PointerRNA *ptr, float value)
+{
+  WalkNavigation *wn = static_cast<WalkNavigation *>(ptr->data);
+  const float v = (value < 0.002f) ? 0.002f : ((value > 1000.0f) ? 1000.0f : value);
+  wn->walk_speed_max = v;
+  if (wn->walk_speed_min > wn->walk_speed_max - 0.001f) {
+    const float new_min = wn->walk_speed_max - 0.001f;
+    wn->walk_speed_min = (new_min < 0.001f) ? 0.001f : new_min;
+  }
+  if (wn->walk_speed < wn->walk_speed_min) {
+    wn->walk_speed = wn->walk_speed_min;
+  }
+  else if (wn->walk_speed > wn->walk_speed_max) {
+    wn->walk_speed = wn->walk_speed_max;
+  }
+}
+
 static void rna_userdef_timecode_style_set(PointerRNA *ptr, int value)
 {
   UserDef *userdef = static_cast<UserDef *>(ptr->data);
@@ -5105,13 +5151,50 @@ static void rna_def_userdef_walk_navigation(BlenderRNA *brna)
       "Speed factor for when looking around, high values mean faster mouse movement");
 
   prop = RNA_def_property(srna, "walk_speed", PROP_FLOAT, PROP_VELOCITY);
-  RNA_def_property_range(prop, 0.01f, 100.0f);
-  RNA_def_property_ui_text(prop, "Walk Speed", "Base speed for walking and flying");
+  RNA_def_property_float_funcs(prop, nullptr, nullptr, "rna_WalkNavigation_speed_range");
+  RNA_def_property_range(prop, 0.001f, 1000.0f);
+  RNA_def_property_ui_range(prop, 0.001f, 20.0f, 1.0, 3);
+  RNA_def_property_ui_text(prop, "Speed", "Base speed for camera navigation (walking and flying)");
 
   prop = RNA_def_property(srna, "walk_speed_factor", PROP_FLOAT, PROP_NONE);
-  RNA_def_property_range(prop, 0.01f, 10.0f);
+  RNA_def_property_range(prop, 1.0f, 10.0f);
+  RNA_def_property_ui_range(prop, 1.0f, 10.0f, 5.0, 2);
   RNA_def_property_ui_text(
-      prop, "Speed Factor", "Multiplication factor when using the fast or slow modifiers");
+      prop, "Speed Modifier", "Multiplication factor when using the fast (Shift) or slow modifiers");
+
+  prop = RNA_def_property(srna, "use_easing", PROP_BOOLEAN, PROP_BOOLEAN);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_WALK_EASING);
+  RNA_def_property_ui_text(
+      prop, "Easing", "Smoothly ease camera velocity in and out when starting or stopping");
+
+  prop = RNA_def_property(srna, "easing_duration", PROP_FLOAT, PROP_TIME_ABSOLUTE);
+  RNA_def_property_range(prop, 0.05f, 2.0f);
+  RNA_def_property_ui_range(prop, 0.05f, 2.0f, 5.0, 2);
+  RNA_def_property_ui_text(
+      prop, "Easing Duration", "Time in seconds for camera velocity to ease in and out");
+
+  prop = RNA_def_property(srna, "use_acceleration", PROP_BOOLEAN, PROP_BOOLEAN);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_WALK_ACCELERATION);
+  RNA_def_property_ui_text(
+      prop, "Acceleration", "Gradually accelerate camera speed while holding movement keys");
+
+  prop = RNA_def_property(srna, "acceleration_speed", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_range(prop, 0.1f, 5.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 5.0f, 5.0, 2);
+  RNA_def_property_ui_text(
+      prop, "Acceleration Speed", "Rate at which movement speed accelerates while flying");
+
+  prop = RNA_def_property(srna, "walk_speed_min", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_funcs(prop, nullptr, "rna_WalkNavigation_speed_min_set", nullptr);
+  RNA_def_property_range(prop, 0.001f, 1000.0f);
+  RNA_def_property_ui_range(prop, 0.001f, 100.0f, 0.1, 3);
+  RNA_def_property_ui_text(prop, "Min", "Minimum camera navigation speed");
+
+  prop = RNA_def_property(srna, "walk_speed_max", PROP_FLOAT, PROP_NONE);
+  RNA_def_property_float_funcs(prop, nullptr, "rna_WalkNavigation_speed_max_set", nullptr);
+  RNA_def_property_range(prop, 0.002f, 1000.0f);
+  RNA_def_property_ui_range(prop, 0.1f, 500.0f, 10.0, 2);
+  RNA_def_property_ui_text(prop, "Max", "Maximum camera navigation speed");
 
   prop = RNA_def_property(srna, "view_height", PROP_FLOAT, PROP_UNIT_LENGTH);
   RNA_def_property_ui_range(prop, 0.1f, 10.0f, 0.1, 2);
@@ -7172,6 +7255,15 @@ static void rna_def_userdef_input(BlenderRNA *brna)
   RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_TWOBUTTONMOUSE);
   RNA_def_property_ui_text(
       prop, "Emulate 3 Button Mouse", "Emulate Middle Mouse with Alt+Left Mouse");
+  RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
+  RNA_def_property_update(prop, 0, "rna_userdef_keyconfig_reload_update");
+
+  prop = RNA_def_property(srna, "use_unity_navigation", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "uiflag2", USER_UIFLAG2_UNITY_NAVIGATION);
+  RNA_def_property_ui_text(
+      prop,
+      "Unity Navigation (Q/W/E/R + RMB Fly)",
+      "Use Unity-style Q/W/E/R gizmo tools and hold Right Mouse + WASD/QE to fly in 3D Viewport");
   RNA_def_property_flag(prop, PROP_CONTEXT_UPDATE);
   RNA_def_property_update(prop, 0, "rna_userdef_keyconfig_reload_update");
 

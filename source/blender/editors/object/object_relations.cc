@@ -30,6 +30,7 @@
 #include "BLI_kdtree.hh"
 #include "BLI_linklist.hh"
 #include "BLI_listbase.hh"
+#include "BLI_math_matrix.hh"
 #include "BLI_math_matrix_c.hh"
 #include "BLI_math_vector_c.hh"
 #include "BLI_string_utf8.hh"
@@ -586,11 +587,15 @@ static bool parent_set_with_depsgraph(ReportList *reports,
       }
   }
 
-  /* Apply transformation of previous parenting. */
-  if (keep_transform) {
-    /* Was removed because of bug #23577,      * but this can be handy in some cases too #32616, so
-     * make optional. */
-    BKE_object_apply_mat4(ob, ob->object_to_world().ptr(), false, false);
+  /* Capture evaluated world transform before changing parenting so there is zero
+   * position/rotation drift on parenting or re-parenting. */
+  const Object *ob_eval = keep_transform ? DEG_get_evaluated(depsgraph, ob) : nullptr;
+  const float4x4 ob_world = ob_eval ? ob_eval->object_to_world() : ob->object_to_world();
+  const bool use_clean_unity_local = (partype == PAR_OBJECT && par->type != OB_ARMATURE &&
+                                      keep_transform);
+
+  if (keep_transform && !use_clean_unity_local) {
+    BKE_object_apply_mat4(ob, ob_world.ptr(), false, false);
   }
 
   /* Set the parent (except for follow-path constraint option). */
@@ -777,6 +782,15 @@ static bool parent_set_with_depsgraph(ReportList *reports,
     ob->partype = PAROBJECT;
 
     invert_m4_m4(ob->parentinv, BKE_object_calc_parent(depsgraph, scene, ob).ptr());
+  }
+  else if (use_clean_unity_local) {
+    /* Unity-style clean local coordinates: identity parentinv, local loc/rot/scale directly
+     * relative to parent pivot, preserving exact evaluated world transform. */
+    const float4x4 parent_world = parent_eval ? parent_eval->object_to_world() :
+                                                par->object_to_world();
+    const float4x4 local_mat = math::invert(parent_world) * ob_world;
+    unit_m4(ob->parentinv);
+    BKE_object_apply_mat4(ob, local_mat.ptr(), false, false);
   }
   else {
     /* calculate inverse parent matrix */
@@ -1144,7 +1158,11 @@ void OBJECT_OT_parent_set(wmOperatorType *ot)
 static wmOperatorStatus parent_noinv_set_exec(bContext *C, wmOperator *op)
 {
   Main *bmain = CTX_data_main(C);
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
   Object *par = context_active_object(C);
+  const Object *par_eval = DEG_get_evaluated(depsgraph, par);
+  const float4x4 parent_world = par_eval ? par_eval->object_to_world() : par->object_to_world();
+  const float4x4 parent_world_inv = math::invert(parent_world);
 
   const bool keep_transform = RNA_boolean_get(op->ptr, "keep_transform");
 
@@ -1157,20 +1175,24 @@ static wmOperatorStatus parent_noinv_set_exec(bContext *C, wmOperator *op)
         BKE_report(op->reports, RPT_ERROR, "Loop in parents");
       }
       else {
+        const Object *ob_eval = keep_transform ? DEG_get_evaluated(depsgraph, ob) : nullptr;
+        const float4x4 ob_world = ob_eval ? ob_eval->object_to_world() : ob->object_to_world();
+
         /* set recalc flags */
         DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
 
         /* set parenting type for object - object only... */
         ob->parent = par;
         ob->partype = PAROBJECT; /* NOTE: DNA define, not operator property. */
+        unit_m4(ob->parentinv);
 
         if (keep_transform) {
-          BKE_object_apply_parent_inverse(ob);
+          const float4x4 local_mat = parent_world_inv * ob_world;
+          BKE_object_apply_mat4(ob, local_mat.ptr(), false, false);
           continue;
         }
 
-        /* clear inverse matrix and also the object location */
-        unit_m4(ob->parentinv);
+        /* clear object location */
         memset(ob->loc, 0, sizeof(float[3]));
       }
     }

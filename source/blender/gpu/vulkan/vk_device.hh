@@ -124,6 +124,17 @@ struct VKExtensions {
    */
   bool shader_clip_distance = false;
 
+  /**
+   * Appended at end to preserve ABI layout across incremental builds.
+   * Does the device support VK_KHR_shader_atomic_int64 (shaderBufferInt64Atomics + shaderInt64).
+   */
+  bool shader_int64_atomics = false;
+
+  /**
+   * Does the device support VK_KHR_draw_indirect_count (vkCmdDrawIndirectCount).
+   */
+  bool draw_indirect_count = false;
+
   /** Log enabled features and extensions. */
   void log() const;
 };
@@ -412,14 +423,23 @@ class VKDevice : public NonCopyable {
     return extensions_;
   }
 
-  std::string glsl_vertex_patch_get(bool use_ray_query) const;
+  std::string glsl_vertex_patch_get(bool use_ray_query,
+                                    bool use_bindless = false,
+                                    bool use_int64_atomics = false) const;
   std::string glsl_geometry_patch_get() const;
-  std::string glsl_fragment_patch_get(bool use_ray_query, bool use_bindless = false) const;
-  std::string glsl_compute_patch_get(bool use_ray_query) const;
+  std::string glsl_fragment_patch_get(bool use_ray_query,
+                                      bool use_bindless = false,
+                                      bool use_int64_atomics = false) const;
+  std::string glsl_compute_patch_get(bool use_ray_query,
+                                     bool use_bindless = false,
+                                     bool use_int64_atomics = false) const;
   shader::GeneratedSource extensions_define(StringRefNull stage_define,
                                             bool use_ray_query,
-                                            bool use_bindless = false) const;
-  uint32_t glsl_patch_version_get(bool use_ray_query, bool use_bindless = false) const;
+                                            bool use_bindless = false,
+                                            bool use_int64_atomics = false) const;
+  uint32_t glsl_patch_version_get(bool use_ray_query,
+                                  bool use_bindless = false,
+                                  bool use_int64_atomics = false) const;
 
   /* -------------------------------------------------------------------- */
   /** \name Render graph

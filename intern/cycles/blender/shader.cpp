@@ -2,12 +2,17 @@
  *
  * SPDX-License-Identifier: Apache-2.0 */
 
+#include <cstring>
+
 #include "scene/shader.h"
 #include "kernel/svm/types.h"
+#include "kernel/types.h"
 #include "scene/background.h"
 #include "scene/decal.h"
 #include "scene/integrator.h"
 #include "scene/light.h"
+#include "scene/mesh.h"
+#include "scene/object.h"
 #include "scene/osl.h"
 #include "scene/scene.h"
 #include "scene/shader_graph.h"
@@ -30,6 +35,7 @@
 #include "BKE_light.h"
 #include "BKE_node.hh"
 #include "BKE_node_runtime.hh"
+#include "BKE_world_expanse_clouds.hh"
 #include "BKE_world_pbs_sun_tint.hh"
 
 #include "NOD_shader.h"
@@ -1163,6 +1169,43 @@ static ShaderNode *add_node(Scene *scene,
     RadialTilingNode *radial_tiling = graph->create_node<RadialTilingNode>();
     radial_tiling->set_use_normalize(storage.normalize);
     node = radial_tiling;
+  }
+  else if (b_node.is_type("ShaderNodeTriplanar"_ustr)) {
+    const auto &storage = *static_cast<blender::NodeShaderTriplanar *>(b_node.storage);
+    TriplanarNode *tri = graph->create_node<TriplanarNode>();
+    tri->set_space(int(storage.space));
+    tri->set_projection(int(storage.projection));
+    tri->set_sample_mode(int(storage.sample_mode));
+    tri->set_normal_blend(int(storage.normal_blend));
+    tri->set_anti_tile(storage.anti_tile != 0);
+
+    blender::Image *b_height_ima = blender::id_cast<blender::Image *>(b_node.id);
+    if (b_height_ima != nullptr) {
+      ImageParams h_params;
+      h_params.colorspace = ustring(b_height_ima->colorspace_settings.name);
+      h_params.alpha_type = IMAGE_ALPHA_IGNORE;
+      h_params.interpolation = INTERPOLATION_LINEAR;
+      h_params.extension = EXTENSION_REPEAT;
+      const bool is_builtin = image_is_builtin(*b_height_ima, b_engine);
+      if (is_builtin) {
+        blender::ImageUser h_iuser{};
+        BKE_imageuser_default(&h_iuser);
+        tri->height_handle = scene->image_manager->add_image(
+            make_unique<BlenderImageLoader>(b_height_ima,
+                                            &h_iuser,
+                                            b_scene.r.cfra,
+                                            0,
+                                            (b_engine.flag & blender::RE_ENGINE_PREVIEW) != 0),
+            h_params);
+      }
+      else {
+        blender::ImageUser h_iuser{};
+        BKE_imageuser_default(&h_iuser);
+        tri->set_height_filename(
+            ustring(image_user_file_path(b_data, h_iuser, *b_height_ima, b_scene.r.cfra)));
+      }
+    }
+    node = tri;
   }
   else if (b_node.is_type("ShaderNodeTangent"_ustr)) {
     const auto &storage = *static_cast<blender::NodeShaderTangent *>(b_node.storage);
@@ -2573,19 +2616,206 @@ static PbsSkyParams pbs_collect_params(const blender::World *b_world,
   return p;
 }
 
-class PhysicallyBasedSkyImageLoader : public ImageLoader {
- public:
-  static constexpr int kWidth = 1024;
-  static constexpr int kHeight = 512;
+struct CopyableWorldVisualEnv {
+  blender::WorldVisualEnv data{};
 
-  explicit PhysicallyBasedSkyImageLoader(const PbsSkyParams &params) : params_(params) {}
+  CopyableWorldVisualEnv() = default;
+  explicit CopyableWorldVisualEnv(const blender::WorldVisualEnv &src)
+  {
+    std::memcpy(&data, &src, sizeof(data));
+  }
+  CopyableWorldVisualEnv(const CopyableWorldVisualEnv &other)
+  {
+    std::memcpy(&data, &other.data, sizeof(data));
+  }
+  CopyableWorldVisualEnv &operator=(const CopyableWorldVisualEnv &other)
+  {
+    if (this != &other) {
+      std::memcpy(&data, &other.data, sizeof(data));
+    }
+    return *this;
+  }
+};
+
+struct PreppedCustomCloudLayer {
+  blender::WorldCloudLayer data{};
+  float lut_rg[32] = {};
+  blender::ExpanseLayerTextures tex;
+
+  PreppedCustomCloudLayer() = default;
+  explicit PreppedCustomCloudLayer(const blender::WorldCloudLayer &src)
+  {
+    std::memcpy(&data, &src, sizeof(data));
+    data.next = nullptr;
+    data.prev = nullptr;
+    data.density_curve = nullptr;
+    data.coverage_curve = nullptr;
+    data.plane_texture = nullptr;
+    for (int i = 0; i < blender::WO_CLOUD_NOISE_SLOT_COUNT; i++) {
+      data.noise_slots[i].image = nullptr;
+    }
+    blender::BKE_world_cloud_layer_build_height_lut(src, lut_rg);
+    blender::BKE_world_expanse_layer_textures_acquire(src, false, tex);
+  }
+  PreppedCustomCloudLayer(const PreppedCustomCloudLayer &other)
+  {
+    std::memcpy(&data, &other.data, sizeof(data));
+    std::memcpy(lut_rg, other.lut_rg, sizeof(lut_rg));
+    tex = other.tex;
+  }
+  PreppedCustomCloudLayer &operator=(const PreppedCustomCloudLayer &other)
+  {
+    if (this != &other) {
+      std::memcpy(&data, &other.data, sizeof(data));
+      std::memcpy(lut_rg, other.lut_rg, sizeof(lut_rg));
+      tex = other.tex;
+    }
+    return *this;
+  }
+};
+
+struct ExpanseCloudRenderParams {
+  CopyableWorldVisualEnv ve;
+  bool use_pbs_sky = false;
+  bool use_vol_clouds = false;
+  bool base_clouds_on = false;
+  PbsSkyParams pbs;
+  float sun_dir[3] = {0.0f, 0.0f, 1.0f};
+  float sun_color[3] = {0.0f, 0.0f, 0.0f};
+  float sun_energy = 0.0f;
+  float sky_ambient[3] = {0.35f, 0.48f, 0.72f};
+  float time_sec = 0.0f;
+  float cam_alt_m = 2.0f;
+  uint64_t hash = 0;
+  std::vector<PreppedCustomCloudLayer> custom_layers;
+};
+
+static ExpanseCloudRenderParams expanse_collect_params(const blender::World *b_world,
+                                                       const blender::Scene *b_scene,
+                                                       blender::Depsgraph &b_depsgraph,
+                                                       bool is_viewport,
+                                                       bool use_pbs_sky,
+                                                       bool use_vol_clouds)
+{
+  ExpanseCloudRenderParams ep{};
+  ep.ve = CopyableWorldVisualEnv(b_world->visual_env);
+  ep.use_pbs_sky = use_pbs_sky;
+  ep.use_vol_clouds = use_vol_clouds;
+  ep.base_clouds_on = (b_world->visual_env.override_flags & blender::WO_VE_OV_VOL_CLOUDS) != 0 &&
+                      (b_world->visual_env.flags & blender::WO_VE_EN_VOL_CLOUDS) != 0 &&
+                      b_world->visual_env.vc_density > 1e-4f &&
+                      b_world->visual_env.vc_coverage > 1e-3f;
+  ep.pbs = pbs_collect_params(b_world, b_depsgraph, is_viewport);
+
+  if (b_scene != nullptr) {
+    const float fps = std::max(
+        float(b_scene->r.frs_sec) / std::max(float(b_scene->r.frs_sec_base), 1e-4f), 1.0f);
+    ep.time_sec = float(b_scene->r.cfra + b_scene->r.subframe) / fps;
+  }
+  ep.cam_alt_m = use_pbs_sky ? std::max(ep.ve.data.pbs_altitude, 2.0f) : 2.0f;
+
+  if (ep.pbs.sun_count > 0) {
+    const PbsSunData &s0 = ep.pbs.suns[0];
+    ep.sun_dir[0] = s0.dir.x;
+    ep.sun_dir[1] = s0.dir.y;
+    ep.sun_dir[2] = s0.dir.z;
+    ep.sun_energy = s0.energy;
+
+    if (use_pbs_sky) {
+      const PbsAtmosphere atm = pbs_make_atmosphere(ep.pbs);
+      const float r0 = PBS_PLANET_RADIUS + max(ep.pbs.altitude, 100.0f) + 800.0f;
+      const float ray_max = max(max(atm.air_scat.x, atm.air_scat.y), max(atm.air_scat.z, 1e-12f));
+      const float3 ray_tint = atm.air_scat / ray_max;
+      float3 sun_sum = zero_float3();
+      float3 amb_sum = zero_float3();
+      for (int li = 0; li < ep.pbs.sun_count; li++) {
+        const PbsSunData &sd = ep.pbs.suns[li];
+        const float3 base_c = sd.color * sd.energy;
+        const float3 trans = pbs_sun_transmittance(atm, sd.dir.z, r0);
+        sun_sum += base_c * trans;
+        const float elev = clamp(sd.dir.z * 2.2f + 0.14f, 0.0f, 1.0f);
+        const float3 cool_sky = make_float3(0.32f, 0.44f, 0.72f) * 0.35f + ray_tint * 0.65f;
+        amb_sum += base_c * (cool_sky * 0.24f + trans * 0.03f) * elev;
+      }
+      const float3 sc = sun_sum * (0.32f * ep.pbs.exposure_mul);
+      const float3 ac = amb_sum * (0.35f * ep.pbs.exposure_mul);
+      ep.sun_color[0] = sc.x;
+      ep.sun_color[1] = sc.y;
+      ep.sun_color[2] = sc.z;
+      ep.sun_energy = 1.0f; /* Already folded into sun_color. */
+      ep.sky_ambient[0] = ac.x;
+      ep.sky_ambient[1] = ac.y;
+      ep.sky_ambient[2] = ac.z;
+    }
+    else {
+      float3 sun_sum = zero_float3();
+      float3 amb_sum = zero_float3();
+      for (int li = 0; li < ep.pbs.sun_count; li++) {
+        const float3 c = ep.pbs.suns[li].color * ep.pbs.suns[li].energy;
+        sun_sum += c;
+        amb_sum += c * 0.12f;
+      }
+      ep.sun_color[0] = sun_sum.x * 0.48f;
+      ep.sun_color[1] = sun_sum.y * 0.48f;
+      ep.sun_color[2] = sun_sum.z * 0.48f;
+      ep.sun_energy = 1.0f;
+      const float a_len = max(len(amb_sum) * 0.5f, 0.15f);
+      ep.sky_ambient[0] = a_len;
+      ep.sky_ambient[1] = a_len;
+      ep.sky_ambient[2] = a_len;
+    }
+  }
+  else {
+    ep.sun_energy = 0.0f;
+    if (use_pbs_sky) {
+      ep.sky_ambient[0] = ep.sky_ambient[1] = ep.sky_ambient[2] = 0.0f;
+    }
+    else {
+      ep.sky_ambient[0] = ep.sky_ambient[1] = ep.sky_ambient[2] = 0.45f;
+    }
+  }
+
+  uint64_t h = use_pbs_sky ? ep.pbs.hash : 0x55AA33CC77EE1199ULL;
+  if (use_vol_clouds) {
+    uint64_t ch = blender::BKE_world_expanse_world_clouds_hash(
+        *b_world, ep.sun_dir, ep.sun_color, ep.sun_energy, ep.time_sec, ep.cam_alt_m);
+    pbs_hash_combine(h, ch);
+    int n_cl = 0;
+    for (const blender::WorldCloudLayer *l = static_cast<const blender::WorldCloudLayer *>(
+             b_world->cloud_layers.first_);
+         l != nullptr;
+         l = l->next)
+    {
+      if (n_cl >= MAX_WORLD_CLOUD_LAYERS) {
+        break;
+      }
+      if ((l->flags & blender::WO_CLOUD_LF_ENABLED) == 0 || l->density <= 1e-4f) {
+        continue;
+      }
+      ep.custom_layers.emplace_back(*l);
+      n_cl++;
+    }
+  }
+  pbs_hash_combine(h, uint64_t(use_pbs_sky ? 1 : 0) | uint64_t(use_vol_clouds ? 2 : 0));
+  ep.hash = h;
+  return ep;
+}
+
+class ExpanseSkyCloudsImageLoader : public ImageLoader {
+ public:
+  explicit ExpanseSkyCloudsImageLoader(const ExpanseCloudRenderParams &params)
+      : params_(params),
+        width_(params.use_vol_clouds ? 2048 : 1024),
+        height_(params.use_vol_clouds ? 1024 : 512)
+  {
+  }
 
   bool load_metadata(ImageMetaData &metadata,
                      const ImageLoaderParams & /*params*/,
                      Progress & /*progress*/) override
   {
-    metadata.width = kWidth;
-    metadata.height = kHeight;
+    metadata.width = width_;
+    metadata.height = height_;
     metadata.channels = 4;
     metadata.type = IMAGE_DATA_TYPE_FLOAT4;
     metadata.colorspace = u_colorspace_scene_linear;
@@ -2595,37 +2825,212 @@ class PhysicallyBasedSkyImageLoader : public ImageLoader {
   bool load_pixels(const ImageMetaData & /*metadata*/, void *pixels) override
   {
     float4 *out = static_cast<float4 *>(pixels);
-    const PbsAtmosphere atm = pbs_make_atmosphere(params_);
-    parallel_for(size_t(0), size_t(kHeight), [&](const size_t y) {
-      /* Matches Cycles direction_to_equirectangular range (-2pi, pi, -pi, pi). */
-      const float v = (float(y) + 0.5f) / float(kHeight);
-      const float theta = PBS_PI - PBS_PI * v;
-      const float sin_t = sinf(theta);
-      const float cos_t = cosf(theta);
-      for (int x = 0; x < kWidth; x++) {
-        const float u = (float(x) + 0.5f) / float(kWidth);
-        const float phi = PBS_PI - 2.0f * PBS_PI * u;
-        const float3 V = make_float3(sin_t * cosf(phi), sin_t * sinf(phi), cos_t);
-        const float3 col = pbs_eval_sky_dir(params_, atm, V);
-        out[y * size_t(kWidth) + size_t(x)] = make_float4(col.x, col.y, col.z, 1.0f);
+
+    if (params_.use_vol_clouds) {
+      if (params_.custom_layers.empty()) {
+        blender::BKE_world_expanse_clouds_eval_envmap(params_.ve.data,
+                                                      params_.sun_dir,
+                                                      params_.sun_color,
+                                                      params_.sun_energy,
+                                                      params_.sky_ambient,
+                                                      params_.time_sec,
+                                                      params_.cam_alt_m,
+                                                      params_.use_pbs_sky,
+                                                      width_,
+                                                      height_,
+                                                      reinterpret_cast<float *>(out));
       }
-    });
+      else {
+        (void)blender::BKE_world_expanse_clouds_noise_get();
+        float base_lut[32];
+        if (params_.base_clouds_on) {
+          blender::BKE_world_expanse_clouds_build_height_lut(params_.ve.data, base_lut);
+        }
+        const blender::WorldPbsAtmCoeffs atm = blender::BKE_world_pbs_compute_atm(params_.ve.data);
+        const float ray_origin[3] = {0.0f, 0.0f, std::max(params_.cam_alt_m, 0.0f)};
+        parallel_for(size_t(0), size_t(height_), [&](const size_t y) {
+          struct RaySample {
+            float rad[3];
+            float T;
+            float depth;
+          };
+          RaySample samples[MAX_WORLD_CLOUD_LAYERS + 1];
+          const float v = (float(y) + 0.5f) / float(height_);
+          const float theta = PBS_PI - PBS_PI * v;
+          const float sin_t = sinf(theta);
+          const float cos_t = cosf(theta);
+          for (int x = 0; x < width_; x++) {
+            const float u = (float(x) + 0.5f) / float(width_);
+            const float phi = PBS_PI - 2.0f * PBS_PI * u;
+            const float rd[3] = {sin_t * cosf(phi), sin_t * sinf(phi), cos_t};
+            int n_samp = 0;
+            if (params_.base_clouds_on) {
+              RaySample &rs = samples[n_samp++];
+              blender::BKE_world_expanse_clouds_eval_ray(params_.ve.data,
+                                                         base_lut,
+                                                         ray_origin,
+                                                         rd,
+                                                         params_.sun_dir,
+                                                         params_.sun_color,
+                                                         params_.sun_energy,
+                                                         params_.sky_ambient,
+                                                         params_.time_sec,
+                                                         rs.rad,
+                                                         &rs.T,
+                                                         &rs.depth);
+            }
+            for (const PreppedCustomCloudLayer &prep : params_.custom_layers) {
+              RaySample &rs = samples[n_samp++];
+              blender::BKE_world_expanse_layer_eval_ray(prep.data,
+                                                        prep.tex,
+                                                        prep.lut_rg,
+                                                        ray_origin,
+                                                        rd,
+                                                        params_.sun_dir,
+                                                        params_.sun_color,
+                                                        params_.sun_energy,
+                                                        params_.sky_ambient,
+                                                        params_.ve.data.pbs_ground_color,
+                                                        params_.time_sec,
+                                                        rs.rad,
+                                                        &rs.T,
+                                                        &rs.depth);
+            }
+            for (int i = 1; i < n_samp; i++) {
+              RaySample key = samples[i];
+              int j = i - 1;
+              while (j >= 0 && samples[j].depth > key.depth) {
+                samples[j + 1] = samples[j];
+                j--;
+              }
+              samples[j + 1] = key;
+            }
+            float acc_r = 0.0f, acc_g = 0.0f, acc_b = 0.0f, acc_T = 1.0f, first_d = 1e7f;
+            for (int i = 0; i < n_samp; i++) {
+              if (samples[i].T < 0.9999f) {
+                if (first_d > 1e6f) {
+                  first_d = samples[i].depth;
+                }
+                acc_r += samples[i].rad[0] * acc_T;
+                acc_g += samples[i].rad[1] * acc_T;
+                acc_b += samples[i].rad[2] * acc_T;
+                acc_T *= samples[i].T;
+              }
+            }
+            if (params_.use_pbs_sky && acc_T < 0.9999f) {
+              float ap_dist = std::min(first_d, 120000.0f);
+              float ext_avg = (atm.air_ext[0] + atm.air_ext[1] + atm.air_ext[2]) * 0.3333f +
+                              atm.aer_ext;
+              float dy = rd[2] * ap_dist / std::max(atm.air_scale_h, 100.0f);
+              float hf = (std::fabs(dy) < 1e-4f) ? (1.0f - 0.5f * dy) :
+                                                   ((1.0f - std::exp(-dy)) / dy);
+              float ap_T = std::exp(-ext_avg * ap_dist * std::clamp(hf, 0.0f, 1.0f) * 0.55f);
+              float blend_in = (1.0f - ap_T) * (1.0f - acc_T);
+              acc_r = acc_r * ap_T + params_.sky_ambient[0] * 0.65f * blend_in;
+              acc_g = acc_g * ap_T + params_.sky_ambient[1] * 0.65f * blend_in;
+              acc_b = acc_b * ap_T + params_.sky_ambient[2] * 0.65f * blend_in;
+            }
+            out[y * size_t(width_) + size_t(x)] = make_float4(
+                std::isfinite(acc_r) ? std::max(acc_r, 0.0f) : 0.0f,
+                std::isfinite(acc_g) ? std::max(acc_g, 0.0f) : 0.0f,
+                std::isfinite(acc_b) ? std::max(acc_b, 0.0f) : 0.0f,
+                std::isfinite(acc_T) ? clamp(acc_T, 0.0f, 1.0f) : 1.0f);
+          }
+        });
+      }
+    }
+
+    if (params_.use_pbs_sky) {
+      const PbsAtmosphere atm = pbs_make_atmosphere(params_.pbs);
+      const bool composite_clouds = params_.use_vol_clouds;
+      parallel_for(size_t(0), size_t(height_), [&](const size_t y) {
+        const float v = (float(y) + 0.5f) / float(height_);
+        const float theta = PBS_PI - PBS_PI * v;
+        const float sin_t = sinf(theta);
+        const float cos_t = cosf(theta);
+        for (int x = 0; x < width_; x++) {
+          const float u = (float(x) + 0.5f) / float(width_);
+          const float phi = PBS_PI - 2.0f * PBS_PI * u;
+          const float3 V = make_float3(sin_t * cosf(phi), sin_t * sinf(phi), cos_t);
+          const float3 sky = pbs_eval_sky_dir(params_.pbs, atm, V);
+          const size_t idx = y * size_t(width_) + size_t(x);
+          if (composite_clouds) {
+            const float4 c = out[idx];
+            const float T = clamp(c.w, 0.0f, 1.0f);
+            out[idx] = make_float4(sky.x * T + c.x, sky.y * T + c.y, sky.z * T + c.z, T);
+          }
+          else {
+            out[idx] = make_float4(sky.x, sky.y, sky.z, 1.0f);
+          }
+        }
+      });
+    }
     return true;
   }
 
   string name() const override
   {
-    return "VE_PhysicallyBasedSky";
+    return params_.use_vol_clouds ? "VE_ExpanseSkyClouds" : "VE_PhysicallyBasedSky";
   }
 
   bool equals(const ImageLoader &other) const override
   {
-    const auto *o = dynamic_cast<const PhysicallyBasedSkyImageLoader *>(&other);
+    const auto *o = dynamic_cast<const ExpanseSkyCloudsImageLoader *>(&other);
     return o != nullptr && o->params_.hash == params_.hash;
   }
 
  private:
-  PbsSkyParams params_;
+  ExpanseCloudRenderParams params_;
+  int width_;
+  int height_;
+};
+
+class ExpanseCloudShadowImageLoader : public ImageLoader {
+ public:
+  static constexpr int kRes = 512;
+
+  ExpanseCloudShadowImageLoader(std::vector<float> &&trans, uint64_t hash)
+      : trans_(std::move(trans)), hash_(hash)
+  {
+  }
+
+  bool load_metadata(ImageMetaData &metadata,
+                     const ImageLoaderParams & /*params*/,
+                     Progress & /*progress*/) override
+  {
+    metadata.width = kRes;
+    metadata.height = kRes;
+    metadata.channels = 4;
+    metadata.type = IMAGE_DATA_TYPE_FLOAT4;
+    metadata.colorspace = u_colorspace_scene_linear;
+    return true;
+  }
+
+  bool load_pixels(const ImageMetaData & /*metadata*/, void *pixels) override
+  {
+    float4 *out = static_cast<float4 *>(pixels);
+    const size_t n = size_t(kRes) * kRes;
+    for (size_t i = 0; i < n; i++) {
+      const float t = (i < trans_.size()) ? clamp(trans_[i], 0.0f, 1.0f) : 1.0f;
+      out[i] = make_float4(t, t, t, 1.0f);
+    }
+    return true;
+  }
+
+  string name() const override
+  {
+    return "VE_ExpanseCloudShadow";
+  }
+
+  bool equals(const ImageLoader &other) const override
+  {
+    const auto *o = dynamic_cast<const ExpanseCloudShadowImageLoader *>(&other);
+    return o != nullptr && o->hash_ == hash_;
+  }
+
+ private:
+  std::vector<float> trans_;
+  uint64_t hash_;
 };
 
 static uint64_t g_last_cycles_pbs_hash = 0;
@@ -2656,14 +3061,18 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
                                0 &&
                            (b_world->visual_env.flags & blender::WO_VE_EN_VISUAL_ENV) != 0 &&
                            b_world->visual_env.sky_type == blender::WO_VE_SKY_PHYSICALLY_BASED;
-  PbsSkyParams pbs_params;
+  const bool use_vol_clouds = new_viewport_parameters.use_scene_world &&
+                              blender::BKE_world_expanse_has_any_clouds(b_world);
+
+  ExpanseCloudRenderParams expanse_params;
   bool pbs_changed = false;
-  if (use_pbs_sky) {
+  if (use_pbs_sky || use_vol_clouds) {
     const bool is_viewport = (b_v3d != nullptr);
-    pbs_params = pbs_collect_params(b_world, b_depsgraph, is_viewport);
-    if (pbs_params.hash != g_last_cycles_pbs_hash) {
+    expanse_params = expanse_collect_params(
+        b_world, b_scene, b_depsgraph, is_viewport, use_pbs_sky, use_vol_clouds);
+    if (expanse_params.hash != g_last_cycles_pbs_hash) {
       pbs_changed = true;
-      g_last_cycles_pbs_hash = pbs_params.hash;
+      g_last_cycles_pbs_hash = expanse_params.hash;
     }
   }
   else if (g_last_cycles_pbs_hash != 0) {
@@ -2679,6 +3088,7 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
 
     /* create nodes */
     if (use_pbs_sky) {
+      const PbsSkyParams &pbs_params = expanse_params.pbs;
       BackgroundNode *bg = graph->create_node<BackgroundNode>();
       ShaderNode *out = graph->output();
       if (pbs_params.sun_count <= 0) {
@@ -2694,13 +3104,14 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
         env->set_colorspace(u_colorspace_scene_linear);
         env->set_alpha_type(IMAGE_ALPHA_CHANNEL_PACKED);
         env->handle = scene->image_manager->add_image(
-            make_unique<PhysicallyBasedSkyImageLoader>(pbs_params), env->image_params(), true);
+            make_unique<ExpanseSkyCloudsImageLoader>(expanse_params), env->image_params(), true);
         graph->connect(tex_coord->output("Generated"), env->input("Vector"));
 
         ShaderOutput *final_color = env->output("Color");
 
         /* Razor-sharp procedural solar discs & coronas strictly on Camera rays (prevents
-         * double-sun energy and fireflies in Cycles GI while matching EEVEE 1-to-1). */
+         * double-sun energy and fireflies in Cycles GI while matching EEVEE 1-to-1).
+         * Multiplied by env Alpha (Expanse cloud transmittance) so clouds occlude the sun disc! */
         if (pbs_params.use_sun_disc && pbs_params.sun_intensity > 0.0f) {
           const PbsAtmosphere atm = pbs_make_atmosphere(pbs_params);
           const float r0 = PBS_PLANET_RADIUS + max(pbs_params.altitude, 1.0f);
@@ -2787,6 +3198,14 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
           }
 
           if (disc_sum != nullptr) {
+            if (use_vol_clouds) {
+              MixNode *cloud_occ = graph->create_node<MixNode>();
+              cloud_occ->set_mix_type(NODE_MIX_MUL);
+              cloud_occ->set_fac(1.0f);
+              graph->connect(disc_sum, cloud_occ->input("Color1"));
+              graph->connect(env->output("Alpha"), cloud_occ->input("Color2"));
+              disc_sum = cloud_occ->output("Color");
+            }
             MixNode *cam_add = graph->create_node<MixNode>();
             cam_add->set_mix_type(NODE_MIX_ADD);
             graph->connect(lp->output("Is Camera Ray"), cam_add->input("Fac"));
@@ -2803,6 +3222,44 @@ void BlenderSync::sync_world(blender::Depsgraph &b_depsgraph,
     }
     else if (new_viewport_parameters.use_scene_world && b_world && b_world->nodetree) {
       add_nodes(scene, *b_engine, *b_data, *b_scene, b_depsgraph, graph.get(), *b_world->nodetree);
+
+      if (use_vol_clouds) {
+        /* Composite Expanse Volumetric Clouds over arbitrary Custom Sky / HDRI node tree:
+         * out_surface = custom_surface * cloud_T + Background(cloud_inscatter). */
+        ShaderInput *surf_in = graph->output()->input("Surface");
+        ShaderOutput *custom_surf = surf_in ? surf_in->link : nullptr;
+        if (custom_surf != nullptr) {
+          graph->disconnect(surf_in);
+          TextureCoordinateNode *tex_coord = graph->create_node<TextureCoordinateNode>();
+          EnvironmentTextureNode *env = graph->create_node<EnvironmentTextureNode>();
+          env->set_interpolation(INTERPOLATION_LINEAR);
+          env->set_projection(NODE_ENVIRONMENT_EQUIRECTANGULAR);
+          env->set_colorspace(u_colorspace_scene_linear);
+          env->set_alpha_type(IMAGE_ALPHA_CHANNEL_PACKED);
+          env->handle = scene->image_manager->add_image(
+              make_unique<ExpanseSkyCloudsImageLoader>(expanse_params), env->image_params(), true);
+          graph->connect(tex_coord->output("Generated"), env->input("Vector"));
+
+          MathNode *one_minus_t = graph->create_node<MathNode>();
+          one_minus_t->set_math_type(NODE_MATH_SUBTRACT);
+          one_minus_t->set_use_clamp(true);
+          one_minus_t->set_value1(1.0f);
+          graph->connect(env->output("Alpha"), one_minus_t->input("Value2"));
+
+          MixClosureNode *atten_custom = graph->create_node<MixClosureNode>();
+          graph->connect(one_minus_t->output("Value"), atten_custom->input("Fac"));
+          graph->connect(custom_surf, atten_custom->input("Closure1"));
+
+          BackgroundNode *cloud_bg = graph->create_node<BackgroundNode>();
+          cloud_bg->set_strength(1.0f);
+          graph->connect(env->output("Color"), cloud_bg->input("Color"));
+
+          AddClosureNode *add_cl = graph->create_node<AddClosureNode>();
+          graph->connect(atten_custom->output("Closure"), add_cl->input("Closure1"));
+          graph->connect(cloud_bg->output("Background"), add_cl->input("Closure2"));
+          graph->connect(add_cl->output("Closure"), surf_in);
+        }
+      }
 
       /* volume */
       blender::PointerRNA world_rna_ptr = RNA_id_pointer_create(&b_world->id);
@@ -3007,6 +3464,141 @@ void BlenderSync::sync_shaders(blender::Depsgraph &b_depsgraph,
   sync_world(b_depsgraph, b_screen, b_v3d, update_all, update_time);
   sync_lights(b_depsgraph, update_all, update_time);
   sync_materials(b_depsgraph, update_all, update_time);
+}
+
+void BlenderSync::sync_cloud_shadow_gobo(blender::Depsgraph &b_depsgraph, blender::View3D *b_v3d)
+{
+  blender::World *b_world = view_layer.world_override ? view_layer.world_override : b_scene->world;
+  bool active = false;
+  PbsSkyParams pbs;
+  if (b_world != nullptr && blender::BKE_world_expanse_has_any_cloud_shadows(b_world)) {
+    pbs = pbs_collect_params(b_world, b_depsgraph, b_v3d != nullptr);
+    active = (pbs.sun_count > 0 && pbs.suns[0].dir.z > 0.03f);
+  }
+
+  if (!active) {
+    if (cloud_shadow_obj_ != nullptr) {
+      scene->delete_node(cloud_shadow_obj_);
+      cloud_shadow_obj_ = nullptr;
+    }
+    if (cloud_shadow_mesh_ != nullptr) {
+      scene->delete_node(cloud_shadow_mesh_);
+      cloud_shadow_mesh_ = nullptr;
+    }
+    if (cloud_shadow_shader_ != nullptr) {
+      scene->delete_node(cloud_shadow_shader_);
+      cloud_shadow_shader_ = nullptr;
+    }
+    last_cloud_shadow_hash_ = 0;
+    return;
+  }
+
+  const float fps = std::max(
+      float(b_scene->r.frs_sec) / std::max(float(b_scene->r.frs_sec_base), 1e-4f), 1.0f);
+  const float time_sec = float(b_scene->r.cfra + b_scene->r.subframe) / fps;
+  const float sun_dir[3] = {pbs.suns[0].dir.x, pbs.suns[0].dir.y, pbs.suns[0].dir.z};
+  const float zero_col[3] = {1.0f, 1.0f, 1.0f};
+  const float center_xy[2] = {0.0f, 0.0f};
+
+  uint64_t sh_hash = blender::BKE_world_expanse_world_clouds_hash(
+      *b_world, sun_dir, zero_col, 1.0f, time_sec, 0.0f);
+  if (cloud_shadow_obj_ != nullptr && sh_hash == last_cloud_shadow_hash_) {
+    return;
+  }
+  last_cloud_shadow_hash_ = sh_hash;
+
+  std::vector<float> trans(
+      size_t(ExpanseCloudShadowImageLoader::kRes) * ExpanseCloudShadowImageLoader::kRes, 1.0f);
+  blender::BKE_world_expanse_world_eval_shadow_map(
+      *b_world, sun_dir, center_xy, time_sec, ExpanseCloudShadowImageLoader::kRes, trans.data());
+
+  if (cloud_shadow_shader_ == nullptr) {
+    cloud_shadow_shader_ = scene->create_node<Shader>();
+    cloud_shadow_shader_->name = "VE_ExpanseCloudShadowGobo";
+  }
+  {
+    unique_ptr<ShaderGraph> graph = make_unique<ShaderGraph>();
+    TextureCoordinateNode *tc = graph->create_node<TextureCoordinateNode>();
+    ImageTextureNode *img = graph->create_node<ImageTextureNode>();
+    img->set_interpolation(INTERPOLATION_LINEAR);
+    img->set_extension(EXTENSION_EXTEND);
+    img->set_colorspace(u_colorspace_scene_linear);
+    img->set_alpha_type(IMAGE_ALPHA_CHANNEL_PACKED);
+    img->handle = scene->image_manager->add_image(
+        make_unique<ExpanseCloudShadowImageLoader>(std::move(trans), sh_hash),
+        img->image_params(),
+        true);
+    TransparentBsdfNode *transp = graph->create_node<TransparentBsdfNode>();
+    graph->connect(tc->output("UV"), img->input("Vector"));
+    graph->connect(img->output("Color"), transp->input("Color"));
+    graph->connect(transp->output("BSDF"), graph->output()->input("Surface"));
+    cloud_shadow_shader_->set_graph(std::move(graph));
+    cloud_shadow_shader_->tag_update(scene);
+  }
+
+  if (cloud_shadow_mesh_ == nullptr) {
+    cloud_shadow_mesh_ = scene->create_node<Mesh>();
+    cloud_shadow_mesh_->name = "VE_ExpanseCloudShadowQuad";
+  }
+  {
+    cloud_shadow_mesh_->clear(false);
+    array<Node *> used_shaders;
+    used_shaders.push_back_slow(cloud_shadow_shader_);
+    cloud_shadow_mesh_->set_used_shaders(used_shaders);
+    cloud_shadow_mesh_->resize_mesh(4, 2);
+
+    float right_a[3], up_a[3];
+    blender::BKE_world_expanse_clouds_shadow_basis(sun_dir, right_a, up_a);
+    const float3 L = make_float3(sun_dir[0], sun_dir[1], sun_dir[2]);
+    const float3 R = make_float3(right_a[0], right_a[1], right_a[2]);
+    const float3 U = make_float3(up_a[0], up_a[1], up_a[2]);
+    const float half_ext = blender::EXPANSE_SHADOW_WORLD_EXTENT_M * 0.5f;
+    /* Place 5km up along sun direction so all scene geometry & local lights lie safely below. */
+    const float3 Q0 = L * 5000.0f;
+
+    Attribute *attr_P = cloud_shadow_mesh_->attributes.add(ATTR_STD_POSITION);
+    attr_P->resize(4);
+    packed_float3 *verts = attr_P->data_for_write<packed_float3>();
+    verts[0] = Q0 - R * half_ext - U * half_ext;
+    verts[1] = Q0 + R * half_ext - U * half_ext;
+    verts[2] = Q0 + R * half_ext + U * half_ext;
+    verts[3] = Q0 - R * half_ext + U * half_ext;
+
+    int *tris = cloud_shadow_mesh_->get_triangles().data();
+    tris[0] = 0; tris[1] = 1; tris[2] = 2;
+    tris[3] = 0; tris[4] = 2; tris[5] = 3;
+
+    int *sh = cloud_shadow_mesh_->get_shader().data();
+    sh[0] = 0; sh[1] = 0;
+    bool *sm = cloud_shadow_mesh_->get_smooth().data();
+    sm[0] = false; sm[1] = false;
+
+    Attribute *attr_uv = cloud_shadow_mesh_->attributes.add(ATTR_STD_UV);
+    float2 *uvs = attr_uv->data_for_write<float2>();
+    uvs[0] = make_float2(0.0f, 0.0f);
+    uvs[1] = make_float2(1.0f, 0.0f);
+    uvs[2] = make_float2(1.0f, 1.0f);
+    uvs[3] = make_float2(0.0f, 0.0f);
+    uvs[4] = make_float2(1.0f, 1.0f);
+    uvs[5] = make_float2(0.0f, 1.0f);
+
+    cloud_shadow_mesh_->tag_position_modified();
+    cloud_shadow_mesh_->tag_triangles_modified();
+    cloud_shadow_mesh_->tag_shader_modified();
+    cloud_shadow_mesh_->tag_smooth_modified();
+    cloud_shadow_mesh_->tag_update(scene, true);
+  }
+
+  if (cloud_shadow_obj_ == nullptr) {
+    cloud_shadow_obj_ = scene->create_node<Object>();
+    cloud_shadow_obj_->name = "VE_ExpanseCloudShadowObj";
+  }
+  cloud_shadow_obj_->set_geometry(cloud_shadow_mesh_);
+  cloud_shadow_obj_->set_tfm(transform_identity());
+  /* Shadow-ray-only visibility: invisible to camera/diffuse/glossy/transmission/volume! */
+  cloud_shadow_obj_->set_visibility(PATH_RAY_VISIBILITY_SHADOW);
+  cloud_shadow_obj_->set_is_shadow_catcher(false);
+  cloud_shadow_obj_->tag_update(scene);
 }
 
 CCL_NAMESPACE_END

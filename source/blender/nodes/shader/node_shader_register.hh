@@ -106,6 +106,7 @@ void register_node_type_sh_tex_sky();
 void register_node_type_sh_tex_voronoi();
 void register_node_type_sh_tex_wave();
 void register_node_type_sh_tex_white_noise();
+void register_node_type_sh_triplanar();
 void register_node_type_sh_uvalongstroke();
 void register_node_type_sh_uvmap();
 void register_node_type_sh_valtorgb();

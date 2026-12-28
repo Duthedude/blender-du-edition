@@ -520,12 +520,18 @@ void VKShader::init(const shader::ShaderCreateInfo &info, bool /*is_codegen_only
   }
   use_ray_query_ = bool(info.builtins_combined() & BuiltinBits::RAY_QUERY);
   use_bindless_ = use_ray_query_;
-  if (!use_bindless_) {
-    for (const auto &def : info.defines_) {
-      if (def[0] == "GPU_DECAL_CUTOUT_BINDLESS") {
-        use_bindless_ = true;
-        break;
-      }
+  use_int64_atomics_ = false;
+  use_vg_bindless_ = false;
+  for (const auto &def : info.defines_) {
+    if (def[0] == "GPU_DECAL_CUTOUT_BINDLESS") {
+      use_bindless_ = true;
+    }
+    if (def[0] == "GPU_VG_BINDLESS") {
+      use_bindless_ = true;
+      use_vg_bindless_ = true;
+    }
+    if (def[0] == "GPU_VG_INT64_ATOMICS") {
+      use_int64_atomics_ = true;
     }
   }
 }
@@ -555,16 +561,19 @@ void VKShader::build_shader_module(MutableSpan<StringRefNull> sources,
 
   switch (stage) {
     case shaderc_vertex_shader:
-      source_patch = device.glsl_vertex_patch_get(use_ray_query_);
+      source_patch = device.glsl_vertex_patch_get(
+          use_ray_query_, use_bindless_, use_int64_atomics_);
       break;
     case shaderc_geometry_shader:
       source_patch = device.glsl_geometry_patch_get();
       break;
     case shaderc_fragment_shader:
-      source_patch = device.glsl_fragment_patch_get(use_ray_query_, use_bindless_);
+      source_patch = device.glsl_fragment_patch_get(
+          use_ray_query_, use_bindless_, use_int64_atomics_);
       break;
     case shaderc_compute_shader:
-      source_patch = device.glsl_compute_patch_get(use_ray_query_);
+      source_patch = device.glsl_compute_patch_get(
+          use_ray_query_, use_bindless_, use_int64_atomics_);
       break;
     default:
       BLI_assert_msg(0, "Only forced ShaderC shader kinds are supported.");

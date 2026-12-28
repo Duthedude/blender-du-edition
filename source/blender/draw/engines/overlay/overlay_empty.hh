@@ -396,6 +396,102 @@ class Empties : Overlay {
       }
       return;
     }
+    if (ob_ref.object->empty_drawtype == OB_EMPTY_POST_PROCESS) {
+      const float4x4 raw_mat = ob_ref.object->object_to_world();
+      gizmos.append_object(
+          ob_ref, res, state, raw_mat.location(), UNITY_GIZMO_POST_PROCESS_VOLUME, select_id);
+      if (!is_gizmo_object_selected(ob_ref, state)) {
+        return;
+      }
+
+      const Object *orig_ob = DEG_get_original(ob_ref.object);
+      const Object *src_ob = orig_ob ? orig_ob : ob_ref.object;
+      const IDProperty *root_idp = IDP_GetProperties(const_cast<ID *>(&src_ob->id));
+      const IDProperty *ppv = root_idp ?
+                                  IDP_GetPropertyFromGroup_null(root_idp, "post_process_volume") :
+                                  nullptr;
+      if (!ppv) {
+        const IDProperty *sys_idp = IDP_ID_system_properties_get(const_cast<ID *>(&src_ob->id));
+        ppv = sys_idp ? IDP_GetPropertyFromGroup_null(sys_idp, "post_process_volume") : nullptr;
+      }
+      auto ppv_int = [&](const char *name, int fb) -> int {
+        const IDProperty *p = ppv ? IDP_GetPropertyFromGroup_null(ppv, name) : nullptr;
+        if (!p) {
+          return fb;
+        }
+        if (p->type == IDP_INT) {
+          return IDP_int_get(p);
+        }
+        if (p->type == IDP_BOOLEAN) {
+          return IDP_bool_get(p) ? 1 : 0;
+        }
+        return fb;
+      };
+      auto ppv_float = [&](const char *name, float fb) -> float {
+        const IDProperty *p = ppv ? IDP_GetPropertyFromGroup_null(ppv, name) : nullptr;
+        if (!p) {
+          return fb;
+        }
+        if (p->type == IDP_FLOAT) {
+          return IDP_float_get(p);
+        }
+        if (p->type == IDP_DOUBLE) {
+          return float(IDP_double_get(p));
+        }
+        return fb;
+      };
+
+      const bool is_global = ppv_int("is_global", 0) != 0;
+      if (is_global) {
+        return;
+      }
+
+      float3 prop_size(6.0f, 6.0f, 4.0f);
+      if (const IDProperty *ps = ppv ? IDP_GetPropertyFromGroup_null(ppv, "size") : nullptr) {
+        if (ps->type == IDP_ARRAY && ps->len >= 3) {
+          if (ps->subtype == IDP_FLOAT) {
+            const float *a = static_cast<const float *>(ps->data.pointer);
+            prop_size = float3(a[0], a[1], a[2]);
+          }
+          else if (ps->subtype == IDP_DOUBLE) {
+            const double *a = static_cast<const double *>(ps->data.pointer);
+            prop_size = float3(float(a[0]), float(a[1]), float(a[2]));
+          }
+        }
+      }
+
+      const int shape = ppv_int("shape", 0); /* 0 = BOX, 1 = SPHERE */
+      const float blend_dist = math::max(0.0f, ppv_float("blend_distance", 1.5f));
+      const float3 ob_scale = math::max(math::abs(math::to_scale(raw_mat)), float3(1e-4f));
+      const float3 half_ext = math::max(prop_size * 0.5f * ob_scale, float3(0.05f));
+
+      float4x4 unit_trs = float4x4::identity();
+      unit_trs.x = float4(math::normalize(raw_mat.x.xyz()), 0.0f);
+      unit_trs.y = float4(math::normalize(raw_mat.y.xyz()), 0.0f);
+      unit_trs.z = float4(math::normalize(raw_mat.z.xyz()), 0.0f);
+      unit_trs.w = float4(raw_mat.location(), 1.0f);
+
+      const float4 outer_col = float4(color.x, color.y, color.z, color.w * 0.40f);
+      if (shape == 1) {
+        const float r = math::reduce_max(half_ext);
+        const float4x4 sph_mat = unit_trs * math::from_scale<float4x4>(float3(r));
+        call_buffers_.sphere_buf.append(ExtraInstanceData(sph_mat, color, 1.0f), select_id);
+        if (blend_dist > 1e-3f) {
+          const float4x4 out_mat = unit_trs * math::from_scale<float4x4>(float3(r + blend_dist));
+          call_buffers_.sphere_buf.append(ExtraInstanceData(out_mat, outer_col, 1.0f), select_id);
+        }
+      }
+      else {
+        const float4x4 box_mat = unit_trs * math::from_scale<float4x4>(half_ext);
+        call_buffers_.cube_buf.append(ExtraInstanceData(box_mat, color, 1.0f), select_id);
+        if (blend_dist > 1e-3f) {
+          const float3 out_half = half_ext + float3(blend_dist);
+          const float4x4 out_mat = unit_trs * math::from_scale<float4x4>(out_half);
+          call_buffers_.cube_buf.append(ExtraInstanceData(out_mat, outer_col, 1.0f), select_id);
+        }
+      }
+      return;
+    }
     /* Force Field / Wind Zone empties are drawn via ForceFields' Unity billboard gizmo. */
     if (ob_ref.object->pd && ob_ref.object->pd->forcefield != 0 &&
         !is_gizmo_object_selected(ob_ref, state))

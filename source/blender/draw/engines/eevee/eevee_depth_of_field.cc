@@ -30,6 +30,7 @@
 #include "GPU_debug.hh"
 
 #include "eevee_camera.hh"
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_sampling.hh"
 #include "eevee_shader.hh"
@@ -57,13 +58,7 @@ static void read_pp_dof_override(const Scene *scene,
   r_fstop = 2.8f;
   r_blades = 0;
 
-  const Scene *src = use_evaluated ? scene : DEG_get_original(scene);
-  if (src == nullptr) {
-    return;
-  }
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
+  const IDProperty *pp = DRW_post_process_get_effective_group(scene, use_evaluated);
   if (pp == nullptr || pp->type != IDP_GROUP) {
     return;
   }

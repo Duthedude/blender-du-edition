@@ -310,6 +310,7 @@ set(SRC
   intern/vfont_curve.cc
   intern/vfontdata_freetype.cc
   intern/viewer_path.cc
+  intern/virtual_geometry.cc
   intern/volume.cc
   intern/volume_grid.cc
   intern/volume_grid_fields.cc
@@ -320,6 +321,8 @@ set(SRC
   intern/wm_runtime.cc
   intern/workspace.cc
   intern/world.cc
+  intern/world_expanse_clouds.cc
+  intern/world_expanse_noise.cc
   intern/world_visual_env.cc
 
   BKE_action.hh
@@ -545,6 +548,7 @@ set(SRC
   BKE_vfont.hh
   BKE_vfontdata.hh
   BKE_viewer_path.hh
+  BKE_virtual_geometry.hh
   BKE_volume.hh
   BKE_volume_enums.hh
   BKE_volume_grid.hh
@@ -560,6 +564,8 @@ set(SRC
   BKE_wm_runtime.hh
   BKE_workspace.hh
   BKE_world.h
+  BKE_world_expanse_clouds.hh
+  BKE_world_pbs_sun_tint.hh
 
   nla_private.h
   particle_private.h
@@ -619,6 +625,7 @@ set(LIB
   PRIVATE bf::sequencer
   bf_shader_fx
   bf_simulation
+  PRIVATE bf::extern::meshoptimizer
   PRIVATE bf::extern::toml
   PRIVATE bf::extern::xxhash
   PRIVATE bf::intern::atomic

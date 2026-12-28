@@ -11,6 +11,7 @@
 
 #include <algorithm>
 #include <atomic>
+#include <cctype>
 #include <chrono>
 #include <filesystem>
 #include <fstream>
@@ -36,6 +37,7 @@
 #include "BKE_object.hh"
 #include "BKE_world_pbs_sun_tint.hh"
 
+#include "BLI_listbase.hh"
 #include "BLI_serialize.hh"
 
 #include "DEG_depsgraph_query.hh"
@@ -165,31 +167,641 @@ static const char *host_program_dir_get()
   return BKE_appdir_program_dir();
 }
 
-static const DuIDPropHandle *host_get_pp_group(const DuSceneHandle *scene_h, bool use_evaluated)
+static const IDProperty *host_get_id_pp_group_raw(const ID *id)
 {
-  const Scene *scene = reinterpret_cast<const Scene *>(scene_h);
-  if (scene == nullptr) {
+  if (id == nullptr) {
     return nullptr;
   }
-  const Scene *src = use_evaluated ? scene : DEG_get_original(scene);
-  if (src == nullptr) {
-    return nullptr;
-  }
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
+  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(id));
   if (sys_root != nullptr) {
     const IDProperty *pp = IDP_GetPropertyFromGroup_null(sys_root, "post_processing");
     if (pp != nullptr && pp->type == IDP_GROUP) {
-      return reinterpret_cast<const DuIDPropHandle *>(pp);
+      return pp;
     }
   }
-  const IDProperty *root = IDP_GetProperties(const_cast<ID *>(&src->id));
+  const IDProperty *root = IDP_GetProperties(const_cast<ID *>(id));
   if (root != nullptr) {
     const IDProperty *pp = IDP_GetPropertyFromGroup_null(root, "post_processing");
     if (pp != nullptr && pp->type == IDP_GROUP) {
-      return reinterpret_cast<const DuIDPropHandle *>(pp);
+      return pp;
     }
   }
   return nullptr;
+}
+
+static const IDProperty *host_get_id_prop_any(const ID *id, const char *name)
+{
+  if (id == nullptr) {
+    return nullptr;
+  }
+  const IDProperty *root = IDP_GetProperties(const_cast<ID *>(id));
+  if (root != nullptr) {
+    if (const IDProperty *p = IDP_GetPropertyFromGroup_null(root, name)) {
+      return p;
+    }
+  }
+  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(id));
+  if (sys_root != nullptr) {
+    if (const IDProperty *p = IDP_GetPropertyFromGroup_null(sys_root, name)) {
+      return p;
+    }
+  }
+  return nullptr;
+}
+
+struct ThreadLocalPPBlendState {
+  IDProperty *blended = nullptr;
+  const Scene *scene_orig = nullptr;
+  const Scene *scene_eval = nullptr;
+
+  void clear()
+  {
+    if (blended != nullptr) {
+      IDP_FreeProperty(blended);
+      blended = nullptr;
+    }
+    scene_orig = nullptr;
+    scene_eval = nullptr;
+  }
+
+  ~ThreadLocalPPBlendState()
+  {
+    clear();
+  }
+};
+
+static thread_local ThreadLocalPPBlendState g_tl_pp_blend;
+
+static bool pp_str_starts_with(const char *s, const char *prefix)
+{
+  const size_t n = strlen(prefix);
+  return strncmp(s, prefix, n) == 0;
+}
+
+static const char *pp_override_toggle_name(const std::string &ov)
+{
+  if (ov == "BLOOM") return "use_bloom";
+  if (ov == "CHROMATIC_ABERRATION") return "use_chromatic_aberration";
+  if (ov == "COLOR_ADJUSTMENTS") return "use_color_adjustments";
+  if (ov == "DEPTH_OF_FIELD") return "use_dof";
+  if (ov == "FILM_GRAIN") return "use_film_grain";
+  if (ov == "LIFT_GAMMA_GAIN") return "use_lift_gamma_gain";
+  if (ov == "SCREEN_SPACE_LENS_FLARE") return "use_lens_flare";
+  if (ov == "SHADOWS_MIDTONES_HIGHLIGHTS") return "use_smh";
+  if (ov == "SHARPENING_TOOLS") return "use_sharpening_tools";
+  if (ov == "SPLIT_TONING") return "use_split_toning";
+  if (ov == "TONEMAPPING") return "use_tonemapping";
+  if (ov == "VIGNETTE") return "use_vignette";
+  if (ov == "WHITE_BALANCE") return "use_white_balance";
+  if (ov == "EDGE_DETECTION_OUTLINE") return "use_edge_detection";
+  if (ov == "PASS_DEBUG") return "use_pass_debug";
+  if (ov == "VIRTUAL_GEOMETRY") return "use_virtual_geometry";
+  if (ov == "INDIRECT_LIGHTING_CONTROLLER") return "use_indirect_lighting_controller";
+  if (ov == "SCREEN_SPACE_AMBIENT_OCCLUSION") return "use_ssao";
+  if (ov == "SCREEN_SPACE_REFLECTIONS") return "use_ssr";
+  if (ov == "RT_SETTINGS") return "use_rt_settings";
+  if (ov == "RT_AMBIENT_OCCLUSION") return "use_rtao";
+  if (ov == "RT_SHADOWS") return "use_rt_shadows";
+  if (ov == "RT_DIRECT_ILLUMINATION") return "use_rtdi";
+  if (ov == "RT_REFLECTIONS") return "use_rtr";
+  if (ov == "RT_GLOBAL_ILLUMINATION") return "use_rtgi";
+  if (ov == "RT_RAY_RECONSTRUCTION") return "use_dlss_rr";
+  return nullptr;
+}
+
+static bool pp_prop_belongs_to_override(const char *prop_name, const std::string &ov)
+{
+  if (prop_name == nullptr || prop_name[0] == '\0') {
+    return false;
+  }
+  if (const char *tog = pp_override_toggle_name(ov)) {
+    if (STREQ(prop_name, tog)) {
+      return true;
+    }
+  }
+  if (ov == "BLOOM") return pp_str_starts_with(prop_name, "bloom_");
+  if (ov == "CHROMATIC_ABERRATION") {
+    return STREQ(prop_name, "ca_intensity") || STREQ(prop_name, "ca_max_samples") ||
+           STREQ(prop_name, "ca_mode");
+  }
+  if (ov == "COLOR_ADJUSTMENTS") {
+    return STREQ(prop_name, "ca_post_exposure") || STREQ(prop_name, "ca_contrast") ||
+           STREQ(prop_name, "ca_color_filter") || STREQ(prop_name, "ca_hue_shift") ||
+           STREQ(prop_name, "ca_saturation");
+  }
+  if (ov == "DEPTH_OF_FIELD") return pp_str_starts_with(prop_name, "dof_");
+  if (ov == "FILM_GRAIN") return pp_str_starts_with(prop_name, "fg_");
+  if (ov == "LIFT_GAMMA_GAIN") return pp_str_starts_with(prop_name, "lgg_");
+  if (ov == "SCREEN_SPACE_LENS_FLARE") return pp_str_starts_with(prop_name, "lf_");
+  if (ov == "SHADOWS_MIDTONES_HIGHLIGHTS") return pp_str_starts_with(prop_name, "smh_");
+  if (ov == "SHARPENING_TOOLS") {
+    return STREQ(prop_name, "st_cas_intensity") || STREQ(prop_name, "st_cas_radius") ||
+           STREQ(prop_name, "st_enable_lce") || STREQ(prop_name, "st_lce_radius") ||
+           STREQ(prop_name, "st_lce_strength") || STREQ(prop_name, "st_resolution_independent");
+  }
+  if (ov == "SPLIT_TONING") {
+    return STREQ(prop_name, "st_balance") || STREQ(prop_name, "st_highlights") ||
+           STREQ(prop_name, "st_shadows");
+  }
+  if (ov == "TONEMAPPING") return pp_str_starts_with(prop_name, "tm_");
+  if (ov == "VIGNETTE") return pp_str_starts_with(prop_name, "vig_");
+  if (ov == "WHITE_BALANCE") return pp_str_starts_with(prop_name, "wb_");
+  if (ov == "EDGE_DETECTION_OUTLINE") return pp_str_starts_with(prop_name, "ed_");
+  if (ov == "PASS_DEBUG") return pp_str_starts_with(prop_name, "pd_");
+  if (ov == "VIRTUAL_GEOMETRY") return pp_str_starts_with(prop_name, "vg_");
+  if (ov == "INDIRECT_LIGHTING_CONTROLLER") return pp_str_starts_with(prop_name, "ilc_");
+  if (ov == "SCREEN_SPACE_AMBIENT_OCCLUSION") return pp_str_starts_with(prop_name, "ssao_");
+  if (ov == "SCREEN_SPACE_REFLECTIONS") return pp_str_starts_with(prop_name, "ssr_");
+  if (ov == "RT_SETTINGS") return pp_str_starts_with(prop_name, "rt_");
+  if (ov == "RT_AMBIENT_OCCLUSION") return pp_str_starts_with(prop_name, "rtao_");
+  if (ov == "RT_SHADOWS") return pp_str_starts_with(prop_name, "rts_");
+  if (ov == "RT_DIRECT_ILLUMINATION") return pp_str_starts_with(prop_name, "rtdi_");
+  if (ov == "RT_REFLECTIONS") return pp_str_starts_with(prop_name, "rtr_");
+  if (ov == "RT_GLOBAL_ILLUMINATION") return pp_str_starts_with(prop_name, "rtgi_");
+  if (ov == "RT_RAY_RECONSTRUCTION") return pp_str_starts_with(prop_name, "dlss_rr_");
+
+  /* Dynamic Custom Pass overrides: ID is e.g. "CP_MY_FX" or custom pass ID; props start with
+   * "use_cp_<lower>" or "cp_<lower>_". */
+  std::string lower_id = ov;
+  for (char &c : lower_id) {
+    c = char(tolower(static_cast<unsigned char>(c)));
+  }
+  const std::string pfx1 = "cp_" + lower_id + "_";
+  const std::string tog1 = "use_cp_" + lower_id;
+  if (pp_str_starts_with(prop_name, pfx1.c_str()) || STREQ(prop_name, tog1.c_str())) {
+    return true;
+  }
+  return false;
+}
+
+static bool pp_prop_is_zero_neutral(const char *prop_name)
+{
+  return STREQ(prop_name, "bloom_intensity") || STREQ(prop_name, "ca_intensity") ||
+         STREQ(prop_name, "ca_post_exposure") || STREQ(prop_name, "ca_contrast") ||
+         STREQ(prop_name, "ca_hue_shift") || STREQ(prop_name, "ca_saturation") ||
+         STREQ(prop_name, "fg_intensity") || STREQ(prop_name, "lf_intensity") ||
+         STREQ(prop_name, "lf_streaks_intensity") || STREQ(prop_name, "st_cas_intensity") ||
+         STREQ(prop_name, "st_lce_strength") || STREQ(prop_name, "vig_intensity") ||
+         STREQ(prop_name, "wb_temperature") || STREQ(prop_name, "wb_tint") ||
+         STREQ(prop_name, "ed_intensity") || STREQ(prop_name, "ed_ao_opacity") ||
+         STREQ(prop_name, "ed_shadow_opacity") || STREQ(prop_name, "rtao_intensity") ||
+         STREQ(prop_name, "ssao_intensity") || STREQ(prop_name, "rtgi_intensity") ||
+         STREQ(prop_name, "rtr_intensity") || STREQ(prop_name, "ssr_intensity") ||
+         STREQ(prop_name, "rtdi_intensity") || STREQ(prop_name, "lgg_lift_w") ||
+         STREQ(prop_name, "lgg_gamma_w") || STREQ(prop_name, "lgg_gain_w") ||
+         STREQ(prop_name, "smh_shadows_w") || STREQ(prop_name, "smh_midtones_w") ||
+         STREQ(prop_name, "smh_highlights_w") || STREQ(prop_name, "st_balance");
+}
+
+static bool pp_prop_is_one_neutral(const char *prop_name)
+{
+  return STREQ(prop_name, "ilc_indirect_diffuse_multiplier") ||
+         STREQ(prop_name, "ilc_reflection_lighting_multiplier") ||
+         STREQ(prop_name, "ilc_reflection_probe_intensity_multiplier") ||
+         STREQ(prop_name, "ca_color_filter") || STREQ(prop_name, "lgg_lift") ||
+         STREQ(prop_name, "lgg_gamma") || STREQ(prop_name, "lgg_gain") ||
+         STREQ(prop_name, "smh_shadows") || STREQ(prop_name, "smh_midtones") ||
+         STREQ(prop_name, "smh_highlights");
+}
+
+static bool pp_group_read_bool_raw(const IDProperty *grp, const char *name, bool fallback)
+{
+  if (!grp || !name) {
+    return fallback;
+  }
+  const IDProperty *p = IDP_GetPropertyFromGroup_null(grp, name);
+  if (!p) {
+    return fallback;
+  }
+  if (p->type == IDP_BOOLEAN) {
+    return IDP_bool_get(p) != 0;
+  }
+  if (p->type == IDP_INT) {
+    return IDP_int_get(p) != 0;
+  }
+  return fallback;
+}
+
+static void pp_blend_single_prop(
+    IDProperty *dst_group, const IDProperty *src_prop, float t, bool base_ov_enabled)
+{
+  if (dst_group == nullptr || src_prop == nullptr) {
+    return;
+  }
+  IDProperty *dst_prop = IDP_GetPropertyFromGroup(dst_group, src_prop->name);
+
+  if (src_prop->type == IDP_FLOAT || src_prop->type == IDP_DOUBLE) {
+    const double sv = (src_prop->type == IDP_FLOAT) ? double(IDP_float_get(src_prop)) :
+                                                      IDP_double_get(src_prop);
+    double bv = sv;
+    if (base_ov_enabled && dst_prop != nullptr &&
+        (dst_prop->type == IDP_FLOAT || dst_prop->type == IDP_DOUBLE))
+    {
+      bv = (dst_prop->type == IDP_FLOAT) ? double(IDP_float_get(dst_prop)) :
+                                           IDP_double_get(dst_prop);
+    }
+    else if (!base_ov_enabled) {
+      if (pp_prop_is_zero_neutral(src_prop->name)) {
+        bv = 0.0;
+      }
+      else if (pp_prop_is_one_neutral(src_prop->name)) {
+        bv = 1.0;
+      }
+    }
+    const double out_v = bv + (sv - bv) * double(t);
+    if (dst_prop == nullptr) {
+      IDProperty *copy = IDP_CopyProperty(src_prop);
+      if (copy->type == IDP_FLOAT) {
+        IDP_float_set(copy, float(out_v));
+      }
+      else {
+        IDP_double_set(copy, out_v);
+      }
+      IDP_AddToGroup(dst_group, copy);
+    }
+    else if (dst_prop->type == IDP_FLOAT) {
+      IDP_float_set(dst_prop, float(out_v));
+    }
+    else if (dst_prop->type == IDP_DOUBLE) {
+      IDP_double_set(dst_prop, out_v);
+    }
+    else {
+      IDProperty *copy = IDP_CopyProperty(src_prop);
+      if (copy->type == IDP_FLOAT) {
+        IDP_float_set(copy, float(out_v));
+      }
+      else {
+        IDP_double_set(copy, out_v);
+      }
+      IDP_ReplaceInGroup(dst_group, copy);
+    }
+    return;
+  }
+
+  if (src_prop->type == IDP_ARRAY &&
+      (src_prop->subtype == IDP_FLOAT || src_prop->subtype == IDP_DOUBLE))
+  {
+    const bool use_zero = !base_ov_enabled && pp_prop_is_zero_neutral(src_prop->name);
+    const bool use_one = !base_ov_enabled && pp_prop_is_one_neutral(src_prop->name);
+    const bool has_dst = base_ov_enabled && dst_prop != nullptr && dst_prop->type == IDP_ARRAY &&
+                         dst_prop->len == src_prop->len &&
+                         (dst_prop->subtype == IDP_FLOAT || dst_prop->subtype == IDP_DOUBLE);
+    IDProperty *target = dst_prop;
+    if (!has_dst) {
+      IDProperty *copy = IDP_CopyProperty(src_prop);
+      if (dst_prop != nullptr) {
+        IDP_ReplaceInGroup(dst_group, copy);
+      }
+      else {
+        IDP_AddToGroup(dst_group, copy);
+      }
+      target = copy;
+    }
+    for (int i = 0; i < src_prop->len; i++) {
+      const double sv = (src_prop->subtype == IDP_FLOAT) ?
+                            double(static_cast<const float *>(IDP_array_voidp_get(src_prop))[i]) :
+                            static_cast<const double *>(IDP_array_voidp_get(src_prop))[i];
+      double bv = sv;
+      if (has_dst) {
+        bv = (target->subtype == IDP_FLOAT) ?
+                 double(static_cast<const float *>(IDP_array_voidp_get(target))[i]) :
+                 static_cast<const double *>(IDP_array_voidp_get(target))[i];
+      }
+      else if (use_zero) {
+        bv = 0.0;
+      }
+      else if (use_one) {
+        bv = 1.0;
+      }
+      const double out_v = bv + (sv - bv) * double(t);
+      if (target->subtype == IDP_FLOAT) {
+        static_cast<float *>(IDP_array_voidp_get(target))[i] = float(out_v);
+      }
+      else {
+        static_cast<double *>(IDP_array_voidp_get(target))[i] = out_v;
+      }
+    }
+    return;
+  }
+
+  /* Discrete properties (bool, int, enum, string, ID pointer): apply when inside blend zone. */
+  if (t >= 0.5f || !base_ov_enabled) {
+    IDProperty *copy = IDP_CopyProperty(src_prop);
+    if (dst_prop != nullptr) {
+      IDP_ReplaceInGroup(dst_group, copy);
+    }
+    else {
+      IDP_AddToGroup(dst_group, copy);
+    }
+  }
+}
+
+}  // namespace
+
+void post_process_begin_view(Depsgraph *depsgraph,
+                             const Scene *scene,
+                             const float cam_world_pos[3],
+                             bool use_evaluated)
+{
+  g_tl_pp_blend.clear();
+  if (depsgraph == nullptr || scene == nullptr || cam_world_pos == nullptr) {
+    return;
+  }
+
+  const float3 cam_pos(cam_world_pos[0], cam_world_pos[1], cam_world_pos[2]);
+
+  struct ActivePPVol {
+    const IDProperty *pp_group;
+    std::vector<std::string> overrides;
+    float t;
+    int priority;
+    int order;
+  };
+  std::vector<ActivePPVol> active_vols;
+  int order_idx = 0;
+
+  DEGObjectIterSettings iter_settings = {nullptr};
+  iter_settings.depsgraph = depsgraph;
+  iter_settings.flags = DEG_ITER_OBJECT_FLAG_LINKED_DIRECTLY |
+                        DEG_ITER_OBJECT_FLAG_LINKED_VIA_SET | DEG_ITER_OBJECT_FLAG_VISIBLE;
+
+  DEG_OBJECT_ITER_BEGIN (&iter_settings, ob) {
+    if (ob == nullptr || ob->type != OB_EMPTY || ob->empty_drawtype != OB_EMPTY_POST_PROCESS) {
+      continue;
+    }
+    const Object *orig_ob = DEG_get_original(ob);
+    const Object *prop_ob = (use_evaluated || orig_ob == nullptr) ? ob : orig_ob;
+
+    const IDProperty *ppv = host_get_id_prop_any(&prop_ob->id, "post_process_volume");
+    if (!ppv && orig_ob && prop_ob != orig_ob) {
+      ppv = host_get_id_prop_any(&orig_ob->id, "post_process_volume");
+    }
+
+    auto ppv_int = [&](const char *name, int fb) -> int {
+      const IDProperty *p = ppv ? IDP_GetPropertyFromGroup_null(ppv, name) : nullptr;
+      if (!p) return fb;
+      if (p->type == IDP_INT) return IDP_int_get(p);
+      if (p->type == IDP_BOOLEAN) return IDP_bool_get(p) ? 1 : 0;
+      return fb;
+    };
+    auto ppv_float = [&](const char *name, float fb) -> float {
+      const IDProperty *p = ppv ? IDP_GetPropertyFromGroup_null(ppv, name) : nullptr;
+      if (!p) return fb;
+      if (p->type == IDP_FLOAT) return IDP_float_get(p);
+      if (p->type == IDP_DOUBLE) return float(IDP_double_get(p));
+      return fb;
+    };
+
+    const bool is_global = ppv_int("is_global", 0) != 0;
+    const float weight = std::clamp(ppv_float("weight", 1.0f), 0.0f, 1.0f);
+    if (weight <= 1e-5f) {
+      continue;
+    }
+
+    float t = weight;
+    if (!is_global) {
+      float3 prop_size(6.0f, 6.0f, 4.0f);
+      if (const IDProperty *ps = ppv ? IDP_GetPropertyFromGroup_null(ppv, "size") : nullptr) {
+        if (ps->type == IDP_ARRAY && ps->len >= 3) {
+          if (ps->subtype == IDP_FLOAT) {
+            const float *a = static_cast<const float *>(IDP_array_voidp_get(ps));
+            prop_size = float3(a[0], a[1], a[2]);
+          }
+          else if (ps->subtype == IDP_DOUBLE) {
+            const double *a = static_cast<const double *>(IDP_array_voidp_get(ps));
+            prop_size = float3(float(a[0]), float(a[1]), float(a[2]));
+          }
+        }
+      }
+      const int shape = ppv_int("shape", 0); /* 0 = BOX, 1 = SPHERE */
+      const float blend_dist = std::max(0.0f, ppv_float("blend_distance", 1.5f));
+
+      const float4x4 raw_mat = ob->object_to_world();
+      const float3 ob_scale = math::max(math::abs(math::to_scale(raw_mat)), float3(1e-4f));
+      const float3 half_ext = math::max(prop_size * 0.5f * ob_scale, float3(0.05f));
+
+      const float3 ax = math::normalize(raw_mat.x.xyz());
+      const float3 ay = math::normalize(raw_mat.y.xyz());
+      const float3 az = math::normalize(raw_mat.z.xyz());
+      const float3 rel = cam_pos - raw_mat.location();
+      const float3 local_p(math::dot(rel, ax), math::dot(rel, ay), math::dot(rel, az));
+
+      float dist = 0.0f;
+      if (shape == 1) {
+        const float r = math::reduce_max(half_ext);
+        dist = std::max(0.0f, math::length(local_p) - r);
+      }
+      else {
+        const float3 q = math::abs(local_p) - half_ext;
+        const float3 outside = math::max(q, float3(0.0f));
+        dist = math::length(outside);
+      }
+
+      float factor = 0.0f;
+      if (dist <= 0.0f) {
+        factor = 1.0f;
+      }
+      else if (blend_dist > 1e-5f) {
+        factor = std::clamp(1.0f - dist / blend_dist, 0.0f, 1.0f);
+      }
+      t = factor * weight;
+      if (t <= 1e-5f) {
+        continue;
+      }
+    }
+
+    const IDProperty *vol_pp = host_get_id_pp_group_raw(&prop_ob->id);
+    if (!vol_pp && orig_ob && prop_ob != orig_ob) {
+      vol_pp = host_get_id_pp_group_raw(&orig_ob->id);
+    }
+    if (vol_pp == nullptr) {
+      continue;
+    }
+
+    const IDProperty *ov_prop = host_get_id_prop_any(&prop_ob->id, "_post_processing_overrides");
+    if (!ov_prop && orig_ob && prop_ob != orig_ob) {
+      ov_prop = host_get_id_prop_any(&orig_ob->id, "_post_processing_overrides");
+    }
+    if (ov_prop == nullptr || ov_prop->type != IDP_STRING) {
+      continue;
+    }
+    const char *ov_str = IDP_string_get(ov_prop);
+    if (ov_str == nullptr || ov_str[0] == '\0') {
+      continue;
+    }
+
+    std::vector<std::string> ov_list;
+    const char *p = ov_str;
+    while (*p != '\0') {
+      const char *comma = strchr(p, ',');
+      const size_t len = comma ? size_t(comma - p) : strlen(p);
+      if (len > 0) {
+        ov_list.emplace_back(p, len);
+      }
+      if (!comma) {
+        break;
+      }
+      p = comma + 1;
+    }
+    if (ov_list.empty()) {
+      continue;
+    }
+
+    active_vols.push_back(
+        ActivePPVol{vol_pp, std::move(ov_list), t, ppv_int("priority", 0), order_idx++});
+  }
+  DEG_OBJECT_ITER_END;
+
+  if (active_vols.empty()) {
+    return;
+  }
+
+  std::stable_sort(active_vols.begin(), active_vols.end(), [](const ActivePPVol &a,
+                                                              const ActivePPVol &b) {
+    if (a.priority != b.priority) {
+      return a.priority < b.priority;
+    }
+    return a.order < b.order;
+  });
+
+  const Scene *orig_scene = DEG_get_original(scene);
+  const Scene *base_scene = (use_evaluated || orig_scene == nullptr) ? scene : orig_scene;
+  const IDProperty *base_pp = host_get_id_pp_group_raw(&base_scene->id);
+  if (!base_pp && orig_scene && base_scene != orig_scene) {
+    base_pp = host_get_id_pp_group_raw(&orig_scene->id);
+  }
+
+  IDProperty *blended = nullptr;
+  if (base_pp != nullptr) {
+    blended = IDP_CopyProperty(base_pp);
+  }
+  else {
+    IDPropertyTemplate val = {0};
+    blended = IDP_New(IDP_GROUP, &val, "post_processing");
+  }
+
+  for (const ActivePPVol &vol : active_vols) {
+    for (const std::string &ov : vol.overrides) {
+      const char *tog_name = pp_override_toggle_name(ov);
+      std::string cp_tog;
+      if (tog_name == nullptr) {
+        std::string lower_id = ov;
+        for (char &c : lower_id) {
+          c = char(tolower(static_cast<unsigned char>(c)));
+        }
+        cp_tog = "use_cp_" + lower_id;
+        tog_name = cp_tog.c_str();
+      }
+      const bool base_en = pp_group_read_bool_raw(blended, tog_name, false);
+      const bool vol_en = pp_group_read_bool_raw(vol.pp_group, tog_name, false);
+
+      /* If volume explicitly disables an override while global had it enabled, smoothly fade out
+       * continuous intensity properties toward neutral and disable near/above threshold. */
+      const bool fading_out = base_en && !vol_en;
+      const bool fading_in = !base_en && vol_en;
+
+      for (const IDProperty &prop : vol.pp_group->data.group) {
+        if (!pp_prop_belongs_to_override(prop.name, ov)) {
+          continue;
+        }
+        if (STREQ(prop.name, tog_name)) {
+          continue;
+        }
+        if (fading_out) {
+          /* Blend existing global value toward neutral off state. */
+          IDProperty *dst_p = IDP_GetPropertyFromGroup(blended, prop.name);
+          if (dst_p && (dst_p->type == IDP_FLOAT || dst_p->type == IDP_DOUBLE)) {
+            if (pp_prop_is_zero_neutral(prop.name) || pp_prop_is_one_neutral(prop.name)) {
+              const double neutral = pp_prop_is_one_neutral(prop.name) ? 1.0 : 0.0;
+              const double bv = (dst_p->type == IDP_FLOAT) ? double(IDP_float_get(dst_p)) :
+                                                             IDP_double_get(dst_p);
+              const double ov_v = bv + (neutral - bv) * double(vol.t);
+              if (dst_p->type == IDP_FLOAT) {
+                IDP_float_set(dst_p, float(ov_v));
+              }
+              else {
+                IDP_double_set(dst_p, ov_v);
+              }
+            }
+          }
+          continue;
+        }
+        pp_blend_single_prop(blended, &prop, vol.t, base_en);
+      }
+
+      /* Update effective override toggle. */
+      bool eff_en = base_en;
+      if (fading_in) {
+        eff_en = (vol.t > 1e-4f);
+      }
+      else if (fading_out) {
+        eff_en = (vol.t < 0.99f);
+      }
+      else {
+        eff_en = vol_en;
+      }
+      IDProperty *dst_tog = IDP_GetPropertyFromGroup(blended, tog_name);
+      if (dst_tog != nullptr && dst_tog->type == IDP_BOOLEAN) {
+        IDP_bool_set(dst_tog, eff_en);
+      }
+      else if (dst_tog != nullptr && dst_tog->type == IDP_INT) {
+        IDP_int_set(dst_tog, eff_en ? 1 : 0);
+      }
+      else {
+        IDPropertyTemplate vt = {0};
+        vt.i = eff_en ? 1 : 0;
+        IDProperty *new_tog = IDP_New(IDP_BOOLEAN, &vt, tog_name);
+        if (dst_tog != nullptr) {
+          IDP_ReplaceInGroup(blended, new_tog);
+        }
+        else {
+          IDP_AddToGroup(blended, new_tog);
+        }
+      }
+    }
+  }
+
+  g_tl_pp_blend.blended = blended;
+  g_tl_pp_blend.scene_eval = scene;
+  g_tl_pp_blend.scene_orig = orig_scene ? orig_scene : scene;
+}
+
+void post_process_end_view()
+{
+  g_tl_pp_blend.clear();
+}
+
+const IDProperty *post_process_get_effective_group(const Scene *scene, bool use_evaluated)
+{
+  if (scene == nullptr) {
+    return nullptr;
+  }
+  if (g_tl_pp_blend.blended != nullptr) {
+    const Scene *orig = DEG_get_original(scene);
+    if (scene == g_tl_pp_blend.scene_eval || scene == g_tl_pp_blend.scene_orig ||
+        (orig != nullptr && orig == g_tl_pp_blend.scene_orig))
+    {
+      return g_tl_pp_blend.blended;
+    }
+  }
+  const Scene *src = use_evaluated ? scene : DEG_get_original(scene);
+  if (src == nullptr) {
+    src = scene;
+  }
+  const IDProperty *pp = host_get_id_pp_group_raw(&src->id);
+  if (!pp && src != scene) {
+    pp = host_get_id_pp_group_raw(&scene->id);
+  }
+  return pp;
+}
+
+namespace {
+
+static const DuIDPropHandle *host_get_pp_group(const DuSceneHandle *scene_h, bool use_evaluated)
+{
+  const Scene *scene = reinterpret_cast<const Scene *>(scene_h);
+  const IDProperty *pp = post_process_get_effective_group(scene, use_evaluated);
+  return reinterpret_cast<const DuIDPropHandle *>(pp);
 }
 
 static bool host_idp_bool(const DuIDPropHandle *pp_h, const char *name, bool fallback)

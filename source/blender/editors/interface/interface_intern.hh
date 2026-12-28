@@ -1820,6 +1820,7 @@ void rna_collection_search_update_fn(
 /* `interface_ops.cc` */
 
 bool jump_to_target_button_poll(bContext *C);
+bool context_property_is_mixed(bContext *C, PointerRNA *ptr, PropertyRNA *prop, int index);
 
 /* `interface_query.cc` */
 

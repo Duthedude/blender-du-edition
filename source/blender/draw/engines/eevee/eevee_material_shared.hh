@@ -53,6 +53,9 @@ enum eMaterialPipeline {
 
   /* Screen-space deferred decal evaluation from a Shader Editor node tree. */
   MAT_PIPE_DECAL,
+
+  /* Screen-space Visibility Buffer deferred G-Buffer shading for Virtual Geometry (Nanite). */
+  MAT_PIPE_DEFERRED_VG,
 };
 
 /**

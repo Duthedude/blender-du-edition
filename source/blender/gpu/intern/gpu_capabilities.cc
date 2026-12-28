@@ -184,6 +184,16 @@ bool GPU_ray_query_support()
   return GCaps.ray_query_support;
 }
 
+bool GPU_shader_int64_atomics_support()
+{
+  return GCaps.shader_int64_atomics_support;
+}
+
+bool GPU_draw_indirect_count_support()
+{
+  return GCaps.draw_indirect_count_support;
+}
+
 bool GPU_vertex_pipeline_stores_and_atomics_support()
 {
   return GCaps.vertex_pipeline_stores_and_atomics_support;

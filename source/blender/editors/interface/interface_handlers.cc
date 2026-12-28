@@ -277,10 +277,12 @@ struct BlockInteraction_Handle {
 
 struct uiSelectContextElem {
   PointerRNA ptr;
+  PropertyRNA *prop = nullptr;
   union {
     bool val_b;
     int val_i;
     float val_f;
+    float val_vec[4];
   };
 };
 
@@ -295,13 +297,24 @@ struct uiSelectContextStore {
   bool is_copy = false;
 };
 
+bool context_is_auto_allselect_prop(bContext *C, const PointerRNA *ptr, PropertyRNA *prop);
+
+static bool ui_is_auto_allselect_button(bContext *C, const Button *but)
+{
+  if (but == nullptr || !but->rnapoin || but->rnaprop == nullptr) {
+    return false;
+  }
+  return context_is_auto_allselect_prop(C, &but->rnapoin, but->rnaprop);
+}
+
 static bool selectcontext_begin(bContext *C, Button *but, uiSelectContextStore *selctx_data);
 static void selectcontext_end(Button *but, uiSelectContextStore *selctx_data);
 static void selectcontext_apply(bContext *C,
                                 Button *but,
                                 uiSelectContextStore *selctx_data,
                                 const double value,
-                                const double value_orig);
+                                const double value_orig,
+                                const bool is_cancel = false);
 
 /**
  * Ideally we would only respond to events which are expected to be used for multi button editing
@@ -1788,6 +1801,18 @@ static void multibut_states_apply(bContext *C, HandleButtonData *data, Block *bl
 
 #ifdef USE_DRAG_TOGGLE
 
+static bool g_drag_toggle_active = false;
+static bool g_drag_toggle_target_state = false;
+
+bool drag_toggle_target_state_get(bool &r_state)
+{
+  if (!g_drag_toggle_active) {
+    return false;
+  }
+  r_state = g_drag_toggle_target_state;
+  return true;
+}
+
 /* Helpers that wrap boolean functions, to support different kinds of buttons. */
 
 static bool drag_toggle_but_is_supported(const Button *but)
@@ -1796,6 +1821,9 @@ static bool drag_toggle_but_is_supported(const Button *but)
     return false;
   }
   if (button_is_bool(but)) {
+    return true;
+  }
+  if (but->type == ButtonType::But && (but->flag & BUT_DRAG_LOCK) != 0) {
     return true;
   }
   if (button_is_decorator(but)) {
@@ -1814,6 +1842,9 @@ static bool drag_toggle_but_pushed_state(Button *but)
   if (button_is_decorator(but)) {
     return button_anim_decorate_pushed_state(static_cast<ButtonDecorator *>(but));
   }
+  if (but->type == ButtonType::But && (but->flag & BUT_DRAG_LOCK) != 0) {
+    return (but->flag & BUT_INACTIVE) == 0;
+  }
   if (button_is_bool(but)) {
     return button_is_pushed(but);
   }
@@ -1825,6 +1856,7 @@ struct uiDragToggleHandle {
   /* init */
   bool pushed_state;
   float but_cent_start[2];
+  float start_but_xmin;
 
   bool is_xy_lock_init;
   bool xy_lock[2];
@@ -1838,11 +1870,15 @@ static bool drag_toggle_set_xy_xy(bContext *C,
                                   const bool pushed_state,
                                   const int xy_src[2],
                                   const int xy_dst[2],
-                                  const bool drag_lock[2])
+                                  const bool drag_lock[2],
+                                  const float start_but_xmin)
 {
   /* popups such as layers won't re-evaluate on redraw */
   const bool do_check = (region->regiontype == RGN_TYPE_TEMPORARY);
   bool changed = false;
+
+  g_drag_toggle_active = true;
+  g_drag_toggle_target_state = pushed_state;
 
   for (Block &block : region->runtime->uiblocks) {
     float xy_a_block[2] = {float(xy_src[0]), float(xy_src[1])};
@@ -1868,6 +1904,13 @@ static bool drag_toggle_set_xy_xy(bContext *C,
       if (!drag_toggle_but_is_supported(&but)) {
         continue;
       }
+      /* For custom drag-locked icon push buttons (e.g. Outliner sync/static columns), ensure we
+       * only toggle buttons in the same vertical column. */
+      if (but.type == ButtonType::But && drag_lock[0] &&
+          fabsf(but.rect.xmin - start_but_xmin) > 2.0f)
+      {
+        continue;
+      }
       /* is it pressed? */
       const bool pushed_state_but = drag_toggle_but_pushed_state(&but);
       if (pushed_state_but == pushed_state) {
@@ -1876,6 +1919,9 @@ static bool drag_toggle_set_xy_xy(bContext *C,
 
       /* execute the button */
       button_execute(C, region, &but);
+      if (but.type == ButtonType::But && (but.flag & BUT_DRAG_LOCK) != 0) {
+        but.flag ^= BUT_INACTIVE;
+      }
       if (do_check) {
         button_update_edited(&but);
       }
@@ -1890,6 +1936,8 @@ static bool drag_toggle_set_xy_xy(bContext *C,
     /* apply now, not on release (or if handlers are canceled for whatever reason) */
     apply_but_funcs_after(C);
   }
+
+  g_drag_toggle_active = false;
 
   return changed;
 }
@@ -1942,8 +1990,13 @@ static void drag_toggle_set(bContext *C, uiDragToggleHandle *drag_info, const in
   xy[1] = (drag_info->xy_lock[1] == false) ? xy_input[1] : drag_info->xy_last[1];
 
   /* touch all buttons between last mouse coord and this one */
-  do_draw = drag_toggle_set_xy_xy(
-      C, region, drag_info->pushed_state, drag_info->xy_last, xy, drag_info->xy_lock);
+  do_draw = drag_toggle_set_xy_xy(C,
+                                  region,
+                                  drag_info->pushed_state,
+                                  drag_info->xy_last,
+                                  xy,
+                                  drag_info->xy_lock,
+                                  drag_info->start_but_xmin);
 
   if (do_draw) {
     ED_region_tag_redraw(region);
@@ -2025,11 +2078,6 @@ static bool selectcontext_begin(bContext *C, Button *but, uiSelectContextStore *
   PropertyRNA *prop = but->rnaprop;
   const int index = but->rnaindex;
 
-  /* for now don't support whole colors */
-  if (index == -1) {
-    return false;
-  }
-
   /* if there is a valid property that is editable... */
   if (ptr && prop) {
     bool use_path_from_id;
@@ -2037,6 +2085,14 @@ static bool selectcontext_begin(bContext *C, Button *but, uiSelectContextStore *
     /* some facts we want to know */
     const bool is_array = RNA_property_array_check(prop);
     const int rna_type = RNA_property_type(prop);
+    const int array_len = is_array ? RNA_property_array_length(&ptr, prop) : 0;
+
+    /* Support whole colors / small float vectors (index == -1, len <= 4); skip other index == -1. */
+    if (index == -1) {
+      if (!(is_array && rna_type == PROP_FLOAT && array_len > 0 && array_len <= 4)) {
+        return false;
+      }
+    }
 
     std::optional<std::string> path;
     if (context_copy_to_selected_list(C, &ptr, prop, &lb, &use_path_from_id, &path) &&
@@ -2062,9 +2118,16 @@ static bool selectcontext_begin(bContext *C, Button *but, uiSelectContextStore *
 
         uiSelectContextElem *other = &selctx_data->elems[i];
         other->ptr = lptr;
+        other->prop = lprop;
         if (is_array) {
           if (rna_type == PROP_FLOAT) {
-            other->val_f = RNA_property_float_get_index(&lptr, lprop, index);
+            if (index == -1) {
+              zero_v4(other->val_vec);
+              RNA_property_float_get_array(&lptr, lprop, other->val_vec);
+            }
+            else {
+              other->val_f = RNA_property_float_get_index(&lptr, lprop, index);
+            }
           }
           else if (rna_type == PROP_INT) {
             other->val_i = RNA_property_int_get_index(&lptr, lprop, index);
@@ -2121,7 +2184,8 @@ static void selectcontext_apply(bContext *C,
                                 Button *but,
                                 uiSelectContextStore *selctx_data,
                                 const double value,
-                                const double value_orig)
+                                const double value_orig,
+                                const bool is_cancel)
 {
   if (!selctx_data->elems.is_empty()) {
     PropertyRNA *prop = but->rnaprop;
@@ -2133,6 +2197,25 @@ static void selectcontext_apply(bContext *C,
 
     const bool is_array = RNA_property_array_check(prop);
     const int rna_type = RNA_property_type(prop);
+
+    if (is_array && rna_type == PROP_FLOAT && index == -1) {
+      float cur_vec[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+      if (!is_cancel) {
+        RNA_property_float_get_array(&but->rnapoin, prop, cur_vec);
+      }
+      for (uiSelectContextElem &other : selctx_data->elems) {
+        PointerRNA lptr = other.ptr;
+        PropertyRNA *other_prop = other.prop ? other.prop : lprop;
+        if (is_cancel) {
+          RNA_property_float_set_array(&lptr, other_prop, other.val_vec);
+        }
+        else {
+          RNA_property_float_set_array(&lptr, other_prop, cur_vec);
+        }
+        RNA_property_update(C, &lptr, other_prop);
+      }
+      return;
+    }
 
     if (rna_type == PROP_FLOAT) {
       delta.emplace<float>(use_delta ? (value - value_orig) : value);
@@ -2203,51 +2286,52 @@ static void selectcontext_apply(bContext *C,
 
     for (uiSelectContextElem &other : selctx_data->elems) {
       PointerRNA lptr = other.ptr;
+      PropertyRNA *other_prop = other.prop ? other.prop : lprop;
 
       if (rna_type == PROP_FLOAT) {
         float other_value = std::get<float>(delta) + (use_delta ? other.val_f : 0.0f);
         CLAMP(other_value, std::get<float>(min), std::get<float>(max));
         if (is_array) {
-          RNA_property_float_set_index(&lptr, lprop, index, other_value);
+          RNA_property_float_set_index(&lptr, other_prop, index, other_value);
         }
         else {
-          RNA_property_float_set(&lptr, lprop, other_value);
+          RNA_property_float_set(&lptr, other_prop, other_value);
         }
       }
       else if (rna_type == PROP_INT) {
         int other_value = std::get<int>(delta) + (use_delta ? other.val_i : 0);
         CLAMP(other_value, std::get<int>(min), std::get<int>(max));
         if (is_array) {
-          RNA_property_int_set_index(&lptr, lprop, index, other_value);
+          RNA_property_int_set_index(&lptr, other_prop, index, other_value);
         }
         else {
-          RNA_property_int_set(&lptr, lprop, other_value);
+          RNA_property_int_set(&lptr, other_prop, other_value);
         }
       }
       else if (rna_type == PROP_BOOLEAN) {
         const bool other_value = std::get<bool>(delta);
         if (is_array) {
-          RNA_property_boolean_set_index(&lptr, lprop, index, other_value);
+          RNA_property_boolean_set_index(&lptr, other_prop, index, other_value);
         }
         else {
-          RNA_property_boolean_set(&lptr, lprop, other_value);
+          RNA_property_boolean_set(&lptr, other_prop, other_value);
         }
       }
       else if (rna_type == PROP_ENUM) {
         const int other_value = std::get<int>(delta);
         BLI_assert(!is_array);
-        RNA_property_enum_set(&lptr, lprop, other_value);
+        RNA_property_enum_set(&lptr, other_prop, other_value);
       }
       else if (rna_type == PROP_POINTER) {
         const PointerRNA &other_value = std::get<PointerRNA>(delta);
-        RNA_property_pointer_set(&lptr, lprop, other_value, nullptr);
+        RNA_property_pointer_set(&lptr, other_prop, other_value, nullptr);
       }
       else if (rna_type == PROP_STRING) {
         const std::string &other_value = std::get<std::string>(delta);
-        RNA_property_string_set(&lptr, lprop, other_value.c_str());
+        RNA_property_string_set(&lptr, other_prop, other_value.c_str());
       }
 
-      RNA_property_update(C, &lptr, prop);
+      RNA_property_update(C, &lptr, other_prop);
     }
   }
 }
@@ -2293,11 +2377,14 @@ static bool but_drag_init(bContext *C, Button *but, HandleButtonData *data, cons
       drag_info->pushed_state = drag_toggle_but_pushed_state(but);
       drag_info->but_cent_start[0] = BLI_rctf_cent_x(&but->rect);
       drag_info->but_cent_start[1] = BLI_rctf_cent_y(&but->rect);
+      drag_info->start_but_xmin = but->rect.xmin;
       if ((but->flag & BUT_DRAG_LOCK_X) == BUT_DRAG_LOCK_X) {
         drag_info->xy_lock[0] = true;
+        drag_info->is_xy_lock_init = true;
       }
       copy_v2_v2_int(drag_info->xy_init, event->xy);
-      copy_v2_v2_int(drag_info->xy_last, event->xy);
+      drag_info->xy_last[0] = drag_info->xy_lock[0] ? data->dragstartx : event->xy[0];
+      drag_info->xy_last[1] = data->dragstarty;
 
       /* needed for toggle drag on popups */
       region_prev = CTX_wm_region(C);
@@ -2465,7 +2552,9 @@ static void apply_but(
       wmWindow *win = CTX_wm_window(C);
       const wmEvent *event = win->runtime->eventstate;
       /* May have been enabled before activating, don't do for array pasting. */
-      if (data->select_others.is_enabled || IS_ALLSELECT_EVENT(event)) {
+      if (data->select_others.is_enabled || IS_ALLSELECT_EVENT(event) ||
+          ui_is_auto_allselect_button(C, but))
+      {
         /* See comment for #IS_ALLSELECT_EVENT why this needs to be filtered here. */
         const bool is_array_paste = (event->val == KM_PRESS) &&
                                     (event->modifier & (KM_CTRL | KM_OSKEY)) &&
@@ -2621,7 +2710,7 @@ static void apply_but(
 #endif
 
 #ifdef USE_ALLSELECT
-  selectcontext_apply(C, but, &data->select_others, data->value, data->origvalue);
+  selectcontext_apply(C, but, &data->select_others, data->value, data->origvalue, data->cancel);
 #endif
 
   if (data->cancel) {
@@ -3920,7 +4009,7 @@ static void textedit_begin(bContext *C, Button *but, HandleButtonData *data)
 
 #ifdef USE_ALLSELECT
   if (is_num_but) {
-    if (IS_ALLSELECT_EVENT(win->runtime->eventstate)) {
+    if (IS_ALLSELECT_EVENT(win->runtime->eventstate) || ui_is_auto_allselect_button(C, but)) {
       data->select_others.is_enabled = true;
       data->select_others.is_copy = true;
     }
@@ -5019,8 +5108,14 @@ static void block_open_begin(bContext *C, Button *but, HandleButtonData *data)
 
 #ifdef USE_ALLSELECT
   {
-    if (IS_ALLSELECT_EVENT(data->window->runtime->eventstate)) {
+    if (IS_ALLSELECT_EVENT(data->window->runtime->eventstate) ||
+        ui_is_auto_allselect_button(C, but))
+    {
       data->select_others.is_enabled = true;
+      if (but->type == ButtonType::Color && data->select_others.elems.is_empty()) {
+        /* Capture original colors across all selected objects before any popup slider runs. */
+        selectcontext_begin(C, but, &data->select_others);
+      }
     }
   }
 #endif
@@ -5196,6 +5291,9 @@ static bool do_but_ANY_drag_toggle(
   if (data->state == BUTTON_STATE_HIGHLIGHT) {
     if (event->type == LEFTMOUSE && event->val == KM_PRESS && but_is_drag_toggle(but)) {
       apply_but(C, but->block, but, data, true);
+      if (but->type == ButtonType::But && (but->flag & BUT_DRAG_LOCK) != 0) {
+        but->flag ^= BUT_INACTIVE;
+      }
       button_activate_state(C, but, BUTTON_STATE_WAIT_DRAG);
       data->dragstartx = event->xy[0];
       data->dragstarty = event->xy[1];
@@ -9487,6 +9585,11 @@ static int do_button(bContext *C, Block *block, Button *but, const wmEvent *even
                abs(event->prev_xy[0] - event->xy[0]) > abs(event->prev_xy[1] - event->xy[1])))
           {
             if (data->multi_data.has_mbuts) {
+#ifdef USE_ALLSELECT
+              if (IS_ALLSELECT_EVENT(event) || ui_is_auto_allselect_button(C, but)) {
+                data->select_others.is_enabled = true;
+              }
+#endif
               multibut_states_create(but, data);
               data->multi_data.init = HandleButtonMulti::INIT_ENABLE;
             }
@@ -11250,7 +11353,9 @@ static void handle_button_return_submenu(bContext *C, const wmEvent *event, Butt
         button_activate_state(C, but, BUTTON_STATE_HIGHLIGHT);
       }
       else {
-        data->cancel = true;
+        if (but->type != ButtonType::Color) {
+          data->cancel = true;
+        }
         button_activate_exit(C, but, data, true, false);
       }
     }
@@ -11897,7 +12002,16 @@ static int handle_menu_event(bContext *C,
          * This is done so we can right click on menu items even when they have sub-menus open.
          */
         case RIGHTMOUSE:
-          if (inside == false) {
+          if ((block->flag & BLOCK_OUT_1) && (block->flag & BLOCK_LOOP) &&
+              event->val == KM_PRESS && event->modifier == 0)
+          {
+            /* Color picker popup: RMB (inside or outside, when not dragging/editing)
+             * closes the popup and keeps the chosen color instead of reverting it.
+             * ESC still cancels and reverts to the original color. */
+            menu->menuretval = RETURN_OK;
+            retval = WM_UI_HANDLER_BREAK;
+          }
+          else if (inside == false) {
             if (event->val == KM_PRESS && (block->flag & BLOCK_LOOP)) {
               if (block->saferct.first()) {
                 /* Currently right clicking on a top level pull-down (typically in the header)
@@ -12381,7 +12495,8 @@ static int handle_menu_event(bContext *C,
         /* enter will always close this block, we let the event
          * get handled by the button if it is activated, otherwise we cancel */
         else if (but_active == nullptr) {
-          menu->menuretval = RETURN_CANCEL | RETURN_POPUP_OK;
+          menu->menuretval = (block->flag & BLOCK_OUT_1) ? RETURN_OK :
+                                                           (RETURN_CANCEL | RETURN_POPUP_OK);
         }
       }
 #ifdef USE_DRAG_POPUP

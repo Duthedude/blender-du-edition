@@ -141,6 +141,19 @@ void ED_region_panels_layout_ex(const bContext *C,
 void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region);
 bool ED_view3d_sidebar_show_addons_get();
 void ED_view3d_sidebar_show_addons_set(bool value);
+
+enum class View3DAddonsSortMode : int {
+  Manual = 0,
+  NameAsc = 1,
+  NameDesc = 2,
+};
+View3DAddonsSortMode ED_view3d_addons_sort_mode_get();
+void ED_view3d_addons_sort_cycle();
+void ED_view3d_addons_manage_toggle();
+bool ED_view3d_addons_category_add(const char *name);
+bool ED_view3d_addons_category_rename(const char *old_name, const char *new_name);
+bool ED_view3d_addons_category_delete(const char *name);
+bool ED_view3d_addons_category_assign(const char *source_cat_key, const char *target_cat);
 /**
  * Build the same panel list as #ED_region_panels_layout_ex and checks whether any
  * of the panels contain a search result based on the area / region's search filter.

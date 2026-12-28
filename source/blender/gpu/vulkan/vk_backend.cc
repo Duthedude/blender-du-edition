@@ -519,9 +519,13 @@ void VKBackend::detect_workarounds(VKDevice &device)
     extensions.line_rasterization = false;
     extensions.extended_dynamic_state = false;
     extensions.multi_draw_indirect = false;
+    extensions.shader_int64_atomics = false;
+    extensions.draw_indirect_count = false;
     extensions.provoking_vertex = false;
     extensions.spirv_1_4 = false;
     GCaps.ray_query_support = false;
+    GCaps.shader_int64_atomics_support = false;
+    GCaps.draw_indirect_count_support = false;
     GCaps.stencil_export_support = false;
     GCaps.texture_pool_workaround = true;
     GCaps.vertex_pipeline_stores_and_atomics_support = false;
@@ -567,6 +571,11 @@ void VKBackend::detect_workarounds(VKDevice &device)
       VK_EXT_VERTEX_INPUT_DYNAMIC_STATE_EXTENSION_NAME);
   extensions.multi_draw_indirect = device.physical_device_features_get().multiDrawIndirect ==
                                    VK_TRUE;
+  extensions.shader_int64_atomics = device.supports_extension(
+                                        VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) &&
+                                    device.physical_device_features_get().shaderInt64 == VK_TRUE;
+  extensions.draw_indirect_count = device.supports_extension(
+      VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
   extensions.provoking_vertex = device.supports_extension(VK_EXT_PROVOKING_VERTEX_EXTENSION_NAME);
 #if 0
   extensions.host_image_copy = device.supports_extension(VK_EXT_HOST_IMAGE_COPY_EXTENSION_NAME);
@@ -887,6 +896,12 @@ void VKBackend::capabilities_init(VKDevice &device)
   if (G.debug & G_DEBUG_GPU_NO_HW_RAYTRACING) {
     GCaps.ray_query_support = false;
   }
+  GCaps.shader_int64_atomics_support = device.supports_extension(
+                                           VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) &&
+                                       device.physical_device_features_get().shaderInt64 ==
+                                           VK_TRUE;
+  GCaps.draw_indirect_count_support = device.supports_extension(
+      VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
 
   GCaps.multi_viewport_support = device.physical_device_features_get().multiViewport &&
                                  limits.maxViewports >= GPU_MAX_VIEWPORTS;

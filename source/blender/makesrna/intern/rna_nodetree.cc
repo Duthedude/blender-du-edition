@@ -6642,6 +6642,131 @@ static void def_sh_radial_tiling(BlenderRNA * /*brna*/, StructRNA *srna)
   RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
 }
 
+static void def_sh_triplanar(BlenderRNA * /*brna*/, StructRNA *srna)
+{
+  static const EnumPropertyItem prop_space_items[] = {
+      {SHD_TRIPLANAR_SPACE_WORLD,
+       "WORLD",
+       0,
+       "World",
+       "Project textures in World Space (stays aligned across objects)"},
+      {SHD_TRIPLANAR_SPACE_OBJECT,
+       "OBJECT",
+       0,
+       "Object",
+       "Project textures in Object Space (moves and rotates with the object)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem prop_projection_items[] = {
+      {SHD_TRIPLANAR_PROJ_TRIPLANAR,
+       "TRIPLANAR",
+       0,
+       "Triplanar",
+       "Project along X, Y, and Z axes and blend smoothly by surface normal"},
+      {SHD_TRIPLANAR_PROJ_PLANAR_Z,
+       "PLANAR_Z",
+       0,
+       "Planar Z (Top)",
+       "Single planar projection onto the XY plane (Z axis)"},
+      {SHD_TRIPLANAR_PROJ_PLANAR_X,
+       "PLANAR_X",
+       0,
+       "Planar X",
+       "Single planar projection onto the YZ plane (X axis)"},
+      {SHD_TRIPLANAR_PROJ_PLANAR_Y,
+       "PLANAR_Y",
+       0,
+       "Planar Y",
+       "Single planar projection onto the XZ plane (Y axis)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem prop_sample_mode_items[] = {
+      {SHD_TRIPLANAR_SAMPLE_3TAP,
+       "TAP_3",
+       0,
+       "3-Tap Exact",
+       "Sample all three projection planes for noise-free HDRP triplanar blending"},
+      {SHD_TRIPLANAR_SAMPLE_1TAP,
+       "TAP_1",
+       0,
+       "1-Tap Stochastic",
+       "Stochastically sample one plane per pixel (faster, converges via TAA / multi-sampling)"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  static const EnumPropertyItem prop_normal_blend_items[] = {
+      {SHD_TRIPLANAR_NORMAL_WHITEOUT,
+       "WHITEOUT",
+       0,
+       "Whiteout",
+       "Fast HDRP Whiteout world-space normal blending"},
+      {SHD_TRIPLANAR_NORMAL_RNM,
+       "RNM",
+       0,
+       "RNM (Reoriented)",
+       "High-precision Reoriented Normal Mapping preserving steep slope detail"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  PropertyRNA *prop;
+
+  prop = RNA_def_property(srna, "image", PROP_POINTER, PROP_NONE);
+  RNA_def_property_pointer_sdna(prop, nullptr, "id");
+  RNA_def_property_struct_type(prop, "Image");
+  RNA_def_property_flag(prop, PROP_EDITABLE);
+  RNA_def_property_override_flag(prop, PROPOVERRIDE_OVERRIDABLE_LIBRARY);
+  RNA_def_property_ui_text(
+      prop,
+      "Height Map",
+      "Optional shared Height Map image for consistent height-based triplanar seams across all "
+      "connected textures");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_tex_image_update");
+  RNA_def_property_pointer_funcs(
+      prop, nullptr, nullptr, nullptr, "rna_Image_no_renderresult_or_viewer_poll");
+
+  RNA_def_struct_sdna_from(srna, "NodeShaderTriplanar", "storage");
+
+  prop = RNA_def_property(srna, "space", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "space");
+  RNA_def_property_enum_items(prop, prop_space_items);
+  RNA_def_property_ui_text(prop, "Space", "Coordinate space used for projection");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "projection", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "projection");
+  RNA_def_property_enum_items(prop, prop_projection_items);
+  RNA_def_property_ui_text(prop, "Projection", "Triplanar or single-axis planar projection");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  prop = RNA_def_property(srna, "sample_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "sample_mode");
+  RNA_def_property_enum_items(prop, prop_sample_mode_items);
+  RNA_def_property_ui_text(
+      prop, "Sampling", "3-Tap exact HDRP blending or fast 1-Tap stochastic sampling");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "normal_blend", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_sdna(prop, nullptr, "normal_blend");
+  RNA_def_property_enum_items(prop, prop_normal_blend_items);
+  RNA_def_property_ui_text(
+      prop,
+      "Normal Blend",
+      "World-space normal blending method when connected to a Normal Map node");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_Node_update");
+
+  prop = RNA_def_property(srna, "anti_tile", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "anti_tile", 0);
+  RNA_def_property_ui_text(
+      prop,
+      "Anti-Tiling",
+      "Enable stochastic hexagonal anti-tiling with analytic mipmap derivatives");
+  RNA_def_property_update(prop, NC_NODE | NA_EDITED, "rna_ShaderNode_socket_update");
+
+  RNA_def_struct_sdna_from(srna, "bNode", nullptr);
+}
+
 static void rna_def_sh_raycast_sample_attribute_item(BlenderRNA *brna)
 {
   StructRNA *srna = RNA_def_struct(brna, "NodeRaycastSampleAttributeItem", nullptr);
@@ -11008,6 +11133,7 @@ static void rna_def_nodes(BlenderRNA *brna)
   define("ShaderNode", "ShaderNodeTexGradient", def_sh_tex_gradient);
   define("ShaderNode", "ShaderNodeTexIES", def_sh_tex_ies);
   define("ShaderNode", "ShaderNodeTexImage", def_sh_tex_image);
+  define("ShaderNode", "ShaderNodeTriplanar", def_sh_triplanar);
   define("ShaderNode", "ShaderNodeTexMagic", def_sh_tex_magic);
   define("ShaderNode", "ShaderNodeTexNoise", def_sh_tex_noise);
   define("ShaderNode", "ShaderNodeTexSky", def_sh_tex_sky);

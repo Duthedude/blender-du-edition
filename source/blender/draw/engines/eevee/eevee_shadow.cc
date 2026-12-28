@@ -1007,6 +1007,18 @@ void ShadowModule::end_sync()
       sub.dispatch(math::divide_ceil(inst_.volume.grid_size(), int3(VOLUME_GROUP_SIZE)));
     }
 
+    if (inst_.visual_env.needs_shadow_tagging() && !inst_.is_baking()) {
+      PassMain::Sub &sub = tilemap_usage_ps_.sub("VisualEnv Volumetric Fog");
+      sub.shader_set(inst_.shaders.static_shader_get(VISUAL_ENV_VOL_FOG_TAG));
+      sub.bind_ssbo("tilemaps_buf", &tilemap_pool.tilemaps_data);
+      sub.bind_ssbo("tiles_buf", &tilemap_pool.tiles_data);
+      sub.bind_resources(inst_.uniform_data);
+      sub.bind_resources(inst_.hiz_buffer.front);
+      sub.bind_resources(inst_.lights);
+      sub.bind_ubo("ve", &inst_.visual_env.ubo_data());
+      sub.dispatch(inst_.visual_env.vol_fog_tag_dispatch_ptr());
+    }
+
     if (inst_.perf_volumetric.needs_shadow_tagging() && !inst_.is_baking()) {
       PassMain::Sub &sub = tilemap_usage_ps_.sub("Perf Volumetric");
       sub.shader_set(inst_.shaders.static_shader_get(SHADOW_TILEMAP_TAG_USAGE_PERF_VOLUMETRIC));

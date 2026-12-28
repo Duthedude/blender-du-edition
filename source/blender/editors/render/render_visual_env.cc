@@ -42,7 +42,6 @@ static const EnumPropertyItem ve_override_items[] = {
      "Volumetric Clouds",
      "Raymarched volumetric clouds (EEVEE only)"},
     {WO_VE_OV_FOG, "FOG", 0, "Fog", "Volumetric, Mist or Linear atmospheric fog"},
-    {WO_VE_OV_LINEAR_FOG, "LINEAR_FOG", 0, "Linear Fog", "Independent screen-space linear fog"},
     {WO_VE_OV_SUN_SETTINGS,
      "SUN_SETTINGS",
      0,
@@ -94,9 +93,6 @@ static wmOperatorStatus world_ve_add_override_exec(bContext *C, wmOperator *op)
     case WO_VE_OV_FOG:
       ve.flags |= WO_VE_EN_FOG;
       break;
-    case WO_VE_OV_LINEAR_FOG:
-      ve.flags |= WO_VE_EN_LINEAR_FOG;
-      break;
     case WO_VE_OV_CUSTOM_NODES:
       ve.sky_type = WO_VE_SKY_CUSTOM;
       break;
@@ -105,7 +101,7 @@ static wmOperatorStatus world_ve_add_override_exec(bContext *C, wmOperator *op)
   }
 
   BKE_world_visual_env_sync(bmain, scene, world);
-  DEG_id_tag_update(&world->id, ID_RECALC_SHADING);
+  DEG_id_tag_update(&world->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
   WM_event_add_notifier(C, NC_WORLD | ND_WORLD_DRAW, world);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   return OPERATOR_FINISHED;
@@ -148,15 +144,12 @@ static wmOperatorStatus world_ve_remove_override_exec(bContext *C, wmOperator *o
     case WO_VE_OV_FOG:
       ve.flags &= ~WO_VE_EN_FOG;
       break;
-    case WO_VE_OV_LINEAR_FOG:
-      ve.flags &= ~WO_VE_EN_LINEAR_FOG;
-      break;
     default:
       break;
   }
 
   BKE_world_visual_env_sync(bmain, scene, world);
-  DEG_id_tag_update(&world->id, ID_RECALC_SHADING);
+  DEG_id_tag_update(&world->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
   WM_event_add_notifier(C, NC_WORLD | ND_WORLD_DRAW, world);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   return OPERATOR_FINISHED;
@@ -182,7 +175,7 @@ static wmOperatorStatus world_ve_reset_override_exec(bContext *C, wmOperator *op
   const int ov = RNA_enum_get(op->ptr, "override");
 
   BKE_world_visual_env_reset_override(bmain, scene, world, ov);
-  DEG_id_tag_update(&world->id, ID_RECALC_SHADING);
+  DEG_id_tag_update(&world->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
   WM_event_add_notifier(C, NC_WORLD | ND_WORLD_DRAW, world);
   WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   return OPERATOR_FINISHED;

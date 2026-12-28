@@ -163,6 +163,131 @@ class WORLD_OT_convert_volume_to_mesh(bpy.types.Operator):
         pass
 
 
+class WORLD_OT_cloud_layer_add(bpy.types.Operator):
+    """Add a new Expanse custom cloud layer to the active World"""
+    bl_idname = "world.cloud_layer_add"
+    bl_label = "Add Cloud Layer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    layer_type: bpy.props.EnumProperty(
+        name="Type",
+        items=(
+            ('PROCEDURAL_VOLUME', "Procedural Volume", "3D volumetric cloud layer (Box / Curved Box)"),
+            ('PROCEDURAL_PLANE', "Procedural Plane", "2D procedural cloud plane (Flat / Curved)"),
+            ('TEXTURE_PLANE', "Texture Plane", "2D image-driven cloud plane"),
+            ('CREATIVE_VOLUME', "Creative Volume", "10-slider artistic controller over Procedural Volume"),
+        ),
+        default='PROCEDURAL_VOLUME',
+    )
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None) or (context.scene.world if context.scene else None)
+        return world is not None and len(world.cloud_layers) < 8
+
+    def execute(self, context):
+        world = getattr(context, "world", None) or context.scene.world
+        layer = world.cloud_layers.new(type=self.layer_type)
+        if layer is None:
+            return {'CANCELLED'}
+        world.visual_environment.has_volumetric_clouds = True
+        return {'FINISHED'}
+
+
+class WORLD_OT_cloud_layer_remove(bpy.types.Operator):
+    """Remove the active Expanse custom cloud layer"""
+    bl_idname = "world.cloud_layer_remove"
+    bl_label = "Remove Cloud Layer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None) or (context.scene.world if context.scene else None)
+        return world is not None and len(world.cloud_layers) > 0
+
+    def execute(self, context):
+        world = getattr(context, "world", None) or context.scene.world
+        idx = world.cloud_layers.active_index
+        if 0 <= idx < len(world.cloud_layers):
+            world.cloud_layers.remove(world.cloud_layers[idx])
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+class WORLD_OT_cloud_layer_duplicate(bpy.types.Operator):
+    """Duplicate the active Expanse custom cloud layer"""
+    bl_idname = "world.cloud_layer_duplicate"
+    bl_label = "Duplicate Cloud Layer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None) or (context.scene.world if context.scene else None)
+        return world is not None and 0 < len(world.cloud_layers) < 8
+
+    def execute(self, context):
+        world = getattr(context, "world", None) or context.scene.world
+        idx = world.cloud_layers.active_index
+        if 0 <= idx < len(world.cloud_layers):
+            dup = world.cloud_layers.duplicate(world.cloud_layers[idx])
+            if dup is not None:
+                return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+class WORLD_OT_cloud_layer_move(bpy.types.Operator):
+    """Move the active Expanse custom cloud layer up or down in the list"""
+    bl_idname = "world.cloud_layer_move"
+    bl_label = "Move Cloud Layer"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    direction: bpy.props.EnumProperty(
+        name="Direction",
+        items=(('UP', "Up", ""), ('DOWN', "Down", "")),
+        default='UP',
+    )
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None) or (context.scene.world if context.scene else None)
+        return world is not None and len(world.cloud_layers) > 1
+
+    def execute(self, context):
+        world = getattr(context, "world", None) or context.scene.world
+        idx = world.cloud_layers.active_index
+        target = idx - 1 if self.direction == 'UP' else idx + 1
+        if 0 <= target < len(world.cloud_layers):
+            world.cloud_layers.move(idx, target)
+            return {'FINISHED'}
+        return {'CANCELLED'}
+
+
+class WORLD_OT_cloud_layer_convert_procedural(bpy.types.Operator):
+    """Bake Creative Volume sliders and convert to full Procedural Volume"""
+    bl_idname = "world.cloud_layer_convert_procedural"
+    bl_label = "Convert to Procedural"
+    bl_options = {'REGISTER', 'UNDO'}
+
+    @classmethod
+    def poll(cls, context):
+        world = getattr(context, "world", None) or (context.scene.world if context.scene else None)
+        if world is None or len(world.cloud_layers) == 0:
+            return False
+        idx = world.cloud_layers.active_index
+        return 0 <= idx < len(world.cloud_layers) and world.cloud_layers[idx].type == 'CREATIVE_VOLUME'
+
+    def execute(self, context):
+        world = getattr(context, "world", None) or context.scene.world
+        layer = world.cloud_layers[world.cloud_layers.active_index]
+        layer.convert_to_procedural()
+        return {'FINISHED'}
+
+
 classes = (
     WORLD_OT_convert_volume_to_mesh,
+    WORLD_OT_cloud_layer_add,
+    WORLD_OT_cloud_layer_remove,
+    WORLD_OT_cloud_layer_duplicate,
+    WORLD_OT_cloud_layer_move,
+    WORLD_OT_cloud_layer_convert_procedural,
 )

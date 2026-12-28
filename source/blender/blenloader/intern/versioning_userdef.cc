@@ -1867,6 +1867,21 @@ void blo_do_versions_userdef(UserDef *userdef)
    * \note Keep this message at the bottom of the function.
    */
 
+  /* Enable Unity Fly Navigation (Q/W/E/R + RMB Fly) by default on upgrade once. */
+  if (!USER_VERSION_ATLEAST(503, 32)) {
+    userdef->uiflag2 |= USER_UIFLAG2_UNITY_NAVIGATION;
+  }
+
+  /* Initialize Unity-style Camera Navigation defaults for existing userpref.blend files. */
+  if (userdef->walk_navigation.walk_speed_max <= 0.0f) {
+    userdef->walk_navigation.easing_duration = 0.25f;
+    userdef->walk_navigation.acceleration_speed = 1.0f;
+    userdef->walk_navigation.walk_speed_min = 0.001f;
+    userdef->walk_navigation.walk_speed_max = 20.0f;
+    userdef->walk_navigation.flag |= eWalkNavigation_Flag(USER_WALK_EASING |
+                                                          USER_WALK_ACCELERATION);
+  }
+
   for (bTheme &btheme : userdef->themes) {
     do_versions_theme(userdef, &btheme);
   }

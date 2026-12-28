@@ -2190,12 +2190,12 @@ static void rna_SceneEEVEE_tdr_delay_ms_set(PointerRNA *ptr, int val)
 static int rna_SceneEEVEE_tdr_rt_bands_get(PointerRNA *ptr)
 {
   const int v = (static_cast<const SceneEEVEE *>(ptr->data)->tdr_packed >> 17) & 0xF;
-  return ELEM(v, 0, 1, 2, 4, 8) ? v : 0;
+  return ELEM(v, 0, 1, 2, 4, 8, 15) ? v : 0;
 }
 static void rna_SceneEEVEE_tdr_rt_bands_set(PointerRNA *ptr, int val)
 {
   SceneEEVEE *eevee = static_cast<SceneEEVEE *>(ptr->data);
-  const int safe = ELEM(val, 0, 1, 2, 4, 8) ? val : 0;
+  const int safe = ELEM(val, 0, 1, 2, 4, 8, 15) ? val : 0;
   eevee->tdr_packed = (eevee->tdr_packed & ~(0xF << 17)) | ((safe & 0xF) << 17);
 }
 
@@ -9202,6 +9202,7 @@ static void rna_def_scene_eevee(BlenderRNA *brna)
         {2, "2", 0, "2 Bands", ""},
         {4, "4", 0, "4 Bands", ""},
         {8, "8", 0, "8 Bands", ""},
+        {15, "16", 0, "16 Bands", ""},
         {0, nullptr, 0, nullptr, nullptr},
     };
 

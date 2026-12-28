@@ -201,6 +201,11 @@ void ED_operatortypes_mesh()
   WM_operatortype_append(MESH_OT_relax_edge_loops);
   WM_operatortype_append(MESH_OT_curve_edge_loops_between_selected);
   WM_operatortype_append(MESH_OT_fit_edge_loops_to_annotation);
+
+  WM_operatortype_append(MESH_OT_vg_convert);
+  WM_operatortype_append(MESH_OT_vg_restore);
+  WM_operatortype_append(MESH_OT_vg_rebuild);
+  WM_operatortype_append(MESH_OT_vg_restore_all);
 }
 
 #if 0 /* UNUSED, remove? */

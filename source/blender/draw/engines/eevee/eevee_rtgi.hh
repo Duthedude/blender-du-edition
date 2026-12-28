@@ -110,6 +110,7 @@ class RayTracedGI {
   void sync();
   void render(View &view, int2 extent, gpu::Texture *prev_radiance_tx = nullptr);
   void release_frame();
+  void free_history();
 
   void set_bypass_denoise(bool bypass)
   {

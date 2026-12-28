@@ -399,8 +399,25 @@ void ImageTextureNode::attributes(Shader *shader, AttributeRequestSet *attribute
   ShaderNode::attributes(shader, attributes);
 }
 
+bool ImageTextureNode::is_triplanar_source() const
+{
+  if (projection != NODE_IMAGE_PROJ_FLAT) {
+    return false;
+  }
+  const ShaderInput *vec_in = const_cast<ImageTextureNode *>(this)->input("Vector");
+  if (vec_in == nullptr || vec_in->link == nullptr) {
+    return false;
+  }
+  const ShaderNode *parent = vec_in->link->parent;
+  return parent != nullptr && parent->type == TriplanarNode::get_node_type() &&
+         vec_in->link == const_cast<ShaderNode *>(parent)->output("Vector");
+}
+
 ShaderNodeType ImageTextureNode::shader_node_type() const
 {
+  if (is_triplanar_source()) {
+    return NODE_TEX_IMAGE_TRIPLANAR;
+  }
   if (projection != NODE_IMAGE_PROJ_BOX) {
     return NODE_TEX_IMAGE;
   }
@@ -460,7 +477,66 @@ void ImageTextureNode::compile(SVMCompiler &compiler)
     }
   }
 
-  if (projection != NODE_IMAGE_PROJ_BOX) {
+  if (is_triplanar_source()) {
+    TriplanarNode *tri = static_cast<TriplanarNode *>(vector_in->link->parent);
+    tri->update_height_image(compiler);
+
+    int normal_mode = 0;
+    const ShaderOutput *color_out = output("Color");
+    if (color_out != nullptr) {
+      for (ShaderInput *dst : color_out->links) {
+        if (dst != nullptr && dst->parent != nullptr &&
+            dst->parent->type == NormalMapNode::get_node_type() &&
+            dst == dst->parent->input("Color"))
+        {
+          const NormalMapNode *nm = static_cast<const NormalMapNode *>(dst->parent);
+          if (nm->get_space() == NODE_NORMAL_MAP_TANGENT) {
+            const bool is_dx = (nm->get_convention() == NODE_NORMAL_MAP_CONVENTION_DIRECTX);
+            const bool is_rnm = (tri->get_normal_blend() == 1);
+            normal_mode = is_rnm ? (is_dx ? 4 : 3) : (is_dx ? 2 : 1);
+            break;
+          }
+        }
+      }
+    }
+
+    if (normal_mode > 0) {
+      flags &= ~NODE_IMAGE_ALPHA_UNASSOCIATE;
+    }
+
+    const uint tri_flags = ((tri->get_space() == 1) ? 1u : 0u) |
+                           ((uint(tri->get_projection()) & 3u) << 1u) |
+                           ((tri->get_sample_mode() == 1) ? 8u : 0u) |
+                           (tri->get_anti_tile() ? 16u : 0u) | ((uint(normal_mode) & 7u) << 5u);
+
+    const float3 t_val = tri->get_tiling();
+    const float3 o_val = tri->get_offset();
+    const float3 r_val = tri->get_rotation();
+
+    compiler.add_node(this,
+                      NODE_TEX_IMAGE_TRIPLANAR,
+                      SVMNodeTexImageTriplanar{
+                          .id = handle.kernel_id(),
+                          .height_id = tri->height_handle.empty() ? -1 :
+                                                                    tri->height_handle.kernel_id(),
+                          .tiling = packed_float3(t_val),
+                          .offset = packed_float3(o_val),
+                          .rotation = packed_float3(r_val),
+                          .blend = tri->get_blend(),
+                          .height_mul = tri->get_height(),
+                          .height_contrast = tri->get_height_contrast(),
+                          .anti_tile_scale = tri->get_anti_tile_scale(),
+                          .anti_tile_jitter = tri->get_anti_tile_jitter(),
+                          .missing = compiler.input_float3("Missing"),
+                          .missing_alpha = compiler.input_float("Missing Alpha"),
+                          .tri_flags = tri_flags,
+                          .img_flags = uint8_t(flags),
+                          .out_offset = compiler.output("Color"),
+                          .alpha_offset = compiler.output("Alpha"),
+                          ._pad = {0},
+                      });
+  }
+  else if (projection != NODE_IMAGE_PROJ_BOX) {
     compiler.add_node(this,
                       NODE_TEX_IMAGE,
                       SVMNodeTexImage{
@@ -7913,9 +7989,29 @@ NODE_DEFINE(NormalMapNode)
 
 NormalMapNode::NormalMapNode() : ShaderNode(get_node_type()) {}
 
+static bool normal_map_is_triplanar_source(NormalMapNode *nm)
+{
+  if (nm->get_space() != NODE_NORMAL_MAP_TANGENT) {
+    return false;
+  }
+  const ShaderInput *col_in = nm->input("Color");
+  if (col_in == nullptr || col_in->link == nullptr || col_in->link->parent == nullptr) {
+    return false;
+  }
+  if (col_in->link->parent->type != ImageTextureNode::get_node_type() ||
+      col_in->link != col_in->link->parent->output("Color"))
+  {
+    return false;
+  }
+  const ImageTextureNode *tex = static_cast<const ImageTextureNode *>(col_in->link->parent);
+  return tex->is_triplanar_source();
+}
+
 void NormalMapNode::attributes(Shader *shader, AttributeRequestSet *attributes)
 {
-  if (shader->has_surface_link() && space == NODE_NORMAL_MAP_TANGENT) {
+  if (shader->has_surface_link() && space == NODE_NORMAL_MAP_TANGENT &&
+      !normal_map_is_triplanar_source(this))
+  {
     if (attribute.empty()) {
       /* We don't need the UV ourselves, but we need to compute the tangent from it. */
       attributes->add(ATTR_STD_UV);
@@ -7949,6 +8045,22 @@ void NormalMapNode::attributes(Shader *shader, AttributeRequestSet *attributes)
 
 void NormalMapNode::compile(SVMCompiler &compiler)
 {
+  if (normal_map_is_triplanar_source(this)) {
+    compiler.add_node(this,
+                      NODE_NORMAL_MAP,
+                      SVMNodeNormalMap{
+                          .space = NODE_NORMAL_MAP_TRIPLANAR,
+                          .invert_green = 0,
+                          .use_original_base = (base == NODE_NORMAL_MAP_BASE_ORIGINAL) ? 1 : 0,
+                          .attr = 0,
+                          .attr_sign = 0,
+                          .color = compiler.input_float3("Color"),
+                          .strength = compiler.input_float("Strength"),
+                          .normal_offset = compiler.output("Normal"),
+                      });
+    return;
+  }
+
   int attr_id = 0;
   int attr_sign_id = 0;
 
@@ -8069,6 +8181,84 @@ void RadialTilingNode::compile(OSLCompiler &compiler)
 {
   compiler.parameter(this, "use_normalize");
   compiler.add(this, "node_radial_tiling");
+}
+
+/* Triplanar */
+
+NODE_DEFINE(TriplanarNode)
+{
+  NodeType *type = NodeType::add("triplanar", create, NodeType::SHADER);
+
+  SOCKET_INT(space, "Space", 0);
+  SOCKET_INT(projection, "Projection", 0);
+  SOCKET_INT(sample_mode, "Sample Mode", 0);
+  SOCKET_INT(normal_blend, "Normal Blend", 0);
+  SOCKET_BOOLEAN(anti_tile, "Anti-Tiling", false);
+  SOCKET_STRING(height_filename, "Height Filename", ustring());
+
+  SOCKET_IN_POINT(position, "Position", zero_float3());
+  SOCKET_IN_NORMAL(normal, "Normal", zero_float3());
+  SOCKET_IN_VECTOR(tiling, "Tiling", make_float3(1.0f, 1.0f, 1.0f));
+  SOCKET_IN_VECTOR(offset, "Offset", zero_float3());
+  SOCKET_IN_VECTOR(rotation, "Rotation", zero_float3());
+  SOCKET_IN_FLOAT(blend, "Blend", 4.0f);
+  SOCKET_IN_FLOAT(height, "Height", 1.0f);
+  SOCKET_IN_FLOAT(height_contrast, "Height Contrast", 0.0f);
+  SOCKET_IN_FLOAT(anti_tile_scale, "Anti-Tiling Scale", 1.0f);
+  SOCKET_IN_FLOAT(anti_tile_jitter, "Anti-Tiling Jitter", 1.0f);
+
+  SOCKET_OUT_POINT(vector, "Vector");
+  SOCKET_OUT_VECTOR(weights, "Weights");
+
+  return type;
+}
+
+TriplanarNode::TriplanarNode() : ShaderNode(get_node_type()) {}
+
+ShaderNode *TriplanarNode::clone(ShaderGraph *graph) const
+{
+  TriplanarNode *node = graph->create_node<TriplanarNode>(*this);
+  node->height_handle = height_handle;
+  return node;
+}
+
+void TriplanarNode::update_height_image(const SVMCompiler &compiler)
+{
+  if (height_handle.empty() && !height_filename.empty()) {
+    ImageParams params;
+    params.colorspace = u_colorspace_scene_linear;
+    params.alpha_type = IMAGE_ALPHA_IGNORE;
+    params.interpolation = INTERPOLATION_LINEAR;
+    params.extension = EXTENSION_REPEAT;
+    height_handle = compiler.scene->image_manager->add_image(height_filename.string(), params);
+  }
+}
+
+void TriplanarNode::compile(SVMCompiler &compiler)
+{
+  update_height_image(compiler);
+  const bool pos_linked = (input("Position")->link != nullptr);
+  const bool nor_linked = (input("Normal")->link != nullptr);
+  const uint flags = ((space == 1) ? 1u : 0u) | ((uint(projection) & 3u) << 1u) |
+                     (pos_linked ? 8u : 0u) | (nor_linked ? 16u : 0u);
+  compiler.add_node(this,
+                    NODE_TRIPLANAR_UV,
+                    SVMNodeTriplanarUV{
+                        .pos = compiler.input_float3("Position"),
+                        .nor = compiler.input_float3("Normal"),
+                        .tiling = compiler.input_float3("Tiling"),
+                        .offset = compiler.input_float3("Offset"),
+                        .rotation = compiler.input_float3("Rotation"),
+                        .blend = compiler.input_float("Blend"),
+                        .flags = flags,
+                        .vector_offset = compiler.output("Vector"),
+                        .weights_offset = compiler.output("Weights"),
+                        ._pad = {0, 0},
+                    });
+}
+
+void TriplanarNode::compile(OSLCompiler & /*compiler*/)
+{
 }
 
 /* Tangent */

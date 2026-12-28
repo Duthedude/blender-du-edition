@@ -310,6 +310,16 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
       N = -N;
     }
   }
+  else if (node.space == NODE_NORMAL_MAP_TRIPLANAR) {
+    /* Already blended into front-facing world space by svm_node_tex_image_triplanar. */
+    const float3 base_n = safe_normalize(sd->N);
+    const float3 target_n = safe_normalize(color);
+    const float s = max(0.0f, strength);
+    const float n_z = max(dot(target_n, base_n), 0.001f);
+    const float3 dN = target_n - base_n * n_z;
+    N = safe_normalize(base_n * mix(1.0f, n_z, saturatef(s)) + dN * s);
+    linear_interpolate_strength = false;
+  }
   else {
     linear_interpolate_strength = true;
 

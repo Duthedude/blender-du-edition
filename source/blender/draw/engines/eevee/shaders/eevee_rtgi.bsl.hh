@@ -20,6 +20,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_rt_light_loop.bsl.hh"
 #include "eevee_rtgi_shared.hh"
+#include "eevee_visual_env_shared.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
 
@@ -27,12 +28,14 @@ namespace eevee::rtgi {
 
 struct TraceResources {
   [[uniform(0)]] const RTGIData &rtgi;
+  [[uniform(1)]] const VisualEnvData &ve;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[sampler(1)]] sampler2D prepass_normal_tx;
   [[sampler(2)]] sampler2D feedback_tx;
   [[sampler(3)]] sampler2D prev_res_pos_tx;
   [[sampler(4)]] sampler2D prev_res_rad_tx;
   [[sampler(5)]] sampler2D prev_res_meta_tx;
+  [[sampler(8)]] sampler2D cloud_shadow_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
   /* RGBA16F: rgb = raw diffuse indirect irradiance, a = valid weight [0..1] */
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_rtgi_img;
@@ -81,6 +84,26 @@ struct SpatialResources {
   [[sampler(2)]] sampler2D src_rtgi_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_rtgi_img;
 };
+
+float rtgi_sample_cloud_shadow(const VisualEnvData &ve, sampler2D cloud_shadow_tx, float3 P)
+{
+  if (ve.vc_shadow_right.w < 0.5f) {
+    return 1.0f;
+  }
+  float3 L = safe_normalize(ve.sun_dir_energy.xyz);
+  if (L.z <= 0.03f) {
+    return 1.0f;
+  }
+  float3 rel = P - ve.vc_shadow_origin.xyz;
+  float3 proj = rel - L * dot(rel, L);
+  float2 uv = float2(dot(proj, ve.vc_shadow_right.xyz), dot(proj, ve.vc_shadow_up.xyz)) *
+                  (ve.vc_shadow_origin.w * 0.5f) +
+              0.5f;
+  if (any(lessThan(uv, float2(0.0f))) || any(greaterThan(uv, float2(1.0f)))) {
+    return 1.0f;
+  }
+  return clamp(textureLod(cloud_shadow_tx, uv, 0.0f).r, 0.0f, 1.0f);
+}
 
 int2 clamp_px(int2 c, int2 sz)
 {
@@ -342,6 +365,11 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
 
   const float cam_dist = length(view.position() - P);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
+  /* Concave-corner-safe ray origin: tight normal offset + pull along V guarantees the origin
+   * stays inside visible empty air instead of penetrating an adjacent perpendicular wall at
+   * 90-degree corners (which otherwise leaks sky/sunlit exterior fireflies). */
+  const float origin_bias = min(eff_bias, max(cam_dist * 1.0e-4f, 0.0008f));
+  const float3 corner_safe_orig = P + N_geom * origin_bias + V * (origin_bias * 0.55f);
   const float lin_z = rt_common::fast_linear_z(view, d_std);
 
   float3 gi_sum = float3(0.0f);
@@ -353,7 +381,7 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
   float ris_w_sum = 0.0f;
 
   for (int s = 0; s < sample_count; s++) {
-    float3 orig = P + N_geom * eff_bias;
+    float3 orig = corner_safe_orig;
     float3 cur_N_shade = N_shade;
     float3 cur_N_geom = N_geom;
     float3 throughput = float3(1.0f);
@@ -367,8 +395,8 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
       float2 u = hash2_pcg(tc, frame_idx * sample_count * 2 + s * 2 + bounce + 11);
       float3 dir = sample_cosine_hemisphere(u, cur_N_shade);
       float ng_dot = dot(dir, cur_N_geom);
-      if (ng_dot < 0.05f) {
-        dir = safe_normalize(dir + cur_N_geom * (0.06f - ng_dot));
+      if (ng_dot < 0.08f) {
+        dir = safe_normalize(dir + cur_N_geom * (0.09f - ng_dot));
       }
       if (bounce == 0) {
         first_dir = dir;
@@ -378,8 +406,9 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
 
 #ifdef GPU_EXT_RAY_QUERY
       rayQuery rq;
+      const float ray_t_min = (bounce == 0) ? 1e-4f : min(eff_bias * 0.15f, 2e-4f);
       rayQueryInitialize(
-          rq, srt.scene_tlas, ray_flags, 0xFFu, orig, eff_bias * 0.25f, dir, max_len);
+          rq, srt.scene_tlas, ray_flags, 0xFFu, orig, ray_t_min, dir, max_len);
       int alpha_skips = 0;
       while (rayQueryProceed(rq)) {
         if (rayQueryGetIntersectionType(rq, false) == gpu_RayQueryCandidateIntersectionTriangle) {
@@ -457,6 +486,8 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
         /* Only inject baked Light Probe ambient fallback on the FINAL bounce so intermediate
          * bounces never bury or double-count true multi-bounce GI energy! */
         const float bounce_amb = (bounce + 1 == max_bounces) ? ambient_dimmer : 0.0f;
+        const float gi_cloud_vis = rtgi_sample_cloud_shadow(srt.ve, srt.cloud_shadow_tx, surf.P);
+        const float hit_bias = min(eff_bias, max(hit_t * 0.25f, 0.0008f));
         float3 hit_col = rt_common::rt_eval_hit_lights(srt.scene_tlas,
                                                        rt_bufs,
                                                        lights,
@@ -464,12 +495,13 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
                                                        volumes,
                                                        surf,
                                                        -dir,
-                                                       eff_bias,
+                                                       hit_bias,
                                                        max_len,
                                                        gi_clamp,
                                                        bounce_amb,
                                                        true,
-                                                       false);
+                                                       false,
+                                                       gi_cloud_vis);
         sample_rad += throughput * hit_col;
 
         if (bounce + 1 < max_bounces) {
@@ -562,9 +594,19 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
           float4 pp = texelFetch(srt.prev_res_pos_tx, prev_tc, 0);
           float4 pr = texelFetch(srt.prev_res_rad_tx, prev_tc, 0);
           bool p_miss = (pr.a < 0.0f);
-          float3 p_dir = safe_normalize(pp.xyz - P);
-          float p_phat = (dot(N_geom, p_dir) > 0.02f) ? rtgi_target_pdf(pr.rgb, N_shade, p_dir) :
-                                                        0.0f;
+          float3 p_vec = pp.xyz - P;
+          float p_d2 = dot(p_vec, p_vec);
+          float3 p_dir = (p_d2 > 1e-8f) ? (p_vec * inversesqrt(p_d2)) : N_shade;
+          float3 p_hn = rt_common::oct_to_dir(
+              rt_common::unpack_oct_snorm16(floatBitsToUint(pp.w)));
+          /* Reject temporal reservoir reuse for close concave-corner hits where TAA subpixel
+           * jitter or reprojection error swings p_dir dramatically and amplifies prev_W. */
+          const bool p_geom_ok = p_miss ||
+                                 (p_d2 > max(lin_z * lin_z * 2.5e-4f, 0.04f) &&
+                                  abs(dot(p_hn, -p_dir)) > 0.12f);
+          float p_phat = (p_geom_ok && dot(N_geom, p_dir) > 0.08f) ?
+                             rtgi_target_pdf(pr.rgb, N_shade, p_dir) :
+                             0.0f;
           float m_cur = sel_M / (sel_M + prev_M);
           float m_prev = prev_M / (sel_M + prev_M);
           float w_cur = m_cur * sel_phat * sel_W;
@@ -573,13 +615,18 @@ void rtgi_trace_comp([[resource_table]] const TraceResources &srt,
           float u_t = hash2_pcg(tc, frame_idx * 223 + 17).x;
           if (w_prev > 0.0f && u_t * w_tot <= w_prev) {
             sel_pos = pp.xyz;
-            sel_n = rt_common::oct_to_dir(rt_common::unpack_oct_snorm16(floatBitsToUint(pp.w)));
+            sel_n = p_hn;
             sel_rad = max(pr.rgb, float3(0.0f));
             sel_dir = p_dir;
             sel_miss = p_miss;
             sel_phat = p_phat;
           }
           sel_W = (sel_phat > 1e-7f) ? (w_tot / sel_phat) : 0.0f;
+          const bool sel_em = rtgi_luma(sel_rad) > gi_clamp;
+          const float sel_cap = sel_em ? max(gi_clamp * 32.0f, 1000.0f) : gi_clamp;
+          if (sel_phat > 1e-7f && sel_phat * sel_W > sel_cap) {
+            sel_W = sel_cap / sel_phat;
+          }
           sel_M = min(sel_M + prev_M, 20.0f);
         }
       }
@@ -665,7 +712,8 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
   const uint ray_flags = cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u;
   const float cam_dist = length(view.position() - P);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
-  const float3 P_orig = P + N_geom * eff_bias;
+  const float origin_bias = min(eff_bias, max(cam_dist * 1.0e-4f, 0.0008f));
+  const float3 P_orig = P + N_geom * origin_bias + V * (origin_bias * 0.55f);
 
   float4 c_pos = texelFetch(srt.tmp_res_pos_tx, tc, 0);
   float4 c_rad = texelFetch(srt.tmp_res_rad_tx, tc, 0);
@@ -708,7 +756,7 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       continue;
     }
     float3 nN = rt_common::oct_to_dir(rt_common::unpack_oct_snorm16(floatBitsToUint(nm.w)));
-    if (dot(N_geom, nN) < 0.85f) {
+    if (dot(N_geom, nN) < 0.92f) {
       continue;
     }
     int2 npc = clamp_px(ntc * res_scale + sub_off, full_sz);
@@ -717,7 +765,12 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       continue;
     }
     float2 nuv = (float2(npc) + 0.5f) / float2(full_sz);
-    nb_P[K_valid] = view.point_screen_to_world(float3(nuv, nd_std));
+    float3 n_world_p = view.point_screen_to_world(float3(nuv, nd_std));
+    /* Reject spatial reuse across 3D geometry corners / creases (plane-distance guard). */
+    if (abs(dot(n_world_p - P, N_geom)) > max(lin_z * 0.015f, 0.02f)) {
+      continue;
+    }
+    nb_P[K_valid] = n_world_p;
     nb_N[K_valid] = nN;
     nb_pos[K_valid] = texelFetch(srt.tmp_res_pos_tx, ntc, 0);
     nb_rad[K_valid] = texelFetch(srt.tmp_res_rad_tx, ntc, 0);
@@ -763,13 +816,13 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
           float3 vn = c_pos.xyz - nP;
           float d2c = dot(vc, vc);
           float d2n = dot(vn, vn);
-          if (d2c > 1e-4f && d2n > 1e-4f) {
+          if (d2c > 0.04f && d2n > 0.04f) {
             float3 dc = vc * inversesqrt(d2c);
             float3 dn = vn * inversesqrt(d2n);
             float cos_c = abs(dot(c_hit_n, -dc));
             float cos_n = abs(dot(c_hit_n, -dn));
-            if (cos_c > 0.05f && dot(nN, dn) > 0.03f) {
-              float J_cn = clamp((cos_n * d2c) / max(cos_c * d2n, 1e-6f), 0.0f, 4.0f);
+            if (cos_c > 0.12f && cos_n > 0.12f && dot(nN, dn) > 0.08f) {
+              float J_cn = clamp((cos_n * d2c) / max(cos_c * d2n, 1e-5f), 0.0f, 1.5f);
               p_n_yc = rtgi_target_pdf(c_rad.rgb, nN, dn) * J_cn;
             }
           }
@@ -786,7 +839,7 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       float3 n_rad_c = max(nb_rad[i].rgb, float3(0.0f));
       if (n_W > 0.0f && rtgi_luma(n_rad_c) > 1e-7f) {
         float3 dir_n = safe_normalize(n_hpos - nP);
-        float p_n_yi = (dot(nN, dir_n) > 0.02f) ? rtgi_target_pdf(n_rad_c, nN, dir_n) : 0.0f;
+        float p_n_yi = (dot(nN, dir_n) > 0.08f) ? rtgi_target_pdf(n_rad_c, nN, dir_n) : 0.0f;
         float J_nc = 0.0f;
         float3 dir_c = dir_n;
         if (n_miss) {
@@ -797,16 +850,16 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
           float3 vc = n_hpos - P;
           float d2n = dot(vn, vn);
           float d2c = dot(vc, vc);
-          if (d2n > 1e-4f && d2c > 1e-4f) {
+          if (d2n > 0.04f && d2c > 0.04f) {
             dir_c = vc * inversesqrt(d2c);
             float cos_n = abs(dot(n_hn, -dir_n));
             float cos_c = abs(dot(n_hn, -dir_c));
-            if (cos_n > 0.05f && dot(N_geom, dir_c) > 0.03f) {
-              J_nc = clamp((cos_c * d2n) / max(cos_n * d2c, 1e-6f), 0.0f, 4.0f);
+            if (cos_n > 0.12f && cos_c > 0.12f && dot(N_geom, dir_c) > 0.08f) {
+              J_nc = clamp((cos_c * d2n) / max(cos_n * d2c, 1e-5f), 0.0f, 1.5f);
             }
           }
         }
-        float p_c_yi = (J_nc > 0.0f && dot(N_geom, dir_c) > 0.02f) ?
+        float p_c_yi = (J_nc > 0.0f && dot(N_geom, dir_c) > 0.08f) ?
                            (rtgi_target_pdf(n_rad_c, N_shade, dir_c) * J_nc) :
                            0.0f;
         if (p_c_yi > 1e-7f && p_n_yi > 1e-7f) {
@@ -845,18 +898,29 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
     out_M = min(m_sum_out, 20.0f);
   }
 
-  /* Visibility validation when winning GI sample came from a spatial neighbor. */
+  /* Visibility validation when winning GI sample came from a spatial neighbor.
+   * Use double-sided ray (flags=0) + tight t_min=1e-4 so thin/perpendicular corner walls block. */
   if (from_neighbor && out_W > 0.0f) {
     float t_max = max_len;
+    float3 vis_dir = out_dir;
     if (!out_miss) {
-      float dist = length(out_pos - P_orig);
-      t_max = max(dist - eff_bias * 3.0f, eff_bias * 0.25f);
+      float3 vis_vec = out_pos - P_orig;
+      float dist = length(vis_vec);
+      vis_dir = (dist > 1e-5f) ? (vis_vec / dist) : out_dir;
+      t_max = max(dist - max(origin_bias * 2.0f, 0.002f), 1e-4f);
     }
     if (!rtgi_trace_visibility(
-            srt.scene_tlas, rt_bufs, ray_flags, P_orig, eff_bias * 0.25f, out_dir, t_max))
+            srt.scene_tlas, rt_bufs, 0u, P_orig, 1e-4f, vis_dir, t_max))
     {
       out_W = 0.0f;
     }
+  }
+
+  /* Clamp out_W BEFORE writing reservoir history so multi-frame feedback can never blow up. */
+  const bool is_em_sample = rtgi_luma(out_rad) > gi_clamp;
+  const float gi_cap = is_em_sample ? max(gi_clamp * 32.0f, 1000.0f) : gi_clamp;
+  if (out_phat > 1e-7f && out_phat * out_W > gi_cap) {
+    out_W = gi_cap / out_phat;
   }
 
   imageStoreFast(
@@ -870,10 +934,9 @@ void rtgi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       float4(out_W, out_M, lin_z, uintBitsToFloat(rt_common::pack_oct_snorm16_gpu(N_geom))));
 
   float3 out_gi = out_rad * (max(dot(N_shade, out_dir), 0.0f) * (1.0f / 3.14159265f) * out_W);
-  const float em_cap = max(gi_clamp * 32.0f, 1000.0f);
   float max_c = max(max(out_gi.r, out_gi.g), out_gi.b);
-  if (max_c > em_cap) {
-    out_gi *= em_cap / max_c;
+  if (max_c > gi_cap) {
+    out_gi *= gi_cap / max_c;
   }
   out_gi = any(isnan(out_gi)) || any(isinf(out_gi)) ? float3(0.0f) : max(out_gi, float3(0.0f));
   imageStoreFast(srt.raw_rtgi_img, tc, float4(out_gi, 1.0f));
@@ -940,7 +1003,7 @@ void rtgi_temporal_comp([[resource_table]] const TemporalResources &srt,
     return;
   }
 
-  /* Bilateral upsample + YCoCg & scalar luminance 3x3 spatial moments. */
+  /* Bilateral upsample + YCoCg & scalar luminance 3x3 spatial moments + firefly stats. */
   float4 upsum = float4(0.0f);
   float wsum = 0.0f;
   float3 m1 = float3(0.0f);
@@ -949,6 +1012,10 @@ void rtgi_temporal_comp([[resource_table]] const TemporalResources &srt,
   float lm1 = 0.0f;
   float lm2 = 0.0f;
   float lmwt = 0.0f;
+  float nb_l_sum = 0.0f;
+  float nb_l_max1 = 0.0f;
+  float nb_l_max2 = 0.0f;
+  int nb_plane_cnt = 0;
 
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
@@ -960,23 +1027,39 @@ void rtgi_temporal_comp([[resource_table]] const TemporalResources &srt,
         if (!is_sky(nd)) {
           float nz = rt_common::fast_linear_z(view, nd);
           float3 nN = load_geom_normal(srt.prepass_normal_tx, ref_pc, full_sz);
+          float n_dot = dot(N0, nN);
           float wz = exp(-abs(nz - lin_z) / max(lin_z * 0.05f, 1e-3f));
-          float wn = pow(max(dot(N0, nN), 0.0f), 8.0f);
+          float wn = (n_dot >= 0.90f) ? pow(max(n_dot, 0.0f), 16.0f) : 0.0f;
           float w = wz * wn * ((dx == 0 && dy == 0) ? 1.0f : 0.5f);
           if (w > 1e-5f) {
             upsum += sv * w;
             wsum += w;
           }
           float3 ycc = rgb_to_ycocg(sv.rgb);
-          m1 += ycc * wz;
-          m2 += ycc * ycc * wz;
-          mwt += wz;
+          float mw = wz * ((n_dot >= 0.90f) ? 1.0f : 0.0f);
+          m1 += ycc * mw;
+          m2 += ycc * ycc * mw;
+          mwt += mw;
 
           float sl = rt_common::svgf_luma(sv.rgb);
           float lw = wz * wn;
           lm1 += sl * lw;
           lm2 += sl * sl * lw;
           lmwt += lw;
+
+          if (!(dx == 0 && dy == 0) && n_dot >= 0.92f &&
+              abs(nz - lin_z) < max(lin_z * 0.04f, 0.02f))
+          {
+            nb_l_sum += sl;
+            nb_plane_cnt++;
+            if (sl > nb_l_max1) {
+              nb_l_max2 = nb_l_max1;
+              nb_l_max1 = sl;
+            }
+            else if (sl > nb_l_max2) {
+              nb_l_max2 = sl;
+            }
+          }
         }
       }
     }
@@ -995,7 +1078,17 @@ void rtgi_temporal_comp([[resource_table]] const TemporalResources &srt,
     return;
   }
 
-  const float cur_l = rt_common::svgf_luma(cur.rgb);
+  /* Same-plane 3x3 outlier firefly clamp: eliminates isolated single-pixel corner spikes BEFORE
+   * temporal accumulation or SVGF A-Trous can stamp them into 3x3/5x5 bright squares. */
+  float cur_l = rt_common::svgf_luma(cur.rgb);
+  if (nb_plane_cnt >= 3 && cur_l > 1e-4f) {
+    const float nb_mean = nb_l_sum / float(nb_plane_cnt);
+    const float firefly_ceil = max(nb_l_max2 * 1.4f + 0.05f, nb_mean * 2.2f + 0.08f);
+    if (cur_l > firefly_ceil) {
+      cur.rgb *= firefly_ceil / cur_l;
+      cur_l = firefly_ceil;
+    }
+  }
   const float l_mean = (lmwt > 1e-5f) ? (lm1 / lmwt) : cur_l;
   const float var_spatial = max((lmwt > 1e-5f) ? (lm2 / lmwt - l_mean * l_mean) : 0.0f, 0.0f);
 
@@ -1156,6 +1249,7 @@ void rtgi_spatial_comp([[resource_table]] const SpatialResources &srt,
                                    1.0f;
       const float phi_l = max(radius_param * 5.0f * prog_decay, 0.05f);
       const float l0 = rt_common::svgf_luma(center.rgb);
+      const float var_safe = min(var_filt, l0 * l0 * 4.0f + 0.25f);
 
       float3 sum_c = center.rgb;
       float sum_w = 1.0f;
@@ -1181,14 +1275,18 @@ void rtgi_spatial_comp([[resource_table]] const SpatialResources &srt,
           }
           float s_z = s_zn.x;
           float3 sNg = rt_common::svgf_unpack_normal_f32(s_zn.y);
+          /* Hard corner cutoff: never blur across sharp geometry creases/corners. */
+          if (dot(Ng0, sNg) < 0.90f) {
+            continue;
+          }
           float3 sNs = rt_common::oct_to_dir(texelFetch(srt.guide_ns_tx, sc, 0).rg);
 
           float k_w = ((dx == 0) ? 1.0f : 0.5f) * ((dy == 0) ? 1.0f : 0.5f);
           float w_z = rt_common::svgf_weight_depth(lin_z, s_z, off, grad_z, 1.5f);
-          float w_ng = rt_common::svgf_weight_normal(Ng0, sNg, 32.0f);
+          float w_ng = rt_common::svgf_weight_normal(Ng0, sNg, 64.0f);
           float w_ns = rt_common::svgf_weight_normal(Ns0, sNs, 16.0f);
           float w_l = rt_common::svgf_weight_luma(
-              l0, rt_common::svgf_luma(sv.rgb), var_filt, phi_l);
+              l0, rt_common::svgf_luma(sv.rgb), var_safe, phi_l);
           float w = k_w * w_z * w_ng * w_ns * w_l;
           if (w > 1e-5f) {
             sum_c += sv.rgb * w;

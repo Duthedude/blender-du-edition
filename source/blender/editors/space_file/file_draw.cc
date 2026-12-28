@@ -1158,6 +1158,9 @@ static void renamebutton_cb(bContext &C, StringRefNull oldname)
 static void draw_background(FileLayout *layout, View2D *v2d)
 {
   const int item_height = layout->tile_h + (2 * layout->tile_border_y);
+  if (item_height <= 0) {
+    return;
+  }
   int i;
   int sy;
 
@@ -1189,6 +1192,9 @@ static void draw_dividers(FileLayout *layout, View2D *v2d)
   /* vertical column dividers */
 
   const int step = (layout->tile_w + 2 * layout->tile_border_x);
+  if (step <= 0) {
+    return;
+  }
 
   uint vertex_len = 0;
   int sx = int(v2d->tot.xmin);

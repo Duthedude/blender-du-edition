@@ -449,6 +449,9 @@ class DeferredLayer : DeferredLayerBase {
   static bool do_modify_radiance(const Instance &inst);
   /* Is the radiance split for the lighting pass. */
   static bool do_split_direct_indirect_radiance(const Instance &inst);
+  /* True when hardware RTGI + RTR fully supersede native screen-space RayTraceModule on the main
+   * opaque layer (refraction layers still keep native raytracing untouched). */
+  static bool bypass_opaque_raytracing(const Instance &inst);
 
   /* Returns the radiance buffer to feed the next layer. */
   gpu::Texture *render(View &render_view,
@@ -982,7 +985,8 @@ class PipelineModule {
         return nullptr;
 
       case MAT_PIPE_DECAL:
-        BLI_assert_msg(0, "Decal shaders are registered directly in decal_ps_.");
+      case MAT_PIPE_DEFERRED_VG:
+        BLI_assert_msg(0, "Decal / VG shaders are registered directly in their dedicated passes.");
         return nullptr;
     }
     return nullptr;

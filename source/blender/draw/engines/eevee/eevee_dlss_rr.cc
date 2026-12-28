@@ -15,6 +15,7 @@
 #include "GPU_texture.hh"
 
 #include "eevee_dlss_rr.hh"
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 
 namespace blender::eevee {
@@ -23,15 +24,7 @@ namespace {
 
 static const IDProperty *dlss_rr_get_pp_group(const Scene *scene)
 {
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  const Scene *orig_scene = DEG_get_original(scene);
-  const Scene *src = orig_scene ? orig_scene : scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
-  return (pp != nullptr && pp->type == IDP_GROUP) ? pp : nullptr;
+  return DRW_post_process_get_effective_group(scene, false);
 }
 
 static bool dlss_rr_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -165,13 +158,22 @@ void DLSSRayReconstruction::init()
     return;
   }
 
-  if (!dlss_rr_pp_bool(pp, "use_dlss_rr", false)) {
+  const bool ssrt_enabled = (inst_.scene != nullptr) &&
+                            ((inst_.scene->eevee.flag & SCE_EEVEE_SSR_ENABLED) != 0);
+
+  if (ssrt_enabled || !dlss_rr_pp_bool(pp, "use_dlss_rr", false)) {
     if (last_render_extent_.x > 0 || last_output_extent_.x > 0) {
       gpu::GPU_dlss_rr_release_feature();
     }
     valid_history_ = false;
     last_render_extent_ = int2(0);
     last_output_extent_ = int2(0);
+    bypass_denoisers_ = false;
+    inst_.rtao.set_bypass_denoise(false);
+    inst_.rt_shadows.set_bypass_denoise(false);
+    inst_.rtdi.set_bypass_denoise(false);
+    inst_.rtr.set_bypass_denoise(false);
+    inst_.rtgi.set_bypass_denoise(false);
     return;
   }
 

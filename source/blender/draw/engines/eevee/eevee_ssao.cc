@@ -12,6 +12,7 @@
 #include "GPU_debug.hh"
 #include "GPU_state.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_ssao.hh"
 
@@ -21,15 +22,7 @@ namespace {
 
 static const IDProperty *ssao_get_pp_group(const Scene *scene)
 {
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  const Scene *orig_scene = DEG_get_original(scene);
-  const Scene *src = orig_scene ? orig_scene : scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
-  return (pp != nullptr && pp->type == IDP_GROUP) ? pp : nullptr;
+  return DRW_post_process_get_effective_group(scene, false);
 }
 
 static bool ssao_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -150,6 +143,17 @@ void ScreenSpaceAO::init()
 {
   enabled_ = false;
 
+  constexpr eGPUTextureUsage dummy_rw_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                             GPU_TEXTURE_USAGE_SHADER_WRITE;
+  if (dummy_rw_tx_.ensure_2d(
+          gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1, 1), dummy_rw_usage))
+  {
+    dummy_rw_tx_.clear(float4(1.0f, 1.0f, 1.0f, 0.0f));
+  }
+  if (dummy_bent_rw_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16, int2(1, 1), dummy_rw_usage)) {
+    dummy_bent_rw_tx_.clear(float4(0.0f));
+  }
+
   /* Hardware Ray Traced AO takes precedence so double-occlusion (AO^2) never occurs. */
   if (inst_.is_light_bake || inst_.rtao.enabled()) {
     free_history();
@@ -248,9 +252,6 @@ void ScreenSpaceAO::sync()
     history_tx_[1].free();
     history_bent_tx_[0].free();
     history_bent_tx_[1].free();
-    dummy_rw_tx_.ensure_2d(gpu::TextureFormat::SFLOAT_16_16_16_16,
-                           int2(1, 1),
-                           GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_SHADER_WRITE);
   }
 
   const int res_scale = full_res ? 1 : 2;
@@ -316,10 +317,10 @@ void ScreenSpaceAO::sync()
   hist_write_ptr_ = use_temporal_ ? static_cast<gpu::Texture *>(history_tx_[hist_idx_ ^ 1]) :
                                     static_cast<gpu::Texture *>(dummy_rw_tx_);
   hist_bent_read_ptr_ = use_temporal_ ? static_cast<gpu::Texture *>(history_bent_tx_[hist_idx_]) :
-                                        static_cast<gpu::Texture *>(dummy_rw_tx_);
+                                        static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
   hist_bent_write_ptr_ = use_temporal_ ?
                              static_cast<gpu::Texture *>(history_bent_tx_[hist_idx_ ^ 1]) :
-                             static_cast<gpu::Texture *>(dummy_rw_tx_);
+                             static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
   depth_prev_ptr_ = lin_depth_tx_[hist_idx_];
   depth_curr_ptr_ = lin_depth_tx_[hist_idx_ ^ 1];
 
@@ -411,10 +412,10 @@ void ScreenSpaceAO::render(View &view, int2 extent)
   hist_write_ptr_ = use_temporal_ ? static_cast<gpu::Texture *>(history_tx_[hist_idx_ ^ 1]) :
                                     static_cast<gpu::Texture *>(dummy_rw_tx_);
   hist_bent_read_ptr_ = use_temporal_ ? static_cast<gpu::Texture *>(history_bent_tx_[hist_idx_]) :
-                                        static_cast<gpu::Texture *>(dummy_rw_tx_);
+                                        static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
   hist_bent_write_ptr_ = use_temporal_ ?
                              static_cast<gpu::Texture *>(history_bent_tx_[hist_idx_ ^ 1]) :
-                             static_cast<gpu::Texture *>(dummy_rw_tx_);
+                             static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
   depth_prev_ptr_ = lin_depth_tx_[hist_idx_];
   depth_curr_ptr_ = lin_depth_tx_[hist_idx_ ^ 1];
 
@@ -464,7 +465,7 @@ void ScreenSpaceAO::render(View &view, int2 extent)
   gpu::Texture *t_res = resolved_ao_tx_;
   gpu::Texture *t_bping = bent_ping_tx_;
   gpu::Texture *t_bpong = (num_passes > 1) ? static_cast<gpu::Texture *>(bent_pong_tx_) :
-                                             static_cast<gpu::Texture *>(dummy_rw_tx_);
+                                             static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
   atrous_init_ptr_ = start_in_resolved ? t_res : t_tmp;
   bent_init_ptr_ = t_bping;
 

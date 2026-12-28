@@ -358,4 +358,11 @@ void MESH_OT_customdata_custom_splitnormals_add(wmOperatorType *ot);
 void MESH_OT_customdata_custom_splitnormals_clear(wmOperatorType *ot);
 void MESH_OT_reorder_vertices_spatial(wmOperatorType *ot);
 
+/* *** mesh_vg_ops.cc *** */
+
+void MESH_OT_vg_convert(wmOperatorType *ot);
+void MESH_OT_vg_restore(wmOperatorType *ot);
+void MESH_OT_vg_rebuild(wmOperatorType *ot);
+void MESH_OT_vg_restore_all(wmOperatorType *ot);
+
 }  // namespace blender

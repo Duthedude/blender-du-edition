@@ -77,6 +77,7 @@ template<bool is_transmission> struct EvalCtx {
   int ray_step_count;
   int rts_override_idx;
   float rts_override_vis;
+  float cloud_sun_vis;
 
   void light_eval_single(LightEvalData &srt, uint l_idx, LightData light, const bool is_directional)
   {
@@ -115,6 +116,9 @@ template<bool is_transmission> struct EvalCtx {
                            1.0f,
                            ray_count,
                            ray_step_count);
+    }
+    if (is_directional) {
+      shadow *= cloud_sun_vis;
     }
 
     LightShape shape = LightShape::get(light, lv);
@@ -170,6 +174,7 @@ EvalCtx<true> init_from_reflect_ctx(EvalCtx<false> ctx)
   ctx_tr.ray_step_count = ctx.ray_step_count;
   ctx_tr.rts_override_idx = ctx.rts_override_idx;
   ctx_tr.rts_override_vis = ctx.rts_override_vis;
+  ctx_tr.cloud_sun_vis = ctx.cloud_sun_vis;
   return ctx_tr;
 }
 

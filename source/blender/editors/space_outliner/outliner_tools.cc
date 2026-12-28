@@ -31,6 +31,10 @@
 
 #include "BLI_listbase.hh"
 #include "BLI_map.hh"
+#include "BLI_math_matrix.hh"
+#include "BLI_math_matrix_c.hh"
+#include "BLI_math_vector.hh"
+#include "BLI_math_vector_c.hh"
 #include "BLI_set.hh"
 #include "BLI_string.hh"
 #include "BLI_utildefines.hh"
@@ -64,6 +68,7 @@
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
 
 #include "ED_node.hh"
 #include "ED_object.hh"
@@ -2656,21 +2661,19 @@ static void outliner_batch_delete_object_tag(ReportList *reports,
 }
 
 static void outliner_batch_delete_object_hierarchy_tag(
-    ReportList *reports, Main *bmain, ViewLayer *view_layer, Scene *scene, Base *base)
+    ReportList *reports, Main *bmain, ViewLayer * /*view_layer*/, Scene *scene, Base *base)
 {
   Object *object = base->object;
   BLI_assert(object != nullptr);
 
   outliner_batch_delete_object_tag(reports, bmain, scene, object);
 
-  /* Even though the object itself may not be deletable, some of its children may still be
-   * deletable. */
-  for (Base *base_iter = BKE_view_layer_object_bases_get(view_layer)->first();
-       base_iter != nullptr;
-       base_iter = base_iter->next)
+  /* Traverse all objects in bmain so hidden or excluded child meshes are also deleted cleanly. */
+  for (Object *ob_iter = bmain->objects.first(); ob_iter != nullptr;
+       ob_iter = static_cast<Object *>(ob_iter->id.next))
   {
     Object *parent_ob_iter;
-    for (parent_ob_iter = base_iter->object->parent;
+    for (parent_ob_iter = ob_iter->parent;
          (parent_ob_iter != nullptr && parent_ob_iter != object &&
           (parent_ob_iter->id.tag & ID_TAG_DOIT) == 0);
          parent_ob_iter = parent_ob_iter->parent)
@@ -2678,13 +2681,7 @@ static void outliner_batch_delete_object_hierarchy_tag(
       /* pass */
     }
     if (parent_ob_iter != nullptr) {
-      /* There is one or more parents to current iterated object that also need to be deleted,
-       * process the parenting chain again to tag them as such.
-       *
-       * NOTE: Since objects that cannot be deleted are not tagged, the relevant 'parenting'
-       * branches may be looped over more than once. Would not expect this to be a real issue in
-       * practice though. */
-      for (parent_ob_iter = base_iter->object;
+      for (parent_ob_iter = ob_iter;
            (parent_ob_iter != nullptr && parent_ob_iter != object &&
             (parent_ob_iter->id.tag & ID_TAG_DOIT) == 0);
            parent_ob_iter = parent_ob_iter->parent)
@@ -2986,13 +2983,13 @@ static wmOperatorStatus outliner_delete_exec(bContext *C, wmOperator *op)
                          outliner_collect_objects_to_delete,
                          &object_delete_data);
 
-  if (delete_hierarchy) {
+  /* Unity-style hierarchy delete: deleting any parent object in Outliner always deletes its
+   * child objects recursively as well. */
+  if (!object_delete_data.objects_set.is_empty()) {
     BKE_main_id_tag_all(bmain, ID_TAG_DOIT, false);
 
     BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
 
-    /* #object_batch_delete_hierarchy_fn callback will only remove objects from collections and tag
-     * them for deletion. */
     outliner_do_object_delete(C,
                               op->reports,
                               scene,
@@ -3000,10 +2997,6 @@ static wmOperatorStatus outliner_delete_exec(bContext *C, wmOperator *op)
                               object_batch_delete_hierarchy_tag_fn);
 
     outliner_batch_delete_object_hierarchy(bmain, scene);
-  }
-  else {
-    outliner_do_object_delete(
-        C, op->reports, scene, object_delete_data.objects_set, outliner_object_delete_fn);
   }
 
   outliner_collection_delete(C, bmain, scene, op->reports, delete_hierarchy);
@@ -4103,6 +4096,385 @@ void OUTLINER_OT_operation(wmOperatorType *ot)
   ot->invoke = outliner_operation_invoke;
 
   ot->poll = ED_operator_region_outliner_active;
+}
+
+/** \} */
+
+/* -------------------------------------------------------------------- */
+/** \name Unity-Style Hierarchy Operators (Create Empty, Group, Unparent, Duplicate)
+ * \{ */
+
+static Vector<Object *> outliner_editable_selected_objects_get(bContext *C)
+{
+  Main *bmain = CTX_data_main(C);
+  Vector<Object *> result;
+  Set<Object *> seen;
+
+  ListBaseT<LinkData> selected_objects = {nullptr};
+  ED_outliner_selected_objects_get(C, &selected_objects);
+  for (LinkData &link : selected_objects) {
+    Object *ob = static_cast<Object *>(link.data);
+    if (ob != nullptr && BKE_id_is_editable(bmain, &ob->id) && seen.add(ob)) {
+      result.append(ob);
+    }
+  }
+  BLI_freelistN(&selected_objects);
+
+  if (result.is_empty()) {
+    Scene *scene = CTX_data_scene(C);
+    ViewLayer *view_layer = CTX_data_view_layer(C);
+    if (scene && view_layer) {
+      BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+      for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+        if ((base.flag & BASE_SELECTED) != 0 && base.object != nullptr &&
+            BKE_id_is_editable(bmain, &base.object->id) && seen.add(base.object))
+        {
+          result.append(base.object);
+        }
+      }
+    }
+  }
+  return result;
+}
+
+static wmOperatorStatus outliner_create_empty_exec(bContext *C, wmOperator *op)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  SpaceOutliner *space_outliner = CTX_wm_space_outliner(C);
+  const bool as_child = RNA_boolean_get(op->ptr, "as_child");
+
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+
+  Object *parent_ob = nullptr;
+  if (as_child) {
+    Vector<Object *> sel_obs = outliner_editable_selected_objects_get(C);
+    Object *active_ob = BKE_view_layer_active_object_get(view_layer);
+    if (active_ob != nullptr && sel_obs.contains(active_ob)) {
+      parent_ob = active_ob;
+    }
+    else if (!sel_obs.is_empty()) {
+      parent_ob = sel_obs[0];
+    }
+    else {
+      parent_ob = active_ob;
+    }
+  }
+
+  Collection *target_col = nullptr;
+  if (parent_ob != nullptr) {
+    target_col = BKE_collection_object_find(bmain, scene, nullptr, parent_ob);
+  }
+  if (target_col == nullptr) {
+    if (LayerCollection *lc = BKE_layer_collection_get_active(view_layer)) {
+      target_col = lc->collection;
+    }
+  }
+  if (target_col == nullptr || !ID_IS_EDITABLE(target_col) || ID_IS_OVERRIDE_LIBRARY(target_col)) {
+    target_col = scene->master_collection;
+  }
+
+  Object *empty = BKE_object_add_only_object(bmain, OB_EMPTY, "Empty");
+  empty->empty_drawtype = OB_PLAINAXES;
+  BKE_collection_object_add(bmain, target_col, empty);
+
+  if (as_child && parent_ob != nullptr) {
+    empty->parent = parent_ob;
+    empty->partype = PAROBJECT;
+    unit_m4(empty->parentinv);
+    zero_v3(empty->loc);
+    zero_v3(empty->rot);
+    copy_v3_fl(empty->scale, 1.0f);
+    if (space_outliner != nullptr) {
+      if (TreeElement *te_parent = outliner_find_id(
+              space_outliner, &space_outliner->runtime->tree, &parent_ob->id, TreeElementFlag(0)))
+      {
+        TREESTORE(te_parent)->flag &= ~TSE_CLOSED;
+      }
+    }
+  }
+
+  BKE_main_collection_sync(bmain);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    ed::object::base_select(&base, ed::object::BA_DESELECT);
+  }
+  if (Base *new_base = BKE_view_layer_base_find(view_layer, empty)) {
+    ed::object::base_select(new_base, ed::object::BA_SELECT);
+    ed::object::base_activate(C, new_base);
+  }
+
+  DEG_id_tag_update(&empty->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
+  DEG_relations_tag_update(bmain);
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SELECT);
+  ED_outliner_select_sync_from_object_tag(C);
+
+  WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_ACTIVE, scene);
+  return OPERATOR_FINISHED;
+}
+
+void OUTLINER_OT_create_empty(wmOperatorType *ot)
+{
+  ot->name = "Create Empty";
+  ot->idname = "OUTLINER_OT_create_empty";
+  ot->description = "Create a new Empty object (optionally as a child of the active object)";
+  ot->exec = outliner_create_empty_exec;
+  ot->poll = ED_operator_outliner_active;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+
+  PropertyRNA *prop = RNA_def_boolean(
+      ot->srna,
+      "as_child",
+      false,
+      "As Child",
+      "Create the Empty parented at (0, 0, 0) local coordinates under the active object");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE);
+}
+
+static wmOperatorStatus outliner_group_under_empty_exec(bContext *C, wmOperator * /*op*/)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+  SpaceOutliner *space_outliner = CTX_wm_space_outliner(C);
+
+  Vector<Object *> sel_obs = outliner_editable_selected_objects_get(C);
+  if (sel_obs.is_empty()) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Set<Object *> sel_set;
+  for (Object *ob : sel_obs) {
+    sel_set.add(ob);
+  }
+
+  /* Keep only top-level roots within the selection so nested hierarchies stay intact. */
+  Vector<Object *> roots;
+  for (Object *ob : sel_obs) {
+    bool has_selected_ancestor = false;
+    for (Object *anc = ob->parent; anc != nullptr; anc = anc->parent) {
+      if (sel_set.contains(anc)) {
+        has_selected_ancestor = true;
+        break;
+      }
+    }
+    if (!has_selected_ancestor) {
+      roots.append(ob);
+    }
+  }
+  if (roots.is_empty()) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+
+  float3 avg_pos(0.0f);
+  Object *common_parent = roots[0]->parent;
+  bool all_same_parent = (common_parent != nullptr);
+  for (Object *ob : roots) {
+    const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    const float4x4 ob_world = ob_eval ? ob_eval->object_to_world() : ob->object_to_world();
+    avg_pos += ob_world.location();
+    if (ob->parent != common_parent) {
+      all_same_parent = false;
+    }
+  }
+  avg_pos /= float(roots.size());
+
+  Collection *target_col = BKE_collection_object_find(bmain, scene, nullptr, roots[0]);
+  if (target_col == nullptr || !ID_IS_EDITABLE(target_col) || ID_IS_OVERRIDE_LIBRARY(target_col)) {
+    if (LayerCollection *lc = BKE_layer_collection_get_active(view_layer)) {
+      target_col = lc->collection;
+    }
+  }
+  if (target_col == nullptr || !ID_IS_EDITABLE(target_col) || ID_IS_OVERRIDE_LIBRARY(target_col)) {
+    target_col = scene->master_collection;
+  }
+
+  Object *group_empty = BKE_object_add_only_object(bmain, OB_EMPTY, "Group");
+  group_empty->empty_drawtype = OB_PLAINAXES;
+  BKE_collection_object_add(bmain, target_col, group_empty);
+
+  float4x4 group_world = float4x4::identity();
+  group_world.location() = avg_pos;
+
+  if (all_same_parent && common_parent != nullptr) {
+    const Object *par_eval = DEG_get_evaluated(depsgraph, common_parent);
+    const float4x4 par_world = par_eval ? par_eval->object_to_world() :
+                                          common_parent->object_to_world();
+    const float4x4 local_group = math::invert(par_world) * group_world;
+    group_empty->parent = common_parent;
+    group_empty->partype = PAROBJECT;
+    unit_m4(group_empty->parentinv);
+    BKE_object_apply_mat4(group_empty, local_group.ptr(), false, false);
+  }
+  else {
+    copy_v3_v3(group_empty->loc, avg_pos);
+    unit_m4(group_empty->parentinv);
+  }
+  group_empty->runtime->object_to_world = group_world;
+  const float4x4 group_world_inv = math::invert(group_world);
+
+  for (Object *ob : roots) {
+    const Object *ob_eval = DEG_get_evaluated(depsgraph, ob);
+    const float4x4 ob_world = ob_eval ? ob_eval->object_to_world() : ob->object_to_world();
+    const float4x4 local_mat = group_world_inv * ob_world;
+    ob->parent = group_empty;
+    ob->partype = PAROBJECT;
+    ob->parsubstr[0] = '\0';
+    unit_m4(ob->parentinv);
+    BKE_object_apply_mat4(ob, local_mat.ptr(), false, false);
+    DEG_id_tag_update(&ob->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
+  }
+
+  BKE_main_collection_sync(bmain);
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    ed::object::base_select(&base, ed::object::BA_DESELECT);
+  }
+  if (Base *new_base = BKE_view_layer_base_find(view_layer, group_empty)) {
+    ed::object::base_select(new_base, ed::object::BA_SELECT);
+    ed::object::base_activate(C, new_base);
+  }
+  if (space_outliner != nullptr) {
+    if (TreeElement *te_group = outliner_find_id(
+            space_outliner, &space_outliner->runtime->tree, &group_empty->id, TreeElementFlag(0)))
+    {
+      TREESTORE(te_group)->flag &= ~TSE_CLOSED;
+    }
+  }
+
+  DEG_id_tag_update(&group_empty->id, ID_RECALC_TRANSFORM | ID_RECALC_GEOMETRY);
+  DEG_relations_tag_update(bmain);
+  DEG_id_tag_update(&scene->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SELECT);
+  ED_outliner_select_sync_from_object_tag(C);
+
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  WM_event_add_notifier(C, NC_OBJECT | ND_PARENT, nullptr);
+  WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_SELECT, scene);
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_ACTIVE, scene);
+  return OPERATOR_FINISHED;
+}
+
+void OUTLINER_OT_group_under_empty(wmOperatorType *ot)
+{
+  ot->name = "Group Under New Empty";
+  ot->idname = "OUTLINER_OT_group_under_empty";
+  ot->description =
+      "Create a new Empty at the selection center and parent selected objects under it keeping world transforms";
+  ot->exec = outliner_group_under_empty_exec;
+  ot->poll = ED_operator_outliner_active;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static bool outliner_unparent_poll(bContext *C)
+{
+  if (!ED_operator_outliner_active(C)) {
+    return false;
+  }
+  Vector<Object *> sel_obs = outliner_editable_selected_objects_get(C);
+  for (Object *ob : sel_obs) {
+    if (ob->parent != nullptr) {
+      return true;
+    }
+  }
+  return false;
+}
+
+static wmOperatorStatus outliner_unparent_exec(bContext *C, wmOperator * /*op*/)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  Vector<Object *> sel_obs = outliner_editable_selected_objects_get(C);
+  if (sel_obs.is_empty()) {
+    return OPERATOR_CANCELLED;
+  }
+
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+  bool changed = false;
+
+  for (Object *ob : sel_obs) {
+    if (ob->parent == nullptr) {
+      continue;
+    }
+    if (const Object *ob_eval = DEG_get_evaluated(depsgraph, ob)) {
+      ob->runtime->object_to_world = ob_eval->object_to_world();
+    }
+    ed::object::parent_clear(bmain, ob, ed::object::CLEAR_PARENT_KEEP_TRANSFORM);
+    changed = true;
+  }
+
+  if (!changed) {
+    return OPERATOR_CANCELLED;
+  }
+
+  DEG_relations_tag_update(bmain);
+  WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+  WM_event_add_notifier(C, NC_OBJECT | ND_PARENT, nullptr);
+  WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, scene);
+  return OPERATOR_FINISHED;
+}
+
+void OUTLINER_OT_unparent(wmOperatorType *ot)
+{
+  ot->name = "Unparent (Keep Transform)";
+  ot->idname = "OUTLINER_OT_unparent";
+  ot->description = "Clear parent of selected objects while keeping exact world transform";
+  ot->exec = outliner_unparent_exec;
+  ot->poll = outliner_unparent_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
+}
+
+static bool outliner_duplicate_hierarchy_poll(bContext *C)
+{
+  return ED_operator_outliner_active(C) && ED_operator_objectmode(C);
+}
+
+static wmOperatorStatus outliner_duplicate_hierarchy_exec(bContext *C, wmOperator * /*op*/)
+{
+  Main *bmain = CTX_data_main(C);
+  Scene *scene = CTX_data_scene(C);
+  ViewLayer *view_layer = CTX_data_view_layer(C);
+
+  Vector<Object *> sel_obs = outliner_editable_selected_objects_get(C);
+  if (sel_obs.is_empty()) {
+    return OPERATOR_CANCELLED;
+  }
+
+  /* Sync Outliner object selection to ViewLayer bases before invoking OBJECT_OT_duplicate. */
+  BKE_view_layer_synced_ensure(*bmain, scene, view_layer);
+  for (Base &base : *BKE_view_layer_object_bases_get(view_layer)) {
+    ed::object::base_select(&base, ed::object::BA_DESELECT);
+  }
+  for (Object *ob : sel_obs) {
+    if (Base *base = BKE_view_layer_base_find(view_layer, ob)) {
+      ed::object::base_select(base, ed::object::BA_SELECT);
+    }
+  }
+
+  wmOperatorType *ot_dup = WM_operatortype_find("OBJECT_OT_duplicate", true);
+  if (ot_dup == nullptr) {
+    return OPERATOR_CANCELLED;
+  }
+  return WM_operator_name_call_ptr(
+      C, ot_dup, wm::OpCallContext::ExecDefault, nullptr, nullptr);
+}
+
+void OUTLINER_OT_duplicate_hierarchy(wmOperatorType *ot)
+{
+  ot->name = "Duplicate Hierarchy";
+  ot->idname = "OUTLINER_OT_duplicate_hierarchy";
+  ot->description =
+      "Duplicate selected objects and their entire child hierarchies in-place (Unity Ctrl+D)";
+  ot->exec = outliner_duplicate_hierarchy_exec;
+  ot->poll = outliner_duplicate_hierarchy_poll;
+  ot->flag = OPTYPE_REGISTER | OPTYPE_UNDO;
 }
 
 /** \} */

@@ -723,6 +723,33 @@ class DATA_PT_vertex_colors(MeshButtonsPanel, Panel):
         draw_attribute_warnings(context, layout, mesh.color_attributes)
 
 
+class DATA_PT_virtual_geometry(MeshButtonsPanel, Panel):
+    bl_label = "Virtual Geometry"
+    bl_options = {'DEFAULT_CLOSED'}
+    COMPAT_ENGINES = {
+        'BLENDER_RENDER',
+        'BLENDER_EEVEE',
+        'BLENDER_WORKBENCH',
+        'CYCLES',
+    }
+
+    def draw(self, context):
+        layout = self.layout
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+
+        mesh = context.mesh
+        if mesh.vg_enabled:
+            col = layout.column(align=True)
+            col.label(text=f"Original Tris: {mesh.vg_orig_tri_count:,}")
+            col.label(text=f"Clusters: {mesh.vg_cluster_count:,}  ({mesh.vg_lod_levels} LODs)")
+            row = layout.row(align=True)
+            row.operator("mesh.vg_rebuild", text="Rebuild", icon='FILE_REFRESH')
+            row.operator("mesh.vg_restore", text="Restore Full Mesh", icon='LOOP_BACK')
+        else:
+            layout.operator("mesh.vg_convert", text="Convert to Virtual Geometry", icon='MESH_GRID')
+
+
 classes = (
     MESH_MT_vertex_group_context_menu,
     MESH_MT_shape_key_context_menu,
@@ -740,6 +767,7 @@ classes = (
     DATA_PT_mesh_attributes,
     DATA_PT_texture_space,
     DATA_PT_remesh,
+    DATA_PT_virtual_geometry,
     DATA_PT_customdata,
     DATA_PT_mesh_animation,
     DATA_PT_custom_props_mesh,

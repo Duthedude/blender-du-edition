@@ -45,6 +45,13 @@
 
 #include "DEG_depsgraph.hh"
 
+#include "DRW_engine.hh"
+
+#include "GPU_context.hh"
+#include "GPU_state.hh"
+#include "GPU_texture_pool.hh"
+#include "GPU_viewport.hh"
+
 #include "WM_api.hh"
 #include "WM_types.hh"
 
@@ -683,6 +690,7 @@ static void render_endjob(void *rjv)
      */
     WM_locked_interface_set(G_MAIN->wm.first(), false);
     DEG_tag_on_visible_update(G_MAIN, false);
+    WM_main_add_notifier(NC_SPACE | ND_SPACE_VIEW3D, nullptr);
   }
 
   /* Resume viewport render engines now that the final render is complete. */
@@ -793,6 +801,60 @@ static void clean_viewport_memory(Main *bmain, Scene *scene)
   for (SETLOOPER_SET_ONLY(*bmain, scene, sce_iter, base)) {
     clean_viewport_memory_base(base);
   }
+}
+
+static void free_viewport_gpu_memory(Main *bmain)
+{
+  /* Release each 3D Viewport's DRWData (owning its eevee::Instance, TLAS, RT histories/ReSTIR,
+   * Expanse cloud maps, GBuffer, Film) before F12 allocates its own render eevee::Instance.
+   * Keeping GPUViewport itself preserves the last rendered color texture on screen during F12
+   * while freeing 1.5-3.5 GB of VRAM immediately; DRWData is recreated lazily on post-F12 redraw.
+   */
+  if (!DRW_gpu_context_try_enable()) {
+    return;
+  }
+
+  bool freed_any = false;
+  for (wmWindowManager &wm : bmain->wm) {
+    for (wmWindow &win : wm.windows) {
+      bScreen *screen = WM_window_get_active_screen(&win);
+      if (screen == nullptr) {
+        continue;
+      }
+      ED_screen_areas_iter (&win, screen, area) {
+        if (area->spacetype != SPACE_VIEW3D) {
+          continue;
+        }
+        for (ARegion &region : area->regionbase) {
+          if (region.regiontype != RGN_TYPE_WINDOW) {
+            continue;
+          }
+          GPUViewport *viewport = WM_draw_region_get_viewport(&region);
+          if (viewport == nullptr) {
+            continue;
+          }
+          DRWData **draw_data_p = GPU_viewport_data_get(viewport);
+          if (draw_data_p != nullptr && *draw_data_p != nullptr) {
+            DRW_viewport_data_free(*draw_data_p);
+            *draw_data_p = nullptr;
+            freed_any = true;
+          }
+        }
+      }
+    }
+  }
+
+  if (freed_any) {
+    /* Purge TextureFromPool cache and execute two timeline barriers so Vulkan's submission
+     * runner destroys all orphaned allocations (vmaDestroyImage/Buffer/TLAS) right now, before
+     * the F12 render thread starts allocating. */
+    gpu::TexturePool::get().reset(true);
+    GPU_finish();
+    GPU_render_step(true);
+    GPU_finish();
+  }
+
+  DRW_gpu_context_disable();
 }
 
 /* using context, starts job */
@@ -952,6 +1014,10 @@ static wmOperatorStatus screen_render_invoke(bContext *C, wmOperator *op, const 
 
     /* Clean memory used by viewport? */
     clean_viewport_memory(rj->main, scene);
+
+    if (STREQ(scene->r.engine, "BLENDER_EEVEE")) {
+      free_viewport_gpu_memory(rj->main);
+    }
   }
 
   /* setup job */

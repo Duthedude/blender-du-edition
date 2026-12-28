@@ -64,17 +64,23 @@ void tile_classify([[resource_table]] TileClassify &srt,
       if (cl.type == CLOSURE_NONE_ID) {
         continue;
       }
+      const bool is_diffuse_cl = (cl.type == CLOSURE_BSDF_DIFFUSE_ID ||
+                                  cl.type == CLOSURE_BSSRDF_BURLEY_ID ||
+                                  cl.type == CLOSURE_BSDF_TRANSLUCENT_ID);
+      if (uni.raytrace_buf.bypass_diffuse && is_diffuse_cl) {
+        continue;
+      }
       float roughness = closure_apparent_roughness_get(cl);
+      if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
+          roughness < uni.raytrace_buf.bypass_refl_max_roughness)
+      {
+        continue;
+      }
       float ray_roughness_fac = ray_roughness_factor(uni.raytrace_buf, roughness);
 
       /* We don't care about race condition here. */
       if (ray_roughness_fac > 0.0f) {
         srt.tile_contains_fast_gi_scan = 1;
-      }
-      if (cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
-          roughness < uni.raytrace_buf.bypass_refl_max_roughness)
-      {
-        continue;
       }
       if (ray_roughness_fac < 1.0f) {
         srt.tile_contains_ray_tracing[i] = 1;

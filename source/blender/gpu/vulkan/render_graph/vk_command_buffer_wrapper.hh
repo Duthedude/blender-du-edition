@@ -163,6 +163,14 @@ class VKCommandBufferInterface {
   /* Custom render-graph callback (e.g., NVIDIA NGX / DLSS-RR evaluation). */
   virtual void execute_custom_callback(void (*callback)(VkCommandBuffer, void *),
                                        void *user_data) = 0;
+
+  /* Appended at end to preserve vtable ABI layout. */
+  virtual void draw_indirect_count(VkBuffer buffer,
+                                   VkDeviceSize offset,
+                                   VkBuffer count_buffer,
+                                   VkDeviceSize count_buffer_offset,
+                                   uint32_t max_draw_count,
+                                   uint32_t stride) = 0;
 };
 
 class VKCommandBufferWrapper : public VKCommandBufferInterface {
@@ -303,6 +311,13 @@ class VKCommandBufferWrapper : public VKCommandBufferInterface {
   /* Custom render-graph callback (e.g., NVIDIA NGX / DLSS-RR evaluation). */
   void execute_custom_callback(void (*callback)(VkCommandBuffer, void *),
                                void *user_data) override;
+
+  void draw_indirect_count(VkBuffer buffer,
+                           VkDeviceSize offset,
+                           VkBuffer count_buffer,
+                           VkDeviceSize count_buffer_offset,
+                           uint32_t max_draw_count,
+                           uint32_t stride) override;
 };
 }  // namespace gpu::render_graph
 

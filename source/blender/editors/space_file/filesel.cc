@@ -340,6 +340,9 @@ static FileSelectParams *fileselect_ensure_updated_file_params(SpaceFile *sfile)
     if (params->display == FILE_DEFAULTDISPLAY) {
       params->display = U_default.file_space_data.display_type;
     }
+    if (!ELEM(params->display, FILE_VERTICALDISPLAY, FILE_HORIZONTALDISPLAY, FILE_IMGDISPLAY)) {
+      params->display = FILE_VERTICALDISPLAY;
+    }
 
     if ((prop = RNA_struct_find_property(op->ptr, "sort_method"))) {
       params->sort = eFileSortType(RNA_property_enum_get(op->ptr, prop));
@@ -712,7 +715,12 @@ void ED_fileselect_set_params_from_userdef(SpaceFile *sfile)
   params->flag = (params->flag & ~PARAMS_FLAGS_REMEMBERED) |
                  (sfile_udata->flag & PARAMS_FLAGS_REMEMBERED);
 
-  if (file_select_use_default_display_type(sfile)) {
+  if (file_select_use_default_display_type(sfile) &&
+      ELEM(sfile_udata->display_type,
+           FILE_VERTICALDISPLAY,
+           FILE_HORIZONTALDISPLAY,
+           FILE_IMGDISPLAY))
+  {
     params->display = sfile_udata->display_type;
   }
   if (file_select_use_default_sort_type(sfile)) {
@@ -781,14 +789,14 @@ int ED_fileselect_layout_numfiles(FileLayout *layout, ARegion *region)
    * but for now don't bother.
    */
   if (layout->flag & FILE_LAYOUT_HOR) {
-    const int x_item = layout->tile_w + (2 * layout->tile_border_x);
+    const int x_item = std::max(layout->tile_w + (2 * layout->tile_border_x), 1);
     const int x_view = int(BLI_rctf_size_x(&region->v2d.cur));
     const int x_over = x_item - (x_view % x_item);
     numfiles = int(float(x_view + x_over) / float(x_item));
     return numfiles * layout->rows;
   }
 
-  const int y_item = layout->tile_h + (2 * layout->tile_border_y);
+  const int y_item = std::max(layout->tile_h + (2 * layout->tile_border_y), 1);
   const int y_view = int(BLI_rctf_size_y(&region->v2d.cur)) - layout->offset_top;
   const int y_over = y_item - (y_view % y_item);
   numfiles = int(float(y_view + y_over) / float(y_item));
@@ -1090,6 +1098,10 @@ void ED_fileselect_init_layout(SpaceFile *sfile, ARegion *region)
   layout->text_lines_count = 1;
   layout->offset_top = 0;
 
+  if (!ELEM(params->display, FILE_VERTICALDISPLAY, FILE_HORIZONTALDISPLAY, FILE_IMGDISPLAY)) {
+    params->display = FILE_VERTICALDISPLAY;
+  }
+
   if (params->display == FILE_IMGDISPLAY) {
     /* More compact spacing for asset browser. */
     const float pad_fac = ED_fileselect_is_asset_browser(sfile) ? 0.15f : 0.3f;
@@ -1177,6 +1189,8 @@ void ED_fileselect_init_layout(SpaceFile *sfile, ARegion *region)
                                      int(BLI_rctf_size_x(&v2d->cur) - 2 * layout->tile_border_x);
     layout->flag = FILE_LAYOUT_HOR;
   }
+  layout->tile_w = std::max(layout->tile_w, 1);
+  layout->tile_h = std::max(layout->tile_h, 1);
   layout->dirty = false;
 
   if (sfile->runtime->banners_state.any_visible) {

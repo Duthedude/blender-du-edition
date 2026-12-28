@@ -401,7 +401,8 @@ enum [[host_shared]] UnityGizmoIcon : uint32_t {
   UNITY_GIZMO_FORCE_FIELD = 12u,
   UNITY_GIZMO_MOTION_BLUR_VOLUME = 13u,
   UNITY_GIZMO_LOCAL_VOLUMETRIC_FOG = 14u,
-  UNITY_GIZMO_COUNT = 15u,
+  UNITY_GIZMO_POST_PROCESS_VOLUME = 15u,
+  UNITY_GIZMO_COUNT = 16u,
 };
 
 struct [[host_shared]] UnityGizmoInstanceData {

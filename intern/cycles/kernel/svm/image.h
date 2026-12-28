@@ -15,6 +15,7 @@
 #include "kernel/svm/util.h"
 
 #include "util/color.h"
+#include "util/hash.h"
 #include "util/types_image.h"
 
 CCL_NAMESPACE_BEGIN
@@ -216,6 +217,646 @@ ccl_device_noinline void svm_node_tex_environment(
   }
   if (stack_valid(node.alpha_offset)) {
     stack_store_float(stack, node.alpha_offset, f.w);
+  }
+}
+
+/* -------------------------------------------------------------------- */
+/* HDRP Triplanar / Planar Projection                                   */
+/* -------------------------------------------------------------------- */
+
+ccl_device_inline float2 ccl_triplanar_rot2d(const float2 v, const float angle)
+{
+  if (fabsf(angle) < 1e-6f) {
+    return v;
+  }
+  const float c = cosf(angle);
+  const float s = sinf(angle);
+  return make_float2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+ccl_device_inline float2 ccl_triplanar_unrot2d(const float2 v, const float angle)
+{
+  if (fabsf(angle) < 1e-6f) {
+    return v;
+  }
+  const float c = cosf(angle);
+  const float s = sinf(angle);
+  return make_float2(c * v.x + s * v.y, -s * v.x + c * v.y);
+}
+
+ccl_device_inline float3 ccl_triplanar_hash32(const float2 p)
+{
+  float3 p3 = make_float3(
+      p.x * 0.1031f - floorf(p.x * 0.1031f),
+      p.y * 0.1030f - floorf(p.y * 0.1030f),
+      p.x * 0.0973f - floorf(p.x * 0.0973f));
+  const float d = dot(p3, make_float3(p3.y, p3.x, p3.z) + make_float3(33.33f));
+  p3 += make_float3(d);
+  const float3 r = make_float3((p3.x + p3.y) * p3.z, (p3.x + p3.z) * p3.y, (p3.y + p3.z) * p3.x);
+  return make_float3(r.x - floorf(r.x), r.y - floorf(r.y), r.z - floorf(r.z));
+}
+
+ccl_device_inline float4 ccl_triplanar_sample_2d(KernelGlobals kg,
+                                                 ccl_private ShaderData *sd,
+                                                 const int id,
+                                                 const uint img_flags,
+                                                 const float4 missing_rgba,
+                                                 const float2 uv,
+                                                 const float2 dx,
+                                                 const float2 dy,
+                                                 const bool anti_tile,
+                                                 const float anti_scale,
+                                                 const float anti_jitter,
+                                                 const int normal_mode)
+{
+  const bool is_normal = (normal_mode > 0);
+  const bool is_dx = (normal_mode == 2 || normal_mode == 4);
+
+  if (!anti_tile || anti_jitter <= 1e-5f) {
+    const float4 c = svm_image_texture(kg, sd, id, dual2(uv, dx, dy), img_flags, missing_rgba);
+    if (is_normal) {
+      float3 tn = make_float3(c.x, c.y, c.z) * 2.0f - make_float3(1.0f);
+      if (is_dx) {
+        tn.y = -tn.y;
+      }
+      return make_float4(tn.x, tn.y, tn.z, c.w);
+    }
+    return c;
+  }
+
+  const float freq = max(anti_scale, 0.01f);
+  const float2 p = uv * (freq * 3.464101615f);
+  const float2 skewed = make_float2(p.x - 0.577350269f * p.y, 1.154700538f * p.y);
+  const float2 base_id = make_float2(floorf(skewed.x), floorf(skewed.y));
+  const float2 f = skewed - base_id;
+
+  float2 v1, v2, v3;
+  float3 bw;
+  if (f.x + f.y < 1.0f) {
+    v1 = base_id;
+    v2 = base_id + make_float2(1.0f, 0.0f);
+    v3 = base_id + make_float2(0.0f, 1.0f);
+    bw = make_float3(1.0f - f.x - f.y, f.x, f.y);
+  }
+  else {
+    v1 = base_id + make_float2(1.0f, 1.0f);
+    v2 = base_id + make_float2(1.0f, 0.0f);
+    v3 = base_id + make_float2(0.0f, 1.0f);
+    bw = make_float3(f.x + f.y - 1.0f, 1.0f - f.y, 1.0f - f.x);
+  }
+
+  bw = bw * bw * bw;
+  bw /= max(bw.x + bw.y + bw.z, 1e-6f);
+
+  const float3 h1 = ccl_triplanar_hash32(v1);
+  const float3 h2 = ccl_triplanar_hash32(v2);
+  const float3 h3 = ccl_triplanar_hash32(v3);
+
+  const float a1 = (h1.z * 2.0f - 1.0f) * M_PI_F * anti_jitter;
+  const float a2 = (h2.z * 2.0f - 1.0f) * M_PI_F * anti_jitter;
+  const float a3 = (h3.z * 2.0f - 1.0f) * M_PI_F * anti_jitter;
+
+  const float4 s1 = svm_image_texture(
+      kg,
+      sd,
+      id,
+      dual2(ccl_triplanar_rot2d(uv, a1) + make_float2(h1.x, h1.y) * anti_jitter,
+            ccl_triplanar_rot2d(dx, a1),
+            ccl_triplanar_rot2d(dy, a1)),
+      img_flags,
+      missing_rgba);
+  const float4 s2 = svm_image_texture(
+      kg,
+      sd,
+      id,
+      dual2(ccl_triplanar_rot2d(uv, a2) + make_float2(h2.x, h2.y) * anti_jitter,
+            ccl_triplanar_rot2d(dx, a2),
+            ccl_triplanar_rot2d(dy, a2)),
+      img_flags,
+      missing_rgba);
+  const float4 s3 = svm_image_texture(
+      kg,
+      sd,
+      id,
+      dual2(ccl_triplanar_rot2d(uv, a3) + make_float2(h3.x, h3.y) * anti_jitter,
+            ccl_triplanar_rot2d(dx, a3),
+            ccl_triplanar_rot2d(dy, a3)),
+      img_flags,
+      missing_rgba);
+
+  if (is_normal) {
+    float3 n1 = make_float3(s1.x, s1.y, s1.z) * 2.0f - make_float3(1.0f);
+    float3 n2 = make_float3(s2.x, s2.y, s2.z) * 2.0f - make_float3(1.0f);
+    float3 n3 = make_float3(s3.x, s3.y, s3.z) * 2.0f - make_float3(1.0f);
+    if (is_dx) {
+      n1.y = -n1.y;
+      n2.y = -n2.y;
+      n3.y = -n3.y;
+    }
+    const float2 r1 = ccl_triplanar_unrot2d(make_float2(n1.x, n1.y), a1);
+    const float2 r2 = ccl_triplanar_unrot2d(make_float2(n2.x, n2.y), a2);
+    const float2 r3 = ccl_triplanar_unrot2d(make_float2(n3.x, n3.y), a3);
+    n1.x = r1.x;
+    n1.y = r1.y;
+    n2.x = r2.x;
+    n2.y = r2.y;
+    n3.x = r3.x;
+    n3.y = r3.y;
+    const float3 n_mix = n1 * bw.x + n2 * bw.y + n3 * bw.z;
+    const float a_mix = s1.w * bw.x + s2.w * bw.y + s3.w * bw.z;
+    return make_float4(n_mix.x, n_mix.y, n_mix.z, a_mix);
+  }
+
+  return s1 * bw.x + s2 * bw.y + s3 * bw.z;
+}
+
+ccl_device_inline float3 ccl_triplanar_blend_plane_normal(float3 tn,
+                                                          const float plane_rot,
+                                                          const float3 N,
+                                                          const float3 T,
+                                                          const float3 B,
+                                                          const float3 plane_N,
+                                                          const int normal_mode)
+{
+  const float2 ur = ccl_triplanar_unrot2d(make_float2(tn.x, tn.y), plane_rot);
+  tn.x = ur.x;
+  tn.y = ur.y;
+  const float3 n_local = make_float3(dot(N, T), dot(N, B), max(dot(N, plane_N), 0.0f));
+  float3 blended;
+  if (normal_mode >= 3) {
+    const float3 t = n_local + make_float3(0.0f, 0.0f, 1.0f);
+    const float3 u = make_float3(-tn.x, -tn.y, max(tn.z, 0.001f));
+    blended = t * (dot(t, u) / max(t.z, 1e-4f)) - u;
+  }
+  else {
+    blended = make_float3(tn.x + n_local.x, tn.y + n_local.y, tn.z * n_local.z);
+  }
+  return blended.x * T + blended.y * B + blended.z * plane_N;
+}
+
+ccl_device_noinline void svm_node_triplanar_uv(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    const ccl_global SVMNodeTriplanarUV &ccl_restrict node)
+{
+  const bool obj_space = (node.flags & 1u) != 0u;
+  const uint proj = (node.flags >> 1u) & 3u;
+  const bool pos_linked = (node.flags & 8u) != 0u;
+  const bool nor_linked = (node.flags & 16u) != 0u;
+
+  float3 P = pos_linked ? stack_load(stack, node.pos) : sd->P;
+  float3 N = nor_linked ? stack_load(stack, node.nor) : sd->N;
+  if (obj_space) {
+    if (!pos_linked) {
+      object_inverse_position_transform(kg, sd, &P);
+    }
+    if (!nor_linked) {
+      object_inverse_normal_transform(kg, sd, &N);
+    }
+  }
+  N = safe_normalize(N);
+
+  const float3 tiling = stack_load(stack, node.tiling);
+  const float3 offset = stack_load(stack, node.offset);
+  const float3 rotation = stack_load(stack, node.rotation);
+  const float blend = max(stack_load(stack, node.blend), 0.01f);
+
+  const float3 P_s = P * tiling;
+  const float3 s = make_float3(
+      N.x >= 0.0f ? 1.0f : -1.0f, N.y >= 0.0f ? 1.0f : -1.0f, N.z >= 0.0f ? 1.0f : -1.0f);
+
+  float3 w;
+  if (proj == 1u) {
+    w = make_float3(0.0f, 0.0f, 1.0f);
+  }
+  else if (proj == 2u) {
+    w = make_float3(1.0f, 0.0f, 0.0f);
+  }
+  else if (proj == 3u) {
+    w = make_float3(0.0f, 1.0f, 0.0f);
+  }
+  else {
+    w = make_float3(powf(max(fabsf(N.x), 1e-5f), blend),
+                    powf(max(fabsf(N.y), 1e-5f), blend),
+                    powf(max(fabsf(N.z), 1e-5f), blend));
+    w /= max(w.x + w.y + w.z, 1e-6f);
+  }
+
+  if (stack_valid(node.weights_offset)) {
+    stack_store_float3(stack, node.weights_offset, w);
+  }
+
+  if (stack_valid(node.vector_offset)) {
+    float3 out_v;
+    if (proj == 1u) {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(P_s.x + offset.x, P_s.y + offset.y), rotation.z);
+      out_v = make_float3(uv.x, uv.y, P_s.z + offset.z);
+    }
+    else if (proj == 2u) {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(P_s.y + offset.y, P_s.z + offset.z), rotation.x);
+      out_v = make_float3(uv.x, uv.y, P_s.x + offset.x);
+    }
+    else if (proj == 3u) {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(P_s.x + offset.x, P_s.z + offset.z), rotation.y);
+      out_v = make_float3(uv.x, uv.y, P_s.y + offset.y);
+    }
+    else if (w.x >= w.y && w.x >= w.z) {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(s.x * P_s.y + offset.y, P_s.z + offset.z), rotation.x);
+      out_v = make_float3(uv.x, uv.y, P_s.x + offset.x);
+    }
+    else if (w.y >= w.z) {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(-s.y * P_s.x + offset.x, P_s.z + offset.z), rotation.y);
+      out_v = make_float3(uv.x, uv.y, P_s.y + offset.y);
+    }
+    else {
+      const float2 uv = ccl_triplanar_rot2d(
+          make_float2(P_s.x + offset.x, s.z * P_s.y + offset.y), rotation.z);
+      out_v = make_float3(uv.x, uv.y, P_s.z + offset.z);
+    }
+    stack_store_float3(stack, node.vector_offset, out_v);
+  }
+}
+
+ccl_device_noinline void svm_node_tex_image_triplanar(
+    KernelGlobals kg,
+    ccl_private ShaderData *sd,
+    ccl_private float *ccl_restrict stack,
+    const ccl_global SVMNodeTexImageTriplanar &ccl_restrict node)
+{
+  const bool obj_space = (node.tri_flags & 1u) != 0u;
+  const uint proj = (node.tri_flags >> 1u) & 3u;
+  const bool one_tap = (node.tri_flags & 8u) != 0u;
+  const bool anti_tile = (node.tri_flags & 16u) != 0u;
+  const int normal_mode = int((node.tri_flags >> 5u) & 7u);
+  const bool is_normal = (normal_mode > 0);
+  const bool is_planar = (proj != 0u);
+
+  const dual3 P_dual = shading_position<dual3>(sd);
+  float3 P = P_dual.val;
+  float3 dPdx = P_dual.dx;
+  float3 dPdy = P_dual.dy;
+  float3 N = sd->N;
+  if (obj_space) {
+    object_inverse_position_transform(kg, sd, &P);
+    object_inverse_dir_transform(kg, sd, &dPdx);
+    object_inverse_dir_transform(kg, sd, &dPdy);
+    object_inverse_normal_transform(kg, sd, &N);
+  }
+  N = safe_normalize(N);
+
+  const float3 tiling = make_float3(node.tiling.x, node.tiling.y, node.tiling.z);
+  const float3 offset = make_float3(node.offset.x, node.offset.y, node.offset.z);
+  const float3 rotation = make_float3(node.rotation.x, node.rotation.y, node.rotation.z);
+  const float3 P_s = P * tiling;
+  dPdx = dPdx * tiling;
+  dPdy = dPdy * tiling;
+
+  const float3 s = make_float3(
+      N.x >= 0.0f ? 1.0f : -1.0f, N.y >= 0.0f ? 1.0f : -1.0f, N.z >= 0.0f ? 1.0f : -1.0f);
+  const float sx = is_planar ? 1.0f : s.x;
+  const float sy = is_planar ? -1.0f : s.y;
+  const float sz = is_planar ? 1.0f : s.z;
+
+  const float2 uv_x = ccl_triplanar_rot2d(
+      make_float2(sx * P_s.y + offset.y, P_s.z + offset.z), rotation.x);
+  const float2 dx_x = ccl_triplanar_rot2d(make_float2(sx * dPdx.y, dPdx.z), rotation.x);
+  const float2 dy_x = ccl_triplanar_rot2d(make_float2(sx * dPdy.y, dPdy.z), rotation.x);
+
+  const float2 uv_y = ccl_triplanar_rot2d(
+      make_float2(-sy * P_s.x + offset.x, P_s.z + offset.z), rotation.y);
+  const float2 dx_y = ccl_triplanar_rot2d(make_float2(-sy * dPdx.x, dPdx.z), rotation.y);
+  const float2 dy_y = ccl_triplanar_rot2d(make_float2(-sy * dPdy.x, dPdy.z), rotation.y);
+
+  const float2 uv_z = ccl_triplanar_rot2d(
+      make_float2(P_s.x + offset.x, sz * P_s.y + offset.y), rotation.z);
+  const float2 dx_z = ccl_triplanar_rot2d(make_float2(dPdx.x, sz * dPdx.y), rotation.z);
+  const float2 dy_z = ccl_triplanar_rot2d(make_float2(dPdy.x, sz * dPdy.y), rotation.z);
+
+  const float3 missing = stack_load(stack, node.missing);
+  const float missing_alpha = stack_load(stack, node.missing_alpha);
+  const float4 missing_rgba = make_float4(missing.x, missing.y, missing.z, missing_alpha);
+
+  float4 out_c;
+
+  if (is_planar) {
+    float4 samp;
+    float3 T, B, pN;
+    float p_rot;
+    if (proj == 2u) {
+      samp = ccl_triplanar_sample_2d(kg,
+                                     sd,
+                                     node.id,
+                                     node.img_flags,
+                                     missing_rgba,
+                                     uv_x,
+                                     dx_x,
+                                     dy_x,
+                                     anti_tile,
+                                     node.anti_tile_scale,
+                                     node.anti_tile_jitter,
+                                     normal_mode);
+      T = make_float3(0.0f, 1.0f, 0.0f);
+      B = make_float3(0.0f, 0.0f, 1.0f);
+      pN = make_float3(s.x, 0.0f, 0.0f);
+      p_rot = rotation.x;
+    }
+    else if (proj == 3u) {
+      samp = ccl_triplanar_sample_2d(kg,
+                                     sd,
+                                     node.id,
+                                     node.img_flags,
+                                     missing_rgba,
+                                     uv_y,
+                                     dx_y,
+                                     dy_y,
+                                     anti_tile,
+                                     node.anti_tile_scale,
+                                     node.anti_tile_jitter,
+                                     normal_mode);
+      T = make_float3(1.0f, 0.0f, 0.0f);
+      B = make_float3(0.0f, 0.0f, 1.0f);
+      pN = make_float3(0.0f, s.y, 0.0f);
+      p_rot = rotation.y;
+    }
+    else {
+      samp = ccl_triplanar_sample_2d(kg,
+                                     sd,
+                                     node.id,
+                                     node.img_flags,
+                                     missing_rgba,
+                                     uv_z,
+                                     dx_z,
+                                     dy_z,
+                                     anti_tile,
+                                     node.anti_tile_scale,
+                                     node.anti_tile_jitter,
+                                     normal_mode);
+      T = make_float3(1.0f, 0.0f, 0.0f);
+      B = make_float3(0.0f, 1.0f, 0.0f);
+      pN = make_float3(0.0f, 0.0f, s.z);
+      p_rot = rotation.z;
+    }
+    if (is_normal) {
+      float3 n_res = safe_normalize(ccl_triplanar_blend_plane_normal(
+          make_float3(samp.x, samp.y, samp.z), p_rot, N, T, B, pN, normal_mode));
+      if (obj_space) {
+        object_normal_transform(kg, sd, &n_res);
+        n_res = safe_normalize(n_res);
+      }
+      out_c = make_float4(n_res.x * 0.5f + 0.5f, n_res.y * 0.5f + 0.5f, n_res.z * 0.5f + 0.5f, samp.w);
+    }
+    else {
+      out_c = samp;
+    }
+  }
+  else {
+    const float exp_b = max(node.blend, 0.01f);
+    float3 w = make_float3(powf(max(fabsf(N.x), 1e-5f), exp_b),
+                           powf(max(fabsf(N.y), 1e-5f), exp_b),
+                           powf(max(fabsf(N.z), 1e-5f), exp_b));
+    w /= max(w.x + w.y + w.z, 1e-6f);
+
+    const float h_contrast = max(node.height_contrast, 0.0f);
+    const float h_mul = max(node.height_mul, 0.0f);
+    const bool use_height_ima = (node.height_id >= 0);
+
+    if (h_contrast > 1e-4f && use_height_ima) {
+      const float4 h_miss = make_float4(0.5f, 0.5f, 0.5f, 1.0f);
+      const float hx = (w.x > 1e-4f) ? ccl_triplanar_sample_2d(kg,
+                                                               sd,
+                                                               node.height_id,
+                                                               0u,
+                                                               h_miss,
+                                                               uv_x,
+                                                               dx_x,
+                                                               dy_x,
+                                                               anti_tile,
+                                                               node.anti_tile_scale,
+                                                               node.anti_tile_jitter,
+                                                               0)
+                                           .x :
+                                       0.0f;
+      const float hy = (w.y > 1e-4f) ? ccl_triplanar_sample_2d(kg,
+                                                               sd,
+                                                               node.height_id,
+                                                               0u,
+                                                               h_miss,
+                                                               uv_y,
+                                                               dx_y,
+                                                               dy_y,
+                                                               anti_tile,
+                                                               node.anti_tile_scale,
+                                                               node.anti_tile_jitter,
+                                                               0)
+                                           .x :
+                                       0.0f;
+      const float hz = (w.z > 1e-4f) ? ccl_triplanar_sample_2d(kg,
+                                                               sd,
+                                                               node.height_id,
+                                                               0u,
+                                                               h_miss,
+                                                               uv_z,
+                                                               dx_z,
+                                                               dy_z,
+                                                               anti_tile,
+                                                               node.anti_tile_scale,
+                                                               node.anti_tile_jitter,
+                                                               0)
+                                           .x :
+                                       0.0f;
+      const float3 h_val = make_float3(hx, hy, hz) * h_mul;
+      const float3 h_w = w * (make_float3(1.0f) + max(h_val, zero_float3()) * h_contrast);
+      const float max_h = max(h_w.x, max(h_w.y, h_w.z));
+      const float depth = max(1.0f / (1.0f + h_contrast * 6.0f), 0.02f);
+      w = max(h_w - make_float3(max_h - depth), zero_float3());
+      w /= max(w.x + w.y + w.z, 1e-6f);
+    }
+
+    if (one_tap) {
+      const float xi = hash_float3_to_float(sd->P * 4096.0f + make_float3(sd->ray_length * 131.0f));
+      float4 samp;
+      float3 T, B, pN;
+      float p_rot;
+      if (xi < w.x) {
+        samp = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_x,
+                                       dx_x,
+                                       dy_x,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+        T = make_float3(0.0f, s.x, 0.0f);
+        B = make_float3(0.0f, 0.0f, 1.0f);
+        pN = make_float3(s.x, 0.0f, 0.0f);
+        p_rot = rotation.x;
+      }
+      else if (xi < w.x + w.y) {
+        samp = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_y,
+                                       dx_y,
+                                       dy_y,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+        T = make_float3(-s.y, 0.0f, 0.0f);
+        B = make_float3(0.0f, 0.0f, 1.0f);
+        pN = make_float3(0.0f, s.y, 0.0f);
+        p_rot = rotation.y;
+      }
+      else {
+        samp = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_z,
+                                       dx_z,
+                                       dy_z,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+        T = make_float3(1.0f, 0.0f, 0.0f);
+        B = make_float3(0.0f, s.z, 0.0f);
+        pN = make_float3(0.0f, 0.0f, s.z);
+        p_rot = rotation.z;
+      }
+      if (is_normal) {
+        float3 n_res = safe_normalize(ccl_triplanar_blend_plane_normal(
+            make_float3(samp.x, samp.y, samp.z), p_rot, N, T, B, pN, normal_mode));
+        if (obj_space) {
+          object_normal_transform(kg, sd, &n_res);
+          n_res = safe_normalize(n_res);
+        }
+        out_c = make_float4(n_res.x * 0.5f + 0.5f, n_res.y * 0.5f + 0.5f, n_res.z * 0.5f + 0.5f, samp.w);
+      }
+      else {
+        out_c = samp;
+      }
+    }
+    else {
+      float4 sx_c = zero_float4();
+      float4 sy_c = zero_float4();
+      float4 sz_c = zero_float4();
+      if (w.x > 1e-4f) {
+        sx_c = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_x,
+                                       dx_x,
+                                       dy_x,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+      }
+      if (w.y > 1e-4f) {
+        sy_c = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_y,
+                                       dx_y,
+                                       dy_y,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+      }
+      if (w.z > 1e-4f) {
+        sz_c = ccl_triplanar_sample_2d(kg,
+                                       sd,
+                                       node.id,
+                                       node.img_flags,
+                                       missing_rgba,
+                                       uv_z,
+                                       dx_z,
+                                       dy_z,
+                                       anti_tile,
+                                       node.anti_tile_scale,
+                                       node.anti_tile_jitter,
+                                       normal_mode);
+      }
+
+      if (h_contrast > 1e-4f && !use_height_ima && !is_normal) {
+        const float3 luma_w = make_float3(0.2126f, 0.7152f, 0.0722f);
+        const float3 h_val = make_float3(dot(make_float3(sx_c.x, sx_c.y, sx_c.z), luma_w),
+                                         dot(make_float3(sy_c.x, sy_c.y, sy_c.z), luma_w),
+                                         dot(make_float3(sz_c.x, sz_c.y, sz_c.z), luma_w)) *
+                             h_mul;
+        const float3 h_w = w * (make_float3(1.0f) + max(h_val, zero_float3()) * h_contrast);
+        const float max_h = max(h_w.x, max(h_w.y, h_w.z));
+        const float depth = max(1.0f / (1.0f + h_contrast * 6.0f), 0.02f);
+        w = max(h_w - make_float3(max_h - depth), zero_float3());
+        w /= max(w.x + w.y + w.z, 1e-6f);
+      }
+
+      if (is_normal) {
+        const float3 nx = (w.x > 1e-4f) ? ccl_triplanar_blend_plane_normal(
+                                              make_float3(sx_c.x, sx_c.y, sx_c.z),
+                                              rotation.x,
+                                              N,
+                                              make_float3(0.0f, s.x, 0.0f),
+                                              make_float3(0.0f, 0.0f, 1.0f),
+                                              make_float3(s.x, 0.0f, 0.0f),
+                                              normal_mode) :
+                                          zero_float3();
+        const float3 ny = (w.y > 1e-4f) ? ccl_triplanar_blend_plane_normal(
+                                              make_float3(sy_c.x, sy_c.y, sy_c.z),
+                                              rotation.y,
+                                              N,
+                                              make_float3(-s.y, 0.0f, 0.0f),
+                                              make_float3(0.0f, 0.0f, 1.0f),
+                                              make_float3(0.0f, s.y, 0.0f),
+                                              normal_mode) :
+                                          zero_float3();
+        const float3 nz = (w.z > 1e-4f) ? ccl_triplanar_blend_plane_normal(
+                                              make_float3(sz_c.x, sz_c.y, sz_c.z),
+                                              rotation.z,
+                                              N,
+                                              make_float3(1.0f, 0.0f, 0.0f),
+                                              make_float3(0.0f, s.z, 0.0f),
+                                              make_float3(0.0f, 0.0f, s.z),
+                                              normal_mode) :
+                                          zero_float3();
+        float3 n_res = safe_normalize(nx * w.x + ny * w.y + nz * w.z);
+        if (obj_space) {
+          object_normal_transform(kg, sd, &n_res);
+          n_res = safe_normalize(n_res);
+        }
+        const float alpha_mix = sx_c.w * w.x + sy_c.w * w.y + sz_c.w * w.z;
+        out_c = make_float4(n_res.x * 0.5f + 0.5f, n_res.y * 0.5f + 0.5f, n_res.z * 0.5f + 0.5f, alpha_mix);
+      }
+      else {
+        out_c = sx_c * w.x + sy_c * w.y + sz_c * w.z;
+      }
+    }
+  }
+
+  if (stack_valid(node.out_offset)) {
+    stack_store_float3(stack, node.out_offset, make_float3(out_c.x, out_c.y, out_c.z));
+  }
+  if (stack_valid(node.alpha_offset)) {
+    stack_store_float(stack, node.alpha_offset, out_c.w);
   }
 }
 

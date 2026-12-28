@@ -19,6 +19,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_rt_shadows_shared.hh"
 #include "eevee_subsurface_lib.bsl.hh"
+#include "eevee_visual_env_shared.hh"
 #include "gpu_shader_codegen_lib.glsl"
 #include "gpu_shader_fullscreen.bsl.hh"
 #include "gpu_shader_shared_exponent.bsl.hh"
@@ -83,7 +84,10 @@ struct LightEval {
   [[specialization_constant(6)]] int shadow_ray_step_count;
   [[specialization_constant(0)]] int rts_affect_mask;
 
+  [[uniform(6)]] const VisualEnvData &ve;
   [[sampler(20)]] sampler2D rt_shadow_tx;
+  [[sampler(21)]] sampler2D vg_lod_err_tx;
+  [[sampler(22)]] sampler2D cloud_shadow_tx;
   [[storage(11, read)]] const int4 (&rts_primary_light_buf)[];
 
   /* Chaining to next pass. */
@@ -160,7 +164,9 @@ void light_eval_frag([[resource_table]] LightEval &srt,
         if (ct == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
           refl_cnt++;
         }
-        else if (ct != CLOSURE_BSDF_DIFFUSE_ID && ct != CLOSURE_NONE_ID) {
+        else if (ct != CLOSURE_BSDF_DIFFUSE_ID && ct != CLOSURE_BSSRDF_BURLEY_ID &&
+                 ct != CLOSURE_NONE_ID)
+        {
           all_rtdi = false;
         }
       }
@@ -187,6 +193,12 @@ void light_eval_frag([[resource_table]] LightEval &srt,
 
     ctx.P = P;
     ctx.Ng = Ng;
+    /* Offset VSM shadow origin back onto true LOD 0 surface for simplified VG LOD>0 clusters
+     * (0.0 for all non-VG pixels and all VG LOD 0 leaf clusters). */
+    float vg_lod_err = texelFetch(srt.vg_lod_err_tx, texel, 0).r;
+    if (vg_lod_err > 0.0f) {
+      ctx.P += Ng * vg_lod_err;
+    }
     ctx.texel = frag_co.xy;
     ctx.thickness = thickness;
     ctx.receiver_light_set = 0;
@@ -196,6 +208,22 @@ void light_eval_frag([[resource_table]] LightEval &srt,
     ctx.ray_step_count = srt.shadow_ray_step_count;
     ctx.rts_override_idx = -1;
     ctx.rts_override_vis = 1.0f;
+    ctx.cloud_sun_vis = 1.0f;
+    if (srt.ve.vc_shadow_right.w > 0.5f) {
+      float3 cs_L = safe_normalize(srt.ve.sun_dir_energy.xyz);
+      if (cs_L.z > 0.03f) {
+        float3 cs_rel = P - srt.ve.vc_shadow_origin.xyz;
+        float3 cs_proj = cs_rel - cs_L * dot(cs_rel, cs_L);
+        float2 cs_uv = float2(dot(cs_proj, srt.ve.vc_shadow_right.xyz),
+                              dot(cs_proj, srt.ve.vc_shadow_up.xyz)) *
+                           (srt.ve.vc_shadow_origin.w * 0.5f) +
+                       0.5f;
+        if (all(greaterThanEqual(cs_uv, float2(0.0f))) && all(lessThanEqual(cs_uv, float2(1.0f))))
+        {
+          ctx.cloud_sun_vis = clamp(textureLod(srt.cloud_shadow_tx, cs_uv, 0.0f).r, 0.0f, 1.0f);
+        }
+      }
+    }
     if (srt.rts_affect_mask != 0) {
       const int picked = srt.rts_primary_light_buf[0].x;
       if (picked >= 0) {
@@ -383,6 +411,7 @@ void sphere_eval_frag([[resource_table]] LightEvalIterator &lights,
   ctx.ray_step_count = uni.uniform_buf.shadow.step_count;
   ctx.rts_override_idx = -1;
   ctx.rts_override_vis = 1.0f;
+  ctx.cloud_sun_vis = 1.0f;
   if (gbuf.header.use_object_id()) {
     uint object_id = reader.read_object_id(texel);
     ObjectInfos object_infos = infos.get(object_id);
@@ -558,6 +587,7 @@ void planar_eval_frag([[resource_table]] PlanarProbeEval & /*srt*/,
   ctx.ray_step_count = uni.uniform_buf.shadow.step_count;
   ctx.rts_override_idx = -1;
   ctx.rts_override_vis = 1.0f;
+  ctx.cloud_sun_vis = 1.0f;
   if (gbuf.header.use_object_id()) {
     uint object_id = reader.read_object_id(texel);
     ObjectInfos object_infos = infos.get(object_id);

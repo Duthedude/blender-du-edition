@@ -781,12 +781,13 @@ void uber_comp([[resource_table]] const UberResources &srt,
   float4 color_rgba = texelFetch(srt.in_color_tx, coord, 0);
   float3 color = pp_safe_rgb(color_rgba.rgb);
 
-  /* 1. Chromatic Aberration (Playdead / Unity HDRP) */
+  /* 1. Chromatic Aberration (Playdead / Unity HDRP: 1 = Radial, 2 = Horizontal-only) */
   if (srt.u.flags0.x != 0) {
     float ca_amount = srt.u.ca_bloom_params.x * 0.05f;
     float2 coords = 2.0f * uv - 1.0f;
-    float2 end = uv - coords * dot(coords, coords) * ca_amount;
-    float2 diff = end - uv;
+    float2 diff = (srt.u.flags0.x == 2) ?
+                      float2(-coords.x * (coords.x * coords.x) * ca_amount, 0.0f) :
+                      (-coords * dot(coords, coords) * ca_amount);
     int max_samples = clamp(srt.u.img_params.z, 3, 24);
     int samples = clamp(int(length(float2(img_size) * diff * 0.5f)), 3, max_samples);
     float2 delta = diff / float(samples);
@@ -941,37 +942,37 @@ void uber_comp([[resource_table]] const UberResources &srt,
 }
 
 /* -------------------------------------------------------------------- */
-/* 5. Sharpening Tools (LCE + AMD FidelityFX CAS)                       */
+/* 5. Sharpening Tools (Perceptual HDR Separable LCE + Anti-Ringing CAS)*/
 /* -------------------------------------------------------------------- */
 
 struct SharpenResources {
   [[uniform(0)]] const PostProcessSharpenData &sh;
   [[sampler(0)]] sampler2D in_color_tx;
+  [[sampler(1)]] sampler2D blur_luma_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_color_img;
 };
 
-float3 pp_apply_lce(const SharpenResources &srt, float2 uv, float3 color, float2 ts, float intensity, float radius_px)
+/* Exposure-invariant perceptual Log2-EV mapping:
+ * The +0.02 pedestal acts as a natural shadow noise floor so near-black render
+ * grain never looks like a multi-stop edge, while every real stop (2x brightness)
+ * maps uniformly to +1.0 EV from shadows up to physical-sky HDR (100+ W/sr). */
+float pp_luma_to_ev(float lum)
 {
-  float2 dx = float2(ts.x * radius_px, 0.0f);
-  float2 dy = float2(0.0f, ts.y * radius_px);
+  return log2(max(lum, 0.0f) + 0.02f);
+}
 
-  float lum_c = pp_luma(color);
-  float lum_t = pp_luma(textureLod(srt.in_color_tx, clamp(uv - dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_b = pp_luma(textureLod(srt.in_color_tx, clamp(uv + dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_l = pp_luma(textureLod(srt.in_color_tx, clamp(uv - dx, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_r = pp_luma(textureLod(srt.in_color_tx, clamp(uv + dx, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_tl = pp_luma(textureLod(srt.in_color_tx, clamp(uv - dx - dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_tr = pp_luma(textureLod(srt.in_color_tx, clamp(uv + dx - dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_bl = pp_luma(textureLod(srt.in_color_tx, clamp(uv - dx + dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
-  float lum_br = pp_luma(textureLod(srt.in_color_tx, clamp(uv + dx + dy, float2(0.0f), float2(1.0f)), 0.0f).rgb);
+float pp_sample_ev_texel(const SharpenResources &srt, int2 coord, int2 max_coord)
+{
+  int2 c = clamp(coord, int2(0), max_coord);
+  float3 rgb = pp_safe_rgb(texelFetch(srt.in_color_tx, c, 0).rgb);
+  return pp_luma_to_ev(pp_luma(rgb));
+}
 
-  float lum_blur = (lum_c * 4.0f + (lum_t + lum_b + lum_l + lum_r) * 2.0f +
-                    (lum_tl + lum_tr + lum_bl + lum_br)) * (1.0f / 16.0f);
-  float detail = lum_c - lum_blur;
-  float local_contrast = abs(detail) / max(lum_blur + 0.05f, 0.05f);
-  float limiter = 1.0f - clamp(local_contrast * 2.0f, 0.0f, 1.0f);
-  float boosted = max(lum_c + detail * intensity * limiter, 0.0f);
-  return color * (boosted / max(lum_c, 0.0001f));
+float pp_sample_ev_uv(const SharpenResources &srt, float2 uv)
+{
+  float3 rgb = pp_safe_rgb(
+      textureLod(srt.in_color_tx, clamp(uv, float2(0.0f), float2(1.0f)), 0.0f).rgb);
+  return pp_luma_to_ev(pp_luma(rgb));
 }
 
 [[compute, local_size(8, 8)]]
@@ -984,35 +985,133 @@ void sharpen_comp([[resource_table]] const SharpenResources &srt,
     return;
   }
 
+  const int pass_mode = srt.sh.size_flags.z;
   const float2 ts = 1.0f / float2(img_size);
   const float2 uv = (float2(coord) + 0.5f) * ts;
-  float4 src = texelFetch(srt.in_color_tx, coord, 0);
-  float3 out_c = pp_safe_rgb(src.rgb);
 
-  if (srt.sh.size_flags.z != 0) {
-    out_c = pp_apply_lce(srt, uv, out_c, ts, srt.sh.params.x, srt.sh.params.y);
+  /* Pass 1 & 2: Half-res 13-tap separable optical Gaussian blur in Log2-EV space.
+   * Eliminates sparse-grid ringing/ghosting at all radii and resolutions (720p..8K). */
+  if (pass_mode == 1 || pass_mode == 2) {
+    const float half_r = max(srt.sh.params.x, 0.5f);
+    const float step_px = max(half_r / 5.0f, 1.0f);
+    const float sigma = max(half_r * 0.55f, 0.75f);
+    const float inv_2sigma2 = 0.5f / (sigma * sigma);
+    const float2 dir = (pass_mode == 1) ? float2(ts.x * step_px, 0.0f) :
+                                          float2(0.0f, ts.y * step_px);
+
+    float sum = 0.0f;
+    float wsum = 0.0f;
+    for (int k = -6; k <= 6; k++) {
+      float dk = float(k) * step_px;
+      float wt = exp(-(dk * dk) * inv_2sigma2);
+      float2 suv = clamp(uv + dir * float(k), float2(0.0f), float2(1.0f));
+      float val;
+      if (pass_mode == 1) {
+        val = pp_luma_to_ev(pp_luma(pp_safe_rgb(textureLod(srt.in_color_tx, suv, 0.0f).rgb)));
+      }
+      else {
+        val = textureLod(srt.in_color_tx, suv, 0.0f).r;
+      }
+      sum += val * wt;
+      wsum += wt;
+    }
+    float blurred = sum / max(wsum, 1e-6f);
+    imageStore(srt.out_color_img, coord, float4(blurred, blurred, blurred, 1.0f));
+    return;
   }
-  else if (srt.sh.size_flags.w != 0) {
-    float2 step_uv = ts * max(srt.sh.params.w, 0.001f);
-    float3 a = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(-step_uv.x, -step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 b = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(0.0f, -step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 c = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(step_uv.x, -step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 d = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(-step_uv.x, 0.0f), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 e = out_c;
-    float3 f = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(step_uv.x, 0.0f), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 g = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(-step_uv.x, step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 h = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(0.0f, step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
-    float3 i = pp_safe_rgb(textureLod(srt.in_color_tx, clamp(uv + float2(step_uv.x, step_uv.y), float2(0.0f), float2(1.0f)), 0.0f).rgb);
 
-    float3 mn_cross = min(min(min(b, d), min(f, h)), e);
-    float3 mx_cross = max(max(max(b, d), max(f, h)), e);
-    float3 mn = min(mn_cross, min(min(a, c), min(g, i)));
-    float3 mx = max(mx_cross, max(max(a, c), max(g, i)));
+  /* Pass 0: Full-res combined Photographic LCE + Exposure-Invariant Anti-Ringing CAS. */
+  const int flags = srt.sh.size_flags.w;
+  const bool do_lce = (flags & 1) != 0;
+  const bool do_cas = (flags & 2) != 0;
 
-    float3 amp = sqrt(clamp(min(mn, float3(2.0f) - mx) / max(mx, float3(1e-4f)), 0.0f, 1.0f));
-    float peak = -1.0f / mix(8.0f, 5.0f, clamp(srt.sh.params.z, 0.0f, 1.0f));
-    float3 w = amp * peak;
-    out_c = max(((b + d + f + h) * w + e) / (1.0f + 4.0f * w), float3(0.0f));
+  const float4 src = texelFetch(srt.in_color_tx, coord, 0);
+  const float3 src_rgb = pp_safe_rgb(src.rgb);
+  const float lum_c = pp_luma(src_rgb);
+  const float ev_c = pp_luma_to_ev(lum_c);
+
+  float delta_ev = 0.0f;
+
+  /* A. Local Contrast Enhancement (optical Gaussian clarity in EV stops, zero halos) */
+  if (do_lce) {
+    const float ev_blur = textureLod(srt.blur_luma_tx, uv, 0.0f).r;
+    const float detail = ev_c - ev_blur;
+    const float abs_d = abs(detail);
+
+    /* Noise coring (<0.04 EV ignored) + silhouette halo limiter (>1.2 EV damped). */
+    const float noise_gate = smoothstep(0.03f, 0.14f, abs_d);
+    const float halo_limiter = 1.0f / (1.0f + (abs_d * 1.35f) * (abs_d * 1.35f));
+
+    float lce_ev = detail * (srt.sh.params.x * 0.55f) * noise_gate * halo_limiter;
+    delta_ev += clamp(lce_ev, -0.45f, 0.45f);
+  }
+
+  /* B. Contrast-Adaptive Sharpening (CAS + FSR-RCAS Anti-Ringing in Log2-EV space) */
+  if (do_cas) {
+    const float intensity = clamp(srt.sh.params.z, 0.0f, 1.0f);
+    const float req_rad = max(srt.sh.params.w, 0.35f);
+    /* Never skip adjacent pixels (>1.45 px causes double-edge ghosting at 4K!). */
+    const float cas_step = clamp(req_rad, 0.35f, 1.45f);
+    const bool exact_1px = abs(cas_step - 1.0f) < 0.02f;
+
+    float la, lb, lc, ld, le, lf, lg, lh, li;
+    le = ev_c;
+    if (exact_1px) {
+      const int2 max_c = img_size - int2(1);
+      la = pp_sample_ev_texel(srt, coord + int2(-1, -1), max_c);
+      lb = pp_sample_ev_texel(srt, coord + int2(0, -1), max_c);
+      lc = pp_sample_ev_texel(srt, coord + int2(1, -1), max_c);
+      ld = pp_sample_ev_texel(srt, coord + int2(-1, 0), max_c);
+      lf = pp_sample_ev_texel(srt, coord + int2(1, 0), max_c);
+      lg = pp_sample_ev_texel(srt, coord + int2(-1, 1), max_c);
+      lh = pp_sample_ev_texel(srt, coord + int2(0, 1), max_c);
+      li = pp_sample_ev_texel(srt, coord + int2(1, 1), max_c);
+    }
+    else {
+      const float2 s_uv = ts * cas_step;
+      la = pp_sample_ev_uv(srt, uv + float2(-s_uv.x, -s_uv.y));
+      lb = pp_sample_ev_uv(srt, uv + float2(0.0f, -s_uv.y));
+      lc = pp_sample_ev_uv(srt, uv + float2(s_uv.x, -s_uv.y));
+      ld = pp_sample_ev_uv(srt, uv + float2(-s_uv.x, 0.0f));
+      lf = pp_sample_ev_uv(srt, uv + float2(s_uv.x, 0.0f));
+      lg = pp_sample_ev_uv(srt, uv + float2(-s_uv.x, s_uv.y));
+      lh = pp_sample_ev_uv(srt, uv + float2(0.0f, s_uv.y));
+      li = pp_sample_ev_uv(srt, uv + float2(s_uv.x, s_uv.y));
+    }
+
+    const float mn_cross = min(min(min(lb, ld), min(lf, lh)), le);
+    const float mx_cross = max(max(max(lb, ld), max(lf, lh)), le);
+    const float mn_box = min(mn_cross, min(min(la, lc), min(lg, li)));
+    const float mx_box = max(mx_cross, max(max(la, lc), max(lg, li)));
+
+    /* Soft local contrast in EV stops (exposure-invariant across all HDR ranges). */
+    const float range_cross = mx_cross - mn_cross;
+    const float range_soft = 0.5f * (range_cross + (mx_box - mn_box));
+
+    /* Noise coring (smooth gradients/skies/dark noise untouched) +
+     * true contrast-adaptive attenuation (sharpens soft detail, spares harsh edges). */
+    const float noise_gate = smoothstep(0.03f, 0.14f, range_cross);
+    const float contrast_adapt = 1.0f / (1.0f + (range_soft * 0.65f) * (range_soft * 0.65f));
+
+    /* Smooth linear 0..1 intensity (zero sudden jump at low slider values). */
+    const float peak = -0.18f * intensity;
+    const float w = peak * noise_gate * contrast_adapt;
+
+    float ev_cas = ((lb + ld + lf + lh) * w + le) / (1.0f + 4.0f * w);
+
+    /* Strict RCAS-style anti-ringing neighborhood clamp: physically prevents halos. */
+    const float margin = min(range_cross * 0.05f, 0.08f) * intensity;
+    ev_cas = clamp(ev_cas, mn_cross - margin, mx_cross + margin);
+
+    delta_ev += (ev_cas - le);
+  }
+
+  /* Hue-preserving multiplicative reconstruction: ratio = 2^delta_ev,
+   * zero chroma fringing, zero singularity on pure black or bright HDR. */
+  float3 out_c = src_rgb;
+  if (abs(delta_ev) > 1e-5f) {
+    const float ratio = exp2(clamp(delta_ev, -0.75f, 0.75f));
+    out_c = src_rgb * ratio;
   }
 
   imageStore(srt.out_color_img, coord, float4(pp_safe_rgb(out_c), src.a));

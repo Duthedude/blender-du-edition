@@ -25,10 +25,12 @@
 #include "BKE_customdata.hh"
 #include "BKE_editmesh.hh"
 #include "BKE_editmesh_bvh.hh"
+#include "BKE_global.hh"
 #include "BKE_layer.hh"
 #include "BKE_mesh.hh"
 #include "BKE_mesh_mapping.hh"
 #include "BKE_report.hh"
+#include "BKE_virtual_geometry.hh"
 
 #include "DEG_depsgraph.hh"
 
@@ -291,6 +293,9 @@ static int object_shapenr_basis_index_ensured(const Object *ob)
 void EDBM_mesh_make(Object *ob, const int select_mode, const bool add_key_index)
 {
   Mesh *mesh = id_cast<Mesh *>(ob->data);
+  if (BKE_mesh_vg_is_enabled(mesh)) {
+    BKE_mesh_vg_restore(G_MAIN, mesh, nullptr);
+  }
   EDBM_mesh_make_from_mesh(ob, mesh, select_mode, add_key_index);
 }
 

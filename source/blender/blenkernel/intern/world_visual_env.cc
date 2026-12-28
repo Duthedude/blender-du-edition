@@ -485,59 +485,6 @@ static void rebuild_ve_clouds(bNodeTree *cloud_tree,
   }
 }
 
-static void rebuild_ve_fog(bNodeTree *fog_tree, const WorldVisualEnv &ve)
-{
-  clear_node_tree(fog_tree);
-  ensure_interface_socket(fog_tree, "Volume", "NodeSocketShader", NODE_INTERFACE_SOCKET_OUTPUT);
-
-  bNode *gout = add_shader_node(fog_tree, "NodeGroupOutput", "Group Output", 580.0f, 0.0f);
-  bNode *vs = add_shader_node(fog_tree, "ShaderNodeVolumeScatter", "VE_VolScatter", 320.0f, 0.0f);
-  bNode *cam = add_shader_node(fog_tree, "ShaderNodeCameraData", "VE_CamData", -420.0f, 100.0f);
-  bNode *dist_r = add_shader_node(fog_tree, "ShaderNodeMapRange", "VE_DistClamp", -180.0f, 100.0f);
-  bNode *geom = add_shader_node(fog_tree, "ShaderNodeNewGeometry", "VE_Geom", -420.0f, -140.0f);
-  bNode *sep = add_shader_node(fog_tree, "ShaderNodeSeparateXYZ", "VE_PosZ", -220.0f, -140.0f);
-  bNode *h_r = add_shader_node(fog_tree, "ShaderNodeMapRange", "VE_Height", -20.0f, -140.0f);
-  bNode *mul_dh = add_shader_node(fog_tree, "ShaderNodeMath", "VE_MulDH", 120.0f, 0.0f);
-  bNode *mul_d = add_shader_node(fog_tree, "ShaderNodeMath", "VE_MulDen", 120.0f, -160.0f);
-
-  set_socket_rgba(vs, SOCK_IN, "Color", ve.fog_color);
-  set_socket_float(vs, SOCK_IN, "Anisotropy", std::clamp(ve.fog_anisotropy, -0.9f, 0.9f));
-
-  if (dist_r) {
-    /* Safe clamp to 0 beyond fog_max_distance so infinite SUN rays are never extinguished. */
-    const float max_d = (ve.flags & WO_VE_FOG_CLAMP_SUN) ?
-                            math::max(ve.fog_max_distance, ve.fog_start + 1.0f) :
-                            math::max(ve.fog_end, ve.fog_start + 1.0f);
-    set_socket_float(dist_r, SOCK_IN, "From Min", math::max(ve.fog_start, 0.0f));
-    set_socket_float(dist_r, SOCK_IN, "From Max", max_d);
-    set_socket_float(dist_r, SOCK_IN, "To Min", 1.0f);
-    set_socket_float(dist_r, SOCK_IN, "To Max", 0.0f);
-  }
-  if (h_r) {
-    const float max_h = math::max(ve.fog_max_height, ve.fog_base_height + 0.5f);
-    set_socket_float(h_r, SOCK_IN, "From Min", ve.fog_base_height);
-    set_socket_float(h_r, SOCK_IN, "From Max", max_h);
-    set_socket_float(h_r, SOCK_IN, "To Min", 1.0f);
-    set_socket_float(h_r, SOCK_IN, "To Max", 0.0f);
-  }
-  if (mul_dh) {
-    mul_dh->custom1 = NODE_MATH_MULTIPLY;
-  }
-  if (mul_d) {
-    mul_d->custom1 = NODE_MATH_MULTIPLY;
-    set_socket_float(mul_d, SOCK_IN, "Value_001", math::max(ve.fog_density, 0.0f));
-  }
-
-  link_sockets(fog_tree, cam, "View Z Depth", dist_r, "Value");
-  link_sockets(fog_tree, geom, "Position", sep, "Vector");
-  link_sockets(fog_tree, sep, "Z", h_r, "Value");
-  link_sockets(fog_tree, dist_r, "Result", mul_dh, "Value");
-  link_sockets(fog_tree, h_r, "Result", mul_dh, "Value_001");
-  link_sockets(fog_tree, mul_dh, "Value", mul_d, "Value");
-  link_sockets(fog_tree, mul_d, "Value", vs, "Density");
-  link_sockets(fog_tree, vs, "Volume", gout, "Volume");
-}
-
 }  // namespace
 
 void BKE_world_visual_env_sync_sun(World *world)
@@ -797,10 +744,16 @@ void BKE_world_visual_env_sync(Main *bmain, Scene *scene, World *world)
       bke::node_remove_node(bmain, *ntree, *cloud_node, true);
     }
 
+    /* Strip any legacy VE_Fog World Volume node (Volumetric Fog runs natively in EEVEE compute
+     * so Sun lights and World IBL are never killed by World Volume absorption). */
+    if (bNode *fog_node = find_node_by_name_ci(ntree, "VE_Fog")) {
+      bke::node_remove_node(bmain, *ntree, *fog_node, true);
+    }
+
     if (bmain != nullptr) {
       BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
     }
-    DEG_id_tag_update(&world->id, ID_RECALC_SHADING);
+    DEG_id_tag_update(&world->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
     return;
   }
 
@@ -881,31 +834,161 @@ void BKE_world_visual_env_sync(Main *bmain, Scene *scene, World *world)
     }
   }
 
-  /* 3. VE_Fog (Volumetric mode only; Mist & Linear run in screen-space C++ shaders). */
-  const bool use_vol_fog = (ve.override_flags & WO_VE_OV_FOG) != 0 &&
-                           (ve.flags & WO_VE_EN_FOG) != 0 &&
-                           ve.fog_mode == WO_VE_FOG_VOLUMETRIC;
-  if (use_vol_fog) {
-    bNodeTree *fog_tree = get_or_create_group_tree(bmain, ntree, fog_name);
-    bNode *fog_node = find_node_by_name_ci(ntree, "VE_Fog");
-    if (fog_tree != nullptr) {
-      rebuild_ve_fog(fog_tree, ve);
-      BKE_ntree_update_after_single_tree_change(*bmain, *fog_tree);
-      if (fog_node == nullptr) {
-        fog_node = add_shader_node(ntree, "ShaderNodeGroup", "VE_Fog", 140.0f, -180.0f);
-      }
-      if (fog_node != nullptr) {
-        fog_node->id = reinterpret_cast<ID *>(fog_tree);
-        bke::node_declaration_ensure(*ntree, *fog_node);
-        BKE_ntree_update_tag_node_property(ntree, fog_node);
-        BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
-        link_sockets(ntree, fog_node, "Volume", out, "Volume");
-      }
-    }
+  /* 3. Clean up any legacy VE_Fog World Volume node.
+   * All Visual Environment Fog modes (Volumetric, Linear, Mist) execute in EEVEE compute shaders
+   * and Cycles post-pass so Directional/Sun lights and Sky IBL are never extinguished. */
+  if (bNode *fog_node = find_node_by_name_ci(ntree, "VE_Fog")) {
+    bke::node_remove_node(bmain, *ntree, *fog_node, true);
   }
 
   BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
-  DEG_id_tag_update(&world->id, ID_RECALC_SHADING);
+  DEG_id_tag_update(&world->id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
+}
+
+void BKE_world_visual_env_apply_vc_preset(WorldVisualEnv &ve, int preset)
+{
+  const WorldVisualEnv def;
+  ve.vc_preset = preset;
+  if (preset == WO_VE_VC_PRESET_CUSTOM) {
+    return;
+  }
+
+  /* Reset base Expanse parameters first so switching presets is clean and deterministic. */
+  ve.vc_wind_speed = def.vc_wind_speed;
+  ve.vc_wind_dir = def.vc_wind_dir;
+  ve.vc_subresolution = def.vc_subresolution;
+  ve.vc_steps = def.vc_steps;
+  ve.vc_cirrus_coverage = def.vc_cirrus_coverage;
+  ve.vc_cirrus_altitude = def.vc_cirrus_altitude;
+  ve.flags |= WO_VE_VC_REPROJECTION | WO_VE_VC_CLOUD_SHADOWS | WO_VE_VC_INTERACTIVE_DEPTH;
+
+  switch (preset) {
+    case WO_VE_VC_PRESET_CUMULUS:
+    default:
+      /* Modeled on Expanse Cumulus/Antithesis + Rembrandt: crisp flat-bottomed billowing towers. */
+      ve.vc_coverage = 0.45f;
+      ve.vc_density = 1.0f;
+      ve.vc_bottom_altitude = 900.0f;
+      ve.vc_thickness = 1200.0f;
+      ve.vc_shape_scale = 0.00045f;
+      ve.vc_detail_scale = 0.0038f;
+      ve.vc_structure_intensity = 0.26f;
+      ve.vc_structure_multiply = 0.10f;
+      ve.vc_detail_intensity = 0.12f;
+      ve.vc_detail_multiply = 0.08f;
+      ve.vc_base_warp = 0.16f;
+      ve.vc_detail_warp = 0.24f;
+      ve.vc_anisotropy = 0.66f;
+      ve.vc_silver_intensity = 0.30f;
+      ve.vc_silver_spread = 0.35f;
+      ve.vc_ms_receptive_field = 1.0f;
+      ve.vc_ms_multiplier = 0.65f;
+      ve.vc_shadow_persistence = 0.16f;
+      ve.vc_cloud_shadow_strength = 0.75f;
+      ve.vc_anvil_amount = 0.22f;
+      ve.vc_base_softness = 0.20f;
+      ve.vc_wind_skew = 0.35f;
+      ve.vc_sun_light[0] = 1.0f;
+      ve.vc_sun_light[1] = 0.97f;
+      ve.vc_sun_light[2] = 0.92f;
+      ve.vc_ambient_light[0] = 0.42f;
+      ve.vc_ambient_light[1] = 0.54f;
+      ve.vc_ambient_light[2] = 0.72f;
+      break;
+    case WO_VE_VC_PRESET_STRATUS:
+      /* Modeled on Expanse Stratus/Jade + Rain Cover: soft layered mid-altitude overcast deck. */
+      ve.vc_coverage = 0.68f;
+      ve.vc_density = 0.55f;
+      ve.vc_bottom_altitude = 1500.0f;
+      ve.vc_thickness = 1500.0f;
+      ve.vc_shape_scale = 0.00032f;
+      ve.vc_detail_scale = 0.0024f;
+      ve.vc_structure_intensity = 0.34f;
+      ve.vc_structure_multiply = 0.16f;
+      ve.vc_detail_intensity = 0.18f;
+      ve.vc_detail_multiply = 0.06f;
+      ve.vc_base_warp = 0.22f;
+      ve.vc_detail_warp = 0.18f;
+      ve.vc_anisotropy = 0.52f;
+      ve.vc_silver_intensity = 0.18f;
+      ve.vc_silver_spread = 0.45f;
+      ve.vc_ms_receptive_field = 0.45f;
+      ve.vc_ms_multiplier = 0.55f;
+      ve.vc_shadow_persistence = 0.65f;
+      ve.vc_cloud_shadow_strength = 0.60f;
+      ve.vc_anvil_amount = 0.45f;
+      ve.vc_base_softness = 0.38f;
+      ve.vc_wind_skew = 0.50f;
+      ve.vc_sun_light[0] = 0.94f;
+      ve.vc_sun_light[1] = 0.95f;
+      ve.vc_sun_light[2] = 0.98f;
+      ve.vc_ambient_light[0] = 0.46f;
+      ve.vc_ambient_light[1] = 0.52f;
+      ve.vc_ambient_light[2] = 0.62f;
+      break;
+    case WO_VE_VC_PRESET_CIRRUS:
+      /* Modeled on Expanse Cirrus/Reala + Reposado: high wispy ice-crystal streaks. */
+      ve.vc_coverage = 0.42f;
+      ve.vc_density = 0.22f;
+      ve.vc_bottom_altitude = 5000.0f;
+      ve.vc_thickness = 550.0f;
+      ve.vc_shape_scale = 0.00024f;
+      ve.vc_detail_scale = 0.0018f;
+      ve.vc_structure_intensity = 0.20f;
+      ve.vc_structure_multiply = 0.08f;
+      ve.vc_detail_intensity = 0.24f;
+      ve.vc_detail_multiply = 0.05f;
+      ve.vc_base_warp = 0.62f;
+      ve.vc_detail_warp = 0.58f;
+      ve.vc_anisotropy = 0.72f;
+      ve.vc_silver_intensity = 0.45f;
+      ve.vc_silver_spread = 0.28f;
+      ve.vc_ms_receptive_field = 0.80f;
+      ve.vc_ms_multiplier = 0.45f;
+      ve.vc_shadow_persistence = 0.30f;
+      ve.vc_cloud_shadow_strength = 0.20f;
+      ve.vc_anvil_amount = 0.60f;
+      ve.vc_base_softness = 0.45f;
+      ve.vc_wind_skew = 0.85f;
+      ve.vc_sun_light[0] = 1.0f;
+      ve.vc_sun_light[1] = 0.98f;
+      ve.vc_sun_light[2] = 0.95f;
+      ve.vc_ambient_light[0] = 0.52f;
+      ve.vc_ambient_light[1] = 0.62f;
+      ve.vc_ambient_light[2] = 0.80f;
+      break;
+    case WO_VE_VC_PRESET_STORM:
+      /* Modeled on Expanse Cumulus/Brewing: dense towering storm clouds with dramatic anvils. */
+      ve.vc_coverage = 0.72f;
+      ve.vc_density = 1.85f;
+      ve.vc_bottom_altitude = 750.0f;
+      ve.vc_thickness = 2200.0f;
+      ve.vc_shape_scale = 0.00038f;
+      ve.vc_detail_scale = 0.0034f;
+      ve.vc_structure_intensity = 0.32f;
+      ve.vc_structure_multiply = 0.16f;
+      ve.vc_detail_intensity = 0.16f;
+      ve.vc_detail_multiply = 0.12f;
+      ve.vc_base_warp = 0.26f;
+      ve.vc_detail_warp = 0.30f;
+      ve.vc_anisotropy = 0.70f;
+      ve.vc_silver_intensity = 0.55f;
+      ve.vc_silver_spread = 0.25f;
+      ve.vc_ms_receptive_field = 1.15f;
+      ve.vc_ms_multiplier = 0.52f;
+      ve.vc_shadow_persistence = 0.24f;
+      ve.vc_cloud_shadow_strength = 0.92f;
+      ve.vc_anvil_amount = 0.65f;
+      ve.vc_base_softness = 0.14f;
+      ve.vc_wind_skew = 0.40f;
+      ve.vc_sun_light[0] = 0.92f;
+      ve.vc_sun_light[1] = 0.90f;
+      ve.vc_sun_light[2] = 0.88f;
+      ve.vc_ambient_light[0] = 0.26f;
+      ve.vc_ambient_light[1] = 0.33f;
+      ve.vc_ambient_light[2] = 0.44f;
+      break;
+  }
 }
 
 void BKE_world_visual_env_reset_override(Main *bmain,
@@ -966,17 +1049,8 @@ void BKE_world_visual_env_reset_override(Main *bmain,
       copy_rgb(ve.cl_shadow_tint, def.cl_shadow_tint);
       break;
     case WO_VE_OV_VOL_CLOUDS:
-      ve.vc_coverage = def.vc_coverage;
-      ve.vc_density = def.vc_density;
-      ve.vc_bottom_altitude = def.vc_bottom_altitude;
-      ve.vc_thickness = def.vc_thickness;
-      ve.vc_wind_speed = def.vc_wind_speed;
-      ve.vc_wind_dir = def.vc_wind_dir;
-      ve.vc_shape_scale = def.vc_shape_scale;
-      ve.vc_detail_scale = def.vc_detail_scale;
-      copy_rgb(ve.vc_sun_light, def.vc_sun_light);
-      copy_rgb(ve.vc_ambient_light, def.vc_ambient_light);
-      ve.vc_steps = def.vc_steps;
+      BKE_world_visual_env_apply_vc_preset(ve, WO_VE_VC_PRESET_CUMULUS);
+      ve.flags &= ~WO_VE_VC_CIRRUS_LAYER;
       break;
     case WO_VE_OV_FOG:
       ve.fog_mode = def.fog_mode;
@@ -989,13 +1063,8 @@ void BKE_world_visual_env_reset_override(Main *bmain,
       ve.fog_max_height = def.fog_max_height;
       ve.fog_max_distance = def.fog_max_distance;
       ve.fog_sun_inscatter = def.fog_sun_inscatter;
+      ve.lfog_opacity = 1.0f;
       ve.flags |= WO_VE_FOG_CLAMP_SUN;
-      break;
-    case WO_VE_OV_LINEAR_FOG:
-      copy_rgb(ve.lfog_color, def.lfog_color);
-      ve.lfog_start = def.lfog_start;
-      ve.lfog_end = def.lfog_end;
-      ve.lfog_opacity = def.lfog_opacity;
       ve.flags &= ~WO_VE_LFOG_AFFECT_SKY;
       break;
     case WO_VE_OV_SUN_SETTINGS:

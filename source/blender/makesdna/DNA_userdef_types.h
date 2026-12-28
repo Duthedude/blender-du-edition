@@ -134,6 +134,8 @@ enum eUserpref_MiniAxisType : char {
 enum eWalkNavigation_Flag : short {
   USER_WALK_GRAVITY = (1 << 0),
   USER_WALK_MOUSE_REVERSE = (1 << 1),
+  USER_WALK_EASING = (1 << 2),
+  USER_WALK_ACCELERATION = (1 << 3),
 };
 ENUM_OPERATORS(eWalkNavigation_Flag)
 
@@ -188,7 +190,7 @@ ENUM_OPERATORS(eUserpref_UI_Flag)
 enum eUserpref_UI_Flag2 : char {
   USER_ALWAYS_SHOW_NUMBER_ARROWS = (1 << 0), /* cleared */
   USER_REGION_OVERLAP = (1 << 1),
-  USER_UIFLAG2_UNUSED_2 = (1 << 2),
+  USER_UIFLAG2_UNITY_NAVIGATION = (1 << 2),
   USER_UIFLAG2_UNUSED_3 = (1 << 3), /* dirty */
   USER_UIFLAG2_UNUSED_4 = (1 << 4), /* Not cleared! */
   USER_UIFLAG2_PANEL_TABS_COMPACT = (1 << 5),
@@ -793,8 +795,13 @@ struct WalkNavigation {
   float jump_height = 0.4;
   /** Duration to use for teleporting. */
   float teleport_time = 0.2;
-  eWalkNavigation_Flag flag = {};
+  eWalkNavigation_Flag flag = eWalkNavigation_Flag(USER_WALK_EASING | USER_WALK_ACCELERATION);
   char _pad0[6] = {};
+  /** Unity-style Camera Navigation parameters. */
+  float easing_duration = 0.25f;
+  float acceleration_speed = 1.0f;
+  float walk_speed_min = 0.001f;
+  float walk_speed_max = 20.0f;
 };
 
 struct XrNavigation {
@@ -1018,7 +1025,7 @@ struct UserDef {
                              USER_NODE_AUTO_OFFSET | USER_GLOBALUNDO | USER_SHOW_GIZMO_NAVIGATE |
                              USER_SHOW_VIEWPORTNAME | USER_SHOW_FPS | USER_CONTINUOUS_MOUSE |
                              USER_SAVE_PROMPT;
-  eUserpref_UI_Flag2 uiflag2 = USER_REGION_OVERLAP;
+  eUserpref_UI_Flag2 uiflag2 = USER_REGION_OVERLAP | USER_UIFLAG2_UNITY_NAVIGATION;
   eUserpref_GPU_Flag gpu_flag = USER_GPU_FLAG_OVERLAY_SMOOTH_WIRE |
                                 USER_GPU_FLAG_SUBDIVISION_EVALUATION;
 

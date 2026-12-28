@@ -47,6 +47,10 @@ void outliner_operatortypes()
   WM_operatortype_append(OUTLINER_OT_constraint_operation);
   WM_operatortype_append(OUTLINER_OT_modifier_operation);
   WM_operatortype_append(OUTLINER_OT_delete);
+  WM_operatortype_append(OUTLINER_OT_create_empty);
+  WM_operatortype_append(OUTLINER_OT_group_under_empty);
+  WM_operatortype_append(OUTLINER_OT_unparent);
+  WM_operatortype_append(OUTLINER_OT_duplicate_hierarchy);
 
   WM_operatortype_append(OUTLINER_OT_show_one_level);
   WM_operatortype_append(OUTLINER_OT_show_active);

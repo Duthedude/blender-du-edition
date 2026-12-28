@@ -230,6 +230,8 @@ class GHOST_DeviceVK {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_ACCELERATION_STRUCTURE_FEATURES_KHR};
   VkPhysicalDeviceDescriptorIndexingFeaturesEXT features_descriptor_indexing = {
       VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_DESCRIPTOR_INDEXING_FEATURES_EXT};
+  VkPhysicalDeviceShaderAtomicInt64FeaturesKHR features_atomic_int64 = {
+      VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
 
   int users = 0;
 
@@ -255,6 +257,7 @@ class GHOST_DeviceVK {
     features_buffer_device_address.pNext = &features_robustness2;
     features_robustness2.pNext = &features_acceleration_structure;
     features_acceleration_structure.pNext = &features_descriptor_indexing;
+    features_descriptor_indexing.pNext = &features_atomic_int64;
 
     volk::vkGetPhysicalDeviceFeatures2(vk_physical_device, &features);
     init_extensions();
@@ -644,6 +647,7 @@ struct GHOST_InstanceVK {
     device_features.imageCubeArray = VK_TRUE;
     device_features.multiDrawIndirect = device.features.features.multiDrawIndirect;
     device_features.drawIndirectFirstInstance = VK_TRUE;
+    device_features.shaderInt64 = device.features.features.shaderInt64;
     device_features.samplerAnisotropy = device.features.features.samplerAnisotropy;
     device_features.wideLines = device.features.features.wideLines;
 
@@ -842,6 +846,18 @@ struct GHOST_InstanceVK {
       {
         feature_struct_ptr.push_back(&descriptor_indexing);
       }
+    }
+
+    /* VK_KHR_shader_atomic_int64 (64-bit buffer atomics for Virtual Geometry Visibility Buffer) */
+    VkPhysicalDeviceShaderAtomicInt64FeaturesKHR atomic_int64 = {
+        VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_ATOMIC_INT64_FEATURES_KHR};
+    if (device.extensions.is_enabled(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME) &&
+        device_features.shaderInt64 &&
+        device.features_atomic_int64.shaderBufferInt64Atomics)
+    {
+      atomic_int64.shaderBufferInt64Atomics = VK_TRUE;
+      atomic_int64.shaderSharedInt64Atomics = device.features_atomic_int64.shaderSharedInt64Atomics;
+      feature_struct_ptr.push_back(&atomic_int64);
     }
 
     /* Link all registered feature structs. */
@@ -2032,6 +2048,8 @@ GHOST_TSuccess GHOST_ContextVK::initializeDrawingContext()
     optional_device_extensions.append(VK_EXT_DESCRIPTOR_INDEXING_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SPIRV_1_4_EXTENSION_NAME);
     optional_device_extensions.append(VK_KHR_SHADER_FLOAT_CONTROLS_EXTENSION_NAME);
+    optional_device_extensions.append(VK_KHR_SHADER_ATOMIC_INT64_EXTENSION_NAME);
+    optional_device_extensions.append(VK_KHR_DRAW_INDIRECT_COUNT_EXTENSION_NAME);
 
     /* NVIDIA NGX / DLSS Ray Reconstruction optional device extensions. */
 #ifndef WITH_XR_OPENXR

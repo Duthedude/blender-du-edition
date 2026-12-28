@@ -95,6 +95,15 @@ class Batch {
                                    int count,
                                    intptr_t offset,
                                    intptr_t stride) = 0;
+  virtual void multi_draw_indirect_count(gpu::StorageBuf *indirect_buf,
+                                         intptr_t offset,
+                                         gpu::StorageBuf * /*count_buf*/,
+                                         intptr_t /*count_offset*/,
+                                         uint32_t max_draw_count,
+                                         intptr_t stride)
+  {
+    this->multi_draw_indirect(indirect_buf, int(max_draw_count), offset, stride);
+  }
 
   uint32_t vertex_count_get() const
   {
@@ -371,6 +380,13 @@ void GPU_batch_draw_indirect(gpu::Batch *batch, gpu::StorageBuf *indirect_buf, i
  */
 void GPU_batch_multi_draw_indirect(
     gpu::Batch *batch, gpu::StorageBuf *indirect_buf, int count, intptr_t offset, intptr_t stride);
+void GPU_batch_multi_draw_indirect_count(gpu::Batch *batch,
+                                         gpu::StorageBuf *indirect_buf,
+                                         intptr_t offset,
+                                         gpu::StorageBuf *count_buf,
+                                         intptr_t count_offset,
+                                         uint32_t max_draw_count,
+                                         intptr_t stride);
 
 /**
  * Return indirect draw call parameters for this #gpu::Batch.

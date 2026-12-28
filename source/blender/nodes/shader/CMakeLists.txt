@@ -104,6 +104,7 @@ set(SRC
   nodes/node_shader_tex_voronoi.cc
   nodes/node_shader_tex_wave.cc
   nodes/node_shader_tex_white_noise.cc
+  nodes/node_shader_triplanar.cc
   nodes/node_shader_uv_along_stroke.cc
   nodes/node_shader_uvmap.cc
   nodes/node_shader_value.cc

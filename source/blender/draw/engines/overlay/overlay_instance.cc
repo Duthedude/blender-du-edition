@@ -270,6 +270,7 @@ void Instance::ensure_unity_gizmo_texture()
       "force_field.png",
       "motion_blur_volume.png",
       "local_volumetric_fog.png",
+      "post_process_volume.png",
   };
 
   const std::optional<std::string> dir = BKE_appdir_folder_id(BLENDER_DATAFILES, "unity_gizmos");

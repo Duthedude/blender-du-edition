@@ -124,6 +124,8 @@ class ImageTextureNode : public ImageSlotTextureNode {
 
   ShaderNodeType shader_node_type() const override;
 
+  bool is_triplanar_source() const;
+
   /* Parameters. */
   NODE_SOCKET_API(ustring, filename)
   NODE_SOCKET_API(ustring, colorspace)
@@ -1820,6 +1822,43 @@ class RadialTilingNode : public ShaderNode {
   NODE_SOCKET_API(float3, vector)
   NODE_SOCKET_API(float, r_gon_sides)
   NODE_SOCKET_API(float, r_gon_roundness)
+};
+
+class TriplanarNode : public ShaderNode {
+ public:
+  SHADER_NODE_NO_CLONE_CLASS(TriplanarNode)
+  ShaderNode *clone(ShaderGraph *graph) const override;
+  bool has_spatial_varying() override
+  {
+    return true;
+  }
+  bool equals(const ShaderNode &other) override
+  {
+    const TriplanarNode &other_node = static_cast<const TriplanarNode &>(other);
+    return ShaderNode::equals(other) && height_handle == other_node.height_handle;
+  }
+
+  void update_height_image(const SVMCompiler &compiler);
+
+  ImageHandle height_handle;
+
+  NODE_SOCKET_API(int, space)
+  NODE_SOCKET_API(int, projection)
+  NODE_SOCKET_API(int, sample_mode)
+  NODE_SOCKET_API(int, normal_blend)
+  NODE_SOCKET_API(bool, anti_tile)
+  NODE_SOCKET_API(ustring, height_filename)
+
+  NODE_SOCKET_API(float3, position)
+  NODE_SOCKET_API(float3, normal)
+  NODE_SOCKET_API(float3, tiling)
+  NODE_SOCKET_API(float3, offset)
+  NODE_SOCKET_API(float3, rotation)
+  NODE_SOCKET_API(float, blend)
+  NODE_SOCKET_API(float, height)
+  NODE_SOCKET_API(float, height_contrast)
+  NODE_SOCKET_API(float, anti_tile_scale)
+  NODE_SOCKET_API(float, anti_tile_jitter)
 };
 
 class TangentNode : public ShaderNode {

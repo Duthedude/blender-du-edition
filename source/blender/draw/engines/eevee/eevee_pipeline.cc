@@ -20,6 +20,7 @@
 #include "DNA_scene_types.h"
 #include "GPU_capabilities.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_pipeline.hh"
 #include "eevee_shadow.hh"
@@ -68,11 +69,7 @@ static int resolve_active_rt_debug_mode(const Instance &inst)
   if (inst.scene == nullptr || inst.is_light_bake) {
     return 0;
   }
-  const Scene *orig_scene = DEG_get_original(inst.scene);
-  const Scene *src = orig_scene ? orig_scene : inst.scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
+  const IDProperty *pp = DRW_post_process_get_effective_group(inst.scene, false);
   if (pp == nullptr || pp->type != IDP_GROUP) {
     return 0;
   }
@@ -945,12 +942,26 @@ bool DeferredLayer::do_split_direct_indirect_radiance(const Instance &inst)
   return do_merge_direct_indirect_eval(inst) && do_modify_radiance(inst);
 }
 
+bool DeferredLayer::bypass_opaque_raytracing(const Instance &inst)
+{
+  if (!inst.raytracing.use_raytracing() || !inst.rtgi.enabled() || !inst.rtr.enabled()) {
+    return false;
+  }
+  return (inst.rtr.max_roughness() >= 0.50f) ||
+         (inst.rtr.max_roughness() >= inst.raytracing.trace_max_roughness());
+}
+
 void DeferredLayer::end_sync(bool is_first_pass,
                              bool is_last_pass,
                              bool next_layer_has_transmission)
 {
   prepass_.end_sync();
 
+  if (is_first_pass && inst_.vg.has_instances()) {
+    /* Ensure deferred GBuffer & lighting match all closures used by Virtual Geometry materials.
+     * Must run BEFORE decal promotion so 100%-VG scenes also get 2-closure GBuffer for decals! */
+    inst_.vg.accumulate_closures(closure_bits_, closure_count_);
+  }
   if (closure_count_ > 0 && !inst_.uniform_data.decal_projectors.is_empty()) {
     /* Ensure GBuffer, radiance buffers, raytracing, and lighting passes support up to 2 closures
      * (diffuse + reflection) so deferred decals can patch metallic, roughness, and normal. */
@@ -965,11 +976,15 @@ void DeferredLayer::end_sync(bool is_first_pass,
   const bool has_reflect_closure = (closure_bits_ & (CLOSURE_REFLECTION | CLOSURE_DIFFUSE));
   const bool has_transparent_shader_to_rgba = (closure_bits_ & CLOSURE_TRANSPARENCY) &&
                                               (closure_bits_ & CLOSURE_SHADER_TO_RGBA);
+  const bool is_main_opaque = inst_.pipelines.deferred.is_main_opaque_layer(this);
+  const bool bypass_opaque_rt = is_main_opaque && bypass_opaque_raytracing(inst_);
   use_raytracing_ = (has_transmit_closure || has_reflect_closure) &&
-                    inst_.raytracing.use_raytracing();
+                    inst_.raytracing.use_raytracing() && !bypass_opaque_rt;
+  const bool use_layer_lightprobe_eval = !use_raytracing_;
+  const bool use_layer_split_indirect = use_layer_lightprobe_eval && do_modify_radiance(inst_);
   /* Is the radiance split for the combined pass. Must match what the light evaluation writes:
    * either ray-tracing writes the indirect radiance, or the light-probe evaluation does. */
-  use_split_radiance_ = use_raytracing_ || do_split_direct_indirect_radiance(inst_);
+  use_split_radiance_ = use_raytracing_ || use_layer_split_indirect;
 
   /* The first pass will never have any surfaces behind it. Nothing is refracted except the
    * environment. So in this case, disable tracing and fallback to probe. */
@@ -1164,8 +1179,14 @@ void DeferredLayer::end_sync(bool is_first_pass,
       PassSimple &pass = eval_light_ps_;
       pass.init();
 
+      const bool is_main_opq_eval = inst_.pipelines.deferred.is_main_opaque_layer(this);
+      const bool use_rtdi_eval = is_main_opq_eval && inst_.rtdi.enabled();
+      const bool rtdi_overrides_sss_only =
+          use_rtdi_eval && ((closure_bits_ & (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT)) == 0) &&
+          (rbuf_data.shadow_id == -1);
+
       /* TODO(fclem): Could also skip if no material uses thickness from shadow. */
-      if (closure_bits_ & CLOSURE_TRANSMISSION) {
+      if ((closure_bits_ & CLOSURE_TRANSMISSION) && !rtdi_overrides_sss_only) {
         PassSimple::Sub &sub = pass.sub("Eval.ThicknessFromShadow");
         sub.shader_set(inst_.shaders.static_shader_get(DEFERRED_THICKNESS_AMEND));
         sub.bind_resources(inst_.lights);
@@ -1186,8 +1207,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
       }
       {
         const bool use_transmission = (closure_bits_ & CLOSURE_TRANSMISSION) != 0;
-        const bool use_split_indirect = do_split_direct_indirect_radiance(inst_);
-        const bool use_lightprobe_eval = do_merge_direct_indirect_eval(inst_);
+        const bool use_lightprobe_eval = !use_raytracing_;
+        const bool use_split_indirect = use_lightprobe_eval && do_modify_radiance(inst_);
         PassSimple::Sub &sub = pass.sub("Eval.Light");
         /* Use depth test to reject background pixels which have not been stencil cleared. */
         /* WORKAROUND: Avoid rasterizer discard by enabling stencil write, but the shaders actually
@@ -1197,8 +1218,6 @@ void DeferredLayer::end_sync(bool is_first_pass,
         sub.bind_image(RBUFS_COLOR_SLOT, &inst_.render_buffers.rp_color_tx);
         sub.bind_image(RBUFS_VALUE_SLOT, &inst_.render_buffers.rp_value_tx);
         const ShadowSceneData &shadow_scene = inst_.shadows.get_data();
-        const bool is_main_opq_eval = inst_.pipelines.deferred.is_main_opaque_layer(this);
-        const bool use_rtdi_eval = is_main_opq_eval && inst_.rtdi.enabled();
         const bool use_rts_layer = is_main_opq_eval && inst_.rt_shadows.enabled() &&
                                    !inst_.rtdi.enabled();
         const int rts_affect_mask = use_rts_layer ? inst_.rt_shadows.affect_mask() : 0;
@@ -1211,7 +1230,8 @@ void DeferredLayer::end_sync(bool is_first_pass,
               sub.specialize_constant(
                   sh,
                   "use_rtdi_override",
-                  use_rtdi_eval && !use_transmission && (rbuf_data.shadow_id == -1));
+                  use_rtdi_eval && (!use_transmission || rtdi_overrides_sss_only) &&
+                      (rbuf_data.shadow_id == -1));
               sub.specialize_constant(sh, "shadow_ray_count", &shadow_scene.ray_count);
               sub.specialize_constant(sh, "shadow_ray_step_count", &shadow_scene.step_count);
               sub.specialize_constant(sh, "rts_affect_mask", rts_affect_mask);
@@ -1242,6 +1262,16 @@ void DeferredLayer::end_sync(bool is_first_pass,
           else {
             sub.bind_texture("rt_shadow_tx", inst_.rt_shadows.dummy_white_tx());
           }
+          sub.bind_texture("vg_lod_err_tx",
+                           (is_main_opq_eval && inst_.vg.has_instances()) ?
+                               inst_.vg.lod_err_tx() :
+                               inst_.vg.dummy_zero_tx());
+          sub.bind_ubo("ve", &inst_.visual_env.ubo_data());
+          sub.bind_texture("cloud_shadow_tx",
+                           inst_.visual_env.cloud_shadow_tx(),
+                           GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR,
+                                           GPU_SAMPLER_EXTEND_MODE_EXTEND,
+                                           GPU_SAMPLER_EXTEND_MODE_EXTEND});
           sub.bind_ssbo("rts_primary_light_buf", &inst_.rt_shadows.primary_light_buf());
           uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
                                  uint8_t(StencilBits::CLOSURE_COUNT_1) |
@@ -1426,17 +1456,40 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.manager->submit(clear_aovs_ps_);
   }
 
+  const bool is_main_opaque_vg = inst_.pipelines.deferred.is_main_opaque_layer(this);
+  if (is_main_opaque_vg && inst_.vg.has_instances()) {
+    inst_.vg.render_prepass(render_view, extent, rb.depth_tx, prepass_fb);
+    inst_.hiz_buffer.set_dirty();
+  }
+
   inst_.hiz_buffer.swap_layer();
   /* Update for lighting pass or AO node. */
   inst_.hiz_buffer.update();
 
   inst_.volume_probes.set_view(render_view);
   inst_.sphere_probes.set_view(render_view);
-  inst_.shadows.render(render_view, extent);
-  inst_.tdr_split_point();
+  const bool is_main_opaque = inst_.pipelines.deferred.is_main_opaque_layer(this);
+  /* When hardware RTDI supersedes 100% of direct lighting & shadows on the main opaque layer
+   * (diffuse, SSS, and single GGX reflection — no refraction/translucent/ClearCoat, no shadow
+   * render pass, no volumetric fog or shadow edge capture), skip rasterizing VSM shadow maps.
+   * Note: CLOSURE_TRANSMISSION includes CLOSURE_SSS, and CLOSURE_TRANSPARENCY is deferred
+   * alpha-clip/hash only, so test refraction/translucent/clearcoat explicitly. */
+  const bool skip_vsm_under_rtdi =
+      is_main_opaque && inst_.rtdi.enabled() && (inst_.render_buffers.data.shadow_id == -1) &&
+      (closure_bits_ & (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT | CLOSURE_CLEARCOAT)) == 0 &&
+      !inst_.visual_env.vol_fog_enabled() && !inst_.perf_volumetric.enabled() &&
+      !inst_.edge_detection.needs_ao_shadow() && (inst_.debug_mode == eDebugMode::DEBUG_NONE);
+  if (!skip_vsm_under_rtdi) {
+    inst_.shadows.render(render_view, extent);
+    inst_.tdr_split_point();
+  }
 
   inst_.gbuffer.bind(gbuffer_fb);
   inst_.manager->submit(gbuffer_ps_, render_view);
+
+  if (is_main_opaque_vg && inst_.vg.has_instances()) {
+    inst_.vg.render_gbuffer(render_view, gbuffer_fb);
+  }
 
   if (!decal_ps_.is_empty()) {
     GPU_framebuffer_bind(decal_depth_fb);
@@ -1448,7 +1501,6 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.manager->submit(stencil_classify_ps_, render_view);
   }
 
-  const bool is_main_opaque = inst_.pipelines.deferred.is_main_opaque_layer(this);
   const bool any_rt_active = is_main_opaque &&
                              (inst_.rtao.enabled() || inst_.rt_shadows.enabled() ||
                               inst_.rtdi.enabled() || inst_.rtr.enabled() || inst_.ssr.enabled() ||

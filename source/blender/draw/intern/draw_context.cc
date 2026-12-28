@@ -1846,6 +1846,14 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   Depsgraph *depsgraph = draw_ctx.depsgraph;
   View3D *v3d = draw_ctx.v3d;
 
+  /* Evaluate Local/Global Post-Processing Volumes for the active viewport camera before engine
+   * sync & draw so EEVEE, Cycles, and post-processing all observe identical blended settings. */
+  if (draw_ctx.rv3d != nullptr) {
+    const float3 cam_pos = float4x4(draw_ctx.rv3d->viewinv).location();
+    DRW_post_process_begin_view(
+        depsgraph, draw_ctx.scene, &cam_pos.x, draw_ctx.is_playback());
+  }
+
   /* Check if scene needs to perform the populate loop */
   const bool internal_engine = (engine_type->flag & RE_INTERNAL) != 0;
   const bool draw_type_render = v3d->shading.type == OB_RENDER;
@@ -1880,6 +1888,7 @@ static void drw_draw_render_loop_3d(DRWContext &draw_ctx, RenderEngineType *engi
   drw_callbacks_pre_scene(draw_ctx);
   draw_ctx.engines_draw_scene();
   drw_callbacks_post_scene(draw_ctx);
+  DRW_post_process_end_view();
 
   if (WM_draw_region_get_bound_viewport(draw_ctx.region)) {
     /* Don't unbind the frame-buffer yet in this case and let

@@ -77,7 +77,7 @@ Built-in **Post-Processing** tab with an override stack:
 - **HDRP Lit Material UI** — compact Unity HDRP-style material inspector (texture slots with auto-created nodes, Smoothness/Roughness, Normal α, Emission, Advanced) while remaining fully editable in the **Shader Editor**.
 - **Borderless Fullscreen** — 0px borderless fullscreen viewport with GMod-style camera controls (`WASD/QE`, FoV, Roll) and position/rotation/FoV transfer to cameras.
 - **`Properties → Add-ons` tab** — consolidated 3D View Sidebar add-on panels inside Properties:
-  - deduplication (normalized category keys, collapsing duplicate single-panel headers, readable fallback labels for repeated sibling headers such as `HumGen`);
+  - deduplication (normalized category keys, collapsing duplicate single-panel headers, readable fallback labels for repeated sibling headers from third-party add-ons);
   - custom user categories (create, rename, delete, move add-on categories, persisted in `du_addons_menu.json`);
   - case-insensitive `A-Z / Z-A` sorting.
 - Quality-of-life tweaks: `Ctrl+Shift+G` (create collection & move selection), avoiding redundant `.001` suffixes on duplicates, not expanding the armature tree when selecting a skinned mesh.
@@ -103,6 +103,19 @@ The **`tools/du_core.py`** utility drives a fast iteration loop:
 - `deploy` — deploy runtime binaries (including NTFS hot-swap when `blender.exe` is running, surfacing an *Update Ready: Restart* button).
 - `all` — full pipeline: sync, build, smoke test, and deploy.
 - **`Ctrl+Alt+R`** — live hot-reload for core shaders (`shaders_override/`), Custom Passes, and UI without restarting Blender.
+
+---
+
+## Latest Update (`v5.3.1-du-edition-r2`)
+
+- **Native `ShaderNodeTriplanar`** — HDRP-style Triplanar / Planar projection node in **EEVEE**, **Cycles CPU**, **Cycles GPU (CUDA + OptiX)**, and hardware RT, with RNM normals, Height Blend, 1-Tap stochastic mode, and Anti-Tiling.
+- **Volumetric Clouds & Custom Cloud Layers** — upgraded procedural volumetric clouds with anti-tiling controls and up to 8 custom layers, compatible with EEVEE and Cycles.
+- **Local Post-Processing Volumes** — spatial override volumes blending cleanly with global Post-Processing settings in both viewport and camera.
+- **Virtual Geometry (`VG`) — *Preview / Unfinished*** — early experimental cluster DAG / visibility-buffer pipeline (`meshoptimizer` integration). **Not production-ready yet**: expect missing features, edge cases, and visual/material mismatches while work continues.
+- **EEVEE & TDR Rendering Fixes** — faster F12 / viewport rendering and improved TDR pacing.
+- **Sharpening Tools Overhaul** — rewritten in exposure-invariant `Log2-EV` space with half-res separable Gaussian LCE, pixel-anchored 4K CAS, RCAS anti-ringing, and noise coring.
+- **Unity-Style UX & Multi-Object Editing** — drag-toggle Outliner visibility icons, hierarchy drag-reparenting without transform jump, unified multi-select editing, horizontal Chromatic Aberration mode, and `Alt`/RMB fly navigation refinements.
+- **Fixes** — fixed Preferences tabs stuck on *Interface* (rebuilt stale `UserDef` DNA objects), fixed black `Triplanar` shaders on Cycles CUDA/OptiX (recompiled all 13 GPU kernels), fixed Color Picker RMB reverting the selected color, and fixed `tbbmalloc` crash when linking fresh `Triplanar` nodes.
 
 ---
 

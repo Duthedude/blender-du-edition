@@ -48,6 +48,7 @@
 #include "BKE_animsys.hh" /* <------ should this be here?, needed for sequencer update */
 #include "BKE_callbacks.hh"
 #include "BKE_camera.h"
+#include "BKE_collection.hh"
 #include "BKE_colortools.hh"
 #include "BKE_compositor.hh"
 #include "BKE_global.hh"
@@ -1569,30 +1570,6 @@ static void do_render_post_processing(Render *re)
   apply_cycles_f12_visual_env_fog(re);
   BLI_rw_mutex_unlock(&re->resultmutex);
 
-  const bool is_cycles_like = re->pipeline_scene_eval != nullptr &&
-                              !STREQ(re->r.engine, RE_engine_id_BLENDER_EEVEE);
-  const bool need_pp = DRW_post_process_is_enabled(re->pipeline_scene_eval, true);
-  const bool need_cyc_aux = is_cycles_like &&
-                            DRW_du_needs_cycles_aux_buffers(re->pipeline_scene_eval, true);
-  if (!need_pp && !need_cyc_aux) {
-    return;
-  }
-
-  GHOST_IContext *re_system_gpu_context = RE_system_gpu_context_get(re);
-  const bool use_drw_context = BLI_thread_is_main() || (re_system_gpu_context == nullptr);
-  if (use_drw_context) {
-    DRW_gpu_context_enable();
-    if (!DRW_gpu_context_is_enabled()) {
-      return;
-    }
-  }
-  else {
-    WM_system_gpu_context_activate(re_system_gpu_context);
-    void *re_blender_gpu_context = RE_blender_gpu_context_ensure(re);
-    GPU_render_begin();
-    GPU_context_active_set(static_cast<GPUContext *>(re_blender_gpu_context));
-  }
-
   float4x4 cam_viewinv = float4x4::identity();
   if (Object *cam_ob = RE_GetCamera(re)) {
     Object *cam_eval = re->pipeline_depsgraph ?
@@ -1605,6 +1582,65 @@ static void do_render_post_processing(Render *re)
     cam_viewinv.x_axis() = x;
     cam_viewinv.y_axis() = y;
     cam_viewinv.z_axis() = z;
+  }
+
+  Depsgraph *ppv_deg = nullptr;
+  if (re->main != nullptr && re->scene != nullptr) {
+    bool has_pp_vol = false;
+    FOREACH_SCENE_OBJECT_BEGIN (re->scene, ob) {
+      if (ob->type == OB_EMPTY && ob->empty_drawtype == OB_EMPTY_POST_PROCESS &&
+          (ob->visibility_flag & OB_HIDE_RENDER) == 0)
+      {
+        has_pp_vol = true;
+        break;
+      }
+    }
+    FOREACH_SCENE_OBJECT_END;
+    if (has_pp_vol) {
+      ViewLayer *vl = BKE_view_layer_default_render(re->scene);
+      if (vl != nullptr) {
+        ppv_deg = DEG_graph_new(re->main, re->scene, vl, DAG_EVAL_RENDER);
+        DEG_graph_build_from_view_layer(ppv_deg);
+        DEG_evaluate_on_framechange(ppv_deg, BKE_scene_frame_get(re->scene));
+      }
+    }
+  }
+  auto cleanup_ppv = [&]() {
+    DRW_post_process_end_view();
+    if (ppv_deg != nullptr) {
+      DEG_graph_free(ppv_deg);
+      ppv_deg = nullptr;
+    }
+  };
+
+  const float3 pp_cam_pos = cam_viewinv.location();
+  DRW_post_process_begin_view(
+      ppv_deg ? ppv_deg : re->pipeline_depsgraph, re->pipeline_scene_eval, &pp_cam_pos.x, true);
+
+  const bool is_cycles_like = re->pipeline_scene_eval != nullptr &&
+                              !STREQ(re->r.engine, RE_engine_id_BLENDER_EEVEE);
+  const bool need_pp = DRW_post_process_is_enabled(re->pipeline_scene_eval, true);
+  const bool need_cyc_aux = is_cycles_like &&
+                            DRW_du_needs_cycles_aux_buffers(re->pipeline_scene_eval, true);
+  if (!need_pp && !need_cyc_aux) {
+    cleanup_ppv();
+    return;
+  }
+
+  GHOST_IContext *re_system_gpu_context = RE_system_gpu_context_get(re);
+  const bool use_drw_context = BLI_thread_is_main() || (re_system_gpu_context == nullptr);
+  if (use_drw_context) {
+    DRW_gpu_context_enable();
+    if (!DRW_gpu_context_is_enabled()) {
+      cleanup_ppv();
+      return;
+    }
+  }
+  else {
+    WM_system_gpu_context_activate(re_system_gpu_context);
+    void *re_blender_gpu_context = RE_blender_gpu_context_ensure(re);
+    GPU_render_begin();
+    GPU_context_active_set(static_cast<GPUContext *>(re_blender_gpu_context));
   }
 
   BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
@@ -1739,6 +1775,7 @@ static void do_render_post_processing(Render *re)
   }
 
   BLI_rw_mutex_unlock(&re->resultmutex);
+  cleanup_ppv();
 
   if (use_drw_context) {
     DRW_gpu_context_disable();

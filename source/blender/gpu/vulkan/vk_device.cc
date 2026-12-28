@@ -294,19 +294,23 @@ void VKDevice::init_dummy_buffer()
   dummy_buffer.update_immediately(static_cast<void *>(data));
 }
 
-uint32_t VKDevice::glsl_patch_version_get(bool use_ray_query, bool use_bindless) const
+uint32_t VKDevice::glsl_patch_version_get(bool use_ray_query,
+                                          bool use_bindless,
+                                          bool use_int64_atomics) const
 {
-  const bool requires_460 = use_ray_query || use_bindless;
+  const bool requires_460 = use_ray_query || use_bindless || use_int64_atomics;
   return requires_460 ? 460u : 450u;
 }
 
 shader::GeneratedSource VKDevice::extensions_define(StringRefNull stage_define,
                                                     bool use_ray_query,
-                                                    bool use_bindless) const
+                                                    bool use_bindless,
+                                                    bool use_int64_atomics) const
 {
   std::stringstream ss;
 
-  ss << "#version " << glsl_patch_version_get(use_ray_query, use_bindless) << "\n";
+  ss << "#version " << glsl_patch_version_get(use_ray_query, use_bindless, use_int64_atomics)
+     << "\n";
   ss << "#define GPU_ARB_clip_control\n";
   ss << "#define GPU_ARB_derivative_control\n";
 
@@ -339,10 +343,19 @@ shader::GeneratedSource VKDevice::extensions_define(StringRefNull stage_define,
       ss << "vec4 du_bindless_sample(int idx, vec2 uv, float lod) {\n";
       ss << "  return (idx >= 0) ? textureLod(du_bindless_tx[nonuniformEXT(idx)], uv, lod) : vec4(1.0);\n";
       ss << "}\n";
+      ss << "vec4 du_bindless_sample_grad(int idx, vec2 uv, vec2 ddx, vec2 ddy) {\n";
+      ss << "  return (idx >= 0) ? textureGrad(du_bindless_tx[nonuniformEXT(idx)], uv, ddx, ddy) : vec4(1.0);\n";
+      ss << "}\n";
     }
     else {
       ss << "vec4 du_bindless_sample(int idx, vec2 uv, float lod) { return vec4(1.0); }\n";
+      ss << "vec4 du_bindless_sample_grad(int idx, vec2 uv, vec2 ddx, vec2 ddy) { return vec4(1.0); }\n";
     }
+  }
+  if (use_int64_atomics && extensions_.shader_int64_atomics) {
+    ss << "#extension GL_EXT_shader_explicit_arithmetic_types_int64 : enable\n";
+    ss << "#extension GL_EXT_shader_atomic_int64 : enable\n";
+    ss << "#define GPU_EXT_INT64_ATOMICS\n";
   }
   if (!extensions_.provoking_vertex) {
     ss << "#define GPU_PROVOKING_VERTEX_LAST\n";
@@ -352,10 +365,12 @@ shader::GeneratedSource VKDevice::extensions_define(StringRefNull stage_define,
   return shader::GeneratedSource{"gpu_shader_glsl_extension.glsl", {}, ss.str()};
 }
 
-std::string VKDevice::glsl_vertex_patch_get(bool use_ray_query) const
+std::string VKDevice::glsl_vertex_patch_get(bool use_ray_query,
+                                            bool use_bindless,
+                                            bool use_int64_atomics) const
 {
-  shader::GeneratedSourceList sources{
-      extensions_define("#define GPU_VERTEX_SHADER\n", use_ray_query)};
+  shader::GeneratedSourceList sources{extensions_define(
+      "#define GPU_VERTEX_SHADER\n", use_ray_query, use_bindless, use_int64_atomics)};
   return fmt::to_string(fmt::join(
       gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
 }
@@ -367,18 +382,22 @@ std::string VKDevice::glsl_geometry_patch_get() const
       gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
 }
 
-std::string VKDevice::glsl_fragment_patch_get(bool use_ray_query, bool use_bindless) const
+std::string VKDevice::glsl_fragment_patch_get(bool use_ray_query,
+                                              bool use_bindless,
+                                              bool use_int64_atomics) const
 {
-  shader::GeneratedSourceList sources{
-      extensions_define("#define GPU_FRAGMENT_SHADER\n", use_ray_query, use_bindless)};
+  shader::GeneratedSourceList sources{extensions_define(
+      "#define GPU_FRAGMENT_SHADER\n", use_ray_query, use_bindless, use_int64_atomics)};
   return fmt::to_string(fmt::join(
       gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
 }
 
-std::string VKDevice::glsl_compute_patch_get(bool use_ray_query) const
+std::string VKDevice::glsl_compute_patch_get(bool use_ray_query,
+                                             bool use_bindless,
+                                             bool use_int64_atomics) const
 {
-  shader::GeneratedSourceList sources{
-      extensions_define("#define GPU_COMPUTE_SHADER\n", use_ray_query)};
+  shader::GeneratedSourceList sources{extensions_define(
+      "#define GPU_COMPUTE_SHADER\n", use_ray_query, use_bindless, use_int64_atomics)};
   return fmt::to_string(fmt::join(
       gpu_shader_dependency_get_resolved_source("gpu_shader_compat_glsl.glsl", sources), ""));
 }

@@ -75,6 +75,8 @@ class Params:
         "v3d_alt_mmb_drag_action",
         # Changes some transformers modal key-map items to avoid conflicts with navigation operations.
         "use_alt_navigation",
+        # Unity-style Q/W/E/R gizmo tools and hold-RMB WASD fly camera.
+        "use_unity_navigation",
         # File selector actions on single click.
         "use_file_single_click",
 
@@ -124,6 +126,7 @@ class Params:
             use_pie_click_drag=False,
             use_alt_navigation=True,
             use_file_single_click=False,
+            use_unity_navigation=True,
             v3d_tilde_action='VIEW',
             v3d_alt_mmb_drag_action='RELATIVE',
     ):
@@ -166,6 +169,9 @@ class Params:
 
             if self.legacy:
                 self.context_menu_event = {"type": 'W', "value": 'PRESS'}
+            elif use_unity_navigation:
+                # Quick RMB click opens context menu; RMB click-drag activates Unity WASD fly navigation.
+                self.context_menu_event = {"type": 'RIGHTMOUSE', "value": 'CLICK'}
             else:
                 self.context_menu_event = {"type": 'RIGHTMOUSE', "value": 'PRESS'}
 
@@ -198,6 +204,7 @@ class Params:
         self.use_pie_click_drag = use_pie_click_drag
 
         self.use_alt_navigation = use_alt_navigation
+        self.use_unity_navigation = use_unity_navigation
 
         self.use_file_single_click = use_file_single_click
 
@@ -379,19 +386,35 @@ def _template_items_transform_actions(
         use_tosphere=False,
         use_shear=False,
 ):
-    items = [
-        op_tool_optional(
-            ("transform.translate", {"type": 'G', "value": 'PRESS'}, None),
-            (op_tool_cycle, "builtin.move"), params),
-        op_tool_optional(
-            ("transform.rotate", {"type": 'R', "value": 'PRESS'}, None),
-            (op_tool_cycle, "builtin.rotate"), params),
-        op_tool_optional(
-            ("transform.resize", {"type": 'S', "value": 'PRESS'}, None),
-            (op_tool_cycle, "builtin.scale"), params),
+    if params.use_unity_navigation:
+        items = [
+            op_tool_cycle("builtin.select_box", {"type": 'Q', "value": 'PRESS'}),
+            op_tool_cycle("builtin.move", {"type": 'W', "value": 'PRESS'}),
+            op_tool_cycle("builtin.rotate", {"type": 'E', "value": 'PRESS'}),
+            op_tool_cycle("builtin.scale", {"type": 'R', "value": 'PRESS'}),
+            op_tool_optional(
+                ("transform.translate", {"type": 'G', "value": 'PRESS'}, None),
+                (op_tool_cycle, "builtin.move"), params),
+            op_tool_optional(
+                ("transform.resize", {"type": 'S', "value": 'PRESS'}, None),
+                (op_tool_cycle, "builtin.scale"), params),
 
-        ("transform.translate", {"type": params.select_mouse, "value": 'CLICK_DRAG'}, None),
-    ]
+            ("transform.translate", {"type": params.select_mouse, "value": 'CLICK_DRAG'}, None),
+        ]
+    else:
+        items = [
+            op_tool_optional(
+                ("transform.translate", {"type": 'G', "value": 'PRESS'}, None),
+                (op_tool_cycle, "builtin.move"), params),
+            op_tool_optional(
+                ("transform.rotate", {"type": 'R', "value": 'PRESS'}, None),
+                (op_tool_cycle, "builtin.rotate"), params),
+            op_tool_optional(
+                ("transform.resize", {"type": 'S', "value": 'PRESS'}, None),
+                (op_tool_cycle, "builtin.scale"), params),
+
+            ("transform.translate", {"type": params.select_mouse, "value": 'CLICK_DRAG'}, None),
+        ]
 
     if use_bend:
         items.append(
@@ -731,6 +754,10 @@ def km_window(params):
 
         # Quick menu and toolbar
         op_menu("SCREEN_MT_user_menu", {"type": 'Q', "value": 'PRESS'}),
+        *(
+            (op_menu("SCREEN_MT_user_menu", {"type": 'Q', "value": 'PRESS', "shift": True}),)
+            if params.use_unity_navigation else ()
+        ),
 
         # Fast editor switching
         *(
@@ -1421,6 +1448,8 @@ def km_outliner(params):
         ("outliner.show_hierarchy", {"type": 'HOME', "value": 'PRESS'}, None),
         ("outliner.show_active", {"type": 'PERIOD', "value": 'PRESS'}, None),
         ("outliner.show_active", {"type": 'NUMPAD_PERIOD', "value": 'PRESS'}, None),
+        ("outliner.show_active", {"type": 'F', "value": 'PRESS'},
+         {"properties": [("frame_view3d", True)]}),
         ("outliner.show_active", {"type": 'BUTTON4MOUSE', "value": 'PRESS'}, None),
         ("outliner.scroll_page", {"type": 'PAGE_DOWN', "value": 'PRESS', "repeat": True},
          {"properties": [("up", False)]}),
@@ -1435,7 +1464,8 @@ def km_outliner(params):
         ("outliner.keyingset_remove_selected", {"type": 'K', "value": 'PRESS', "alt": True}, None),
         ("anim.keyframe_insert", {"type": 'I', "value": 'PRESS'}, None),
         ("anim.keyframe_delete", {"type": 'I', "value": 'PRESS', "alt": True}, None),
-        ("outliner.drivers_add_selected", {"type": 'D', "value": 'PRESS', "ctrl": True}, None),
+        ("outliner.duplicate_hierarchy", {"type": 'D', "value": 'PRESS', "ctrl": True}, None),
+        ("outliner.drivers_add_selected", {"type": 'D', "value": 'PRESS', "ctrl": True, "shift": True}, None),
         ("outliner.drivers_delete_selected", {"type": 'D', "value": 'PRESS', "ctrl": True, "alt": True}, None),
         ("outliner.collection_new", {"type": 'C', "value": 'PRESS'}, {"properties": [("rename", False)]}),
         ("object.group_selected_to_new_collection",
@@ -1689,6 +1719,7 @@ def km_view3d(params):
         ("view3d.view_selected", {"type": 'NUMPAD_PERIOD', "value": 'PRESS', "ctrl": True},
          {"properties": [("use_all_regions", True)]}),
         ("view3d.view_selected", {"type": 'NUMPAD_PERIOD', "value": 'PRESS'}, None),
+        ("view3d.view_selected", {"type": 'F', "value": 'PRESS'}, None),
         ("view3d.view_selected", {"type": 'BUTTON4MOUSE', "value": 'PRESS'}, None),
         ("view3d.smoothview", {"type": 'TIMER1', "value": 'ANY', "any": True}, None),
         ("view3d.zoom", {"type": 'TRACKPADZOOM', "value": 'ANY'}, None),
@@ -1973,7 +2004,16 @@ def km_view3d(params):
              ]}),
         ])
 
-    if params.select_mouse == 'LEFTMOUSE' and not params.legacy:
+    if params.use_unity_navigation:
+        items.extend([
+            ("view3d.walk", {"type": 'RIGHTMOUSE', "value": 'CLICK_DRAG'},
+             {"properties": [("hold_rmb", True)]}),
+            op_tool_cycle("builtin.select_box", {"type": 'Q', "value": 'PRESS'}),
+            op_tool_cycle("builtin.move", {"type": 'W', "value": 'PRESS'}),
+            op_tool_cycle("builtin.rotate", {"type": 'E', "value": 'PRESS'}),
+            op_tool_cycle("builtin.scale", {"type": 'R', "value": 'PRESS'}),
+        ])
+    elif params.select_mouse == 'LEFTMOUSE' and not params.legacy:
         # Quick switch to select tool, since left select can't easily
         # select with any tool active.
         items.extend([
@@ -4633,6 +4673,8 @@ def km_object_mode(params):
         op_menu("VIEW3D_MT_add", {"type": 'A', "value": 'PRESS', "shift": True}),
         op_menu("VIEW3D_MT_object_apply", {"type": 'A', "value": 'PRESS', "ctrl": True}),
         op_menu("VIEW3D_MT_make_links", {"type": 'L', "value": 'PRESS', "ctrl": True}),
+        ("object.duplicate", {"type": 'D', "value": 'PRESS', "ctrl": True},
+         {"properties": [("linked", False)]}),
         ("object.duplicate_move", {"type": 'D', "value": 'PRESS', "shift": True}, None),
         ("object.duplicate_move_linked", {"type": 'D', "value": 'PRESS', "alt": True}, None),
         ("object.join", {"type": 'J', "value": 'PRESS', "ctrl": True}, None),
@@ -6713,7 +6755,8 @@ def km_view3d_walk_modal(_params):
         ("INCREASE_JUMP", {"type": 'PERIOD', "value": 'PRESS', "any": True}, None),
         ("DECREASE_JUMP", {"type": 'COMMA', "value": 'PRESS', "any": True}, None),
         ("TELEPORT", {"type": 'SPACE', "value": 'PRESS', "any": True}, None),
-        ("TELEPORT", {"type": 'MIDDLEMOUSE', "value": 'ANY', "any": True}, None),
+        ("PAN_ENABLE", {"type": 'MIDDLEMOUSE', "value": 'PRESS', "any": True}, None),
+        ("PAN_DISABLE", {"type": 'MIDDLEMOUSE', "value": 'RELEASE', "any": True}, None),
         ("FAST_ENABLE", {"type": 'LEFT_SHIFT', "value": 'PRESS', "any": True}, None),
         ("FAST_DISABLE", {"type": 'LEFT_SHIFT', "value": 'RELEASE', "any": True}, None),
         ("FAST_ENABLE", {"type": 'RIGHT_SHIFT', "value": 'PRESS', "any": True}, None),

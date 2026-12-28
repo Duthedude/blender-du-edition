@@ -533,6 +533,171 @@ void BUTTONS_OT_directory_browse(wmOperatorType *ot)
                                  FILE_SORT_DEFAULT);
 }
 
+/* -------------------------------------------------------------------- */
+/** \name View3D Add-ons Tab Category & Sort Operators
+ * \{ */
+
+static void addons_tab_redraw(bContext *C)
+{
+  WM_event_add_notifier(C, NC_SPACE | ND_SPACE_PROPERTIES, nullptr);
+  if (ARegion *region = CTX_wm_region(C)) {
+    ED_region_tag_redraw(region);
+  }
+}
+
+static wmOperatorStatus addons_sort_cycle_exec(bContext *C, wmOperator * /*op*/)
+{
+  ED_view3d_addons_sort_cycle();
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+void BUTTONS_OT_addons_sort_cycle(wmOperatorType *ot)
+{
+  ot->name = "Sort Add-ons by Name";
+  ot->description = "Toggle sorting add-on categories and panels alphabetically (A-Z / Z-A)";
+  ot->idname = "BUTTONS_OT_addons_sort_cycle";
+  ot->exec = addons_sort_cycle_exec;
+  ot->flag = OPTYPE_INTERNAL;
+}
+
+static wmOperatorStatus addons_manage_toggle_exec(bContext *C, wmOperator * /*op*/)
+{
+  ED_view3d_addons_manage_toggle();
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+void BUTTONS_OT_addons_manage_toggle(wmOperatorType *ot)
+{
+  ot->name = "Manage Add-on Categories";
+  ot->description = "Show or hide custom category management and add-on assignment controls";
+  ot->idname = "BUTTONS_OT_addons_manage_toggle";
+  ot->exec = addons_manage_toggle_exec;
+  ot->flag = OPTYPE_INTERNAL;
+}
+
+static wmOperatorStatus addons_category_add_exec(bContext *C, wmOperator *op)
+{
+  char name[128] = "";
+  RNA_string_get(op->ptr, "name", name);
+  if (!ED_view3d_addons_category_add(name)) {
+    BKE_report(op->reports, RPT_WARNING, "Category name is empty or already exists");
+    return OPERATOR_CANCELLED;
+  }
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus addons_category_add_invoke(bContext *C,
+                                                   wmOperator *op,
+                                                   const wmEvent * /*event*/)
+{
+  return WM_operator_props_dialog_popup(C, op, 260, "New Add-on Category", "Create");
+}
+
+void BUTTONS_OT_addons_category_add(wmOperatorType *ot)
+{
+  ot->name = "New Category";
+  ot->description = "Create a new custom category in the Add-ons tab";
+  ot->idname = "BUTTONS_OT_addons_category_add";
+  ot->invoke = addons_category_add_invoke;
+  ot->exec = addons_category_add_exec;
+  ot->flag = OPTYPE_INTERNAL;
+
+  RNA_def_string(ot->srna, "name", nullptr, 128, "Name", "Name for the new category");
+}
+
+static wmOperatorStatus addons_category_rename_exec(bContext *C, wmOperator *op)
+{
+  char old_name[128] = "";
+  char new_name[128] = "";
+  RNA_string_get(op->ptr, "old_name", old_name);
+  RNA_string_get(op->ptr, "new_name", new_name);
+  if (!ED_view3d_addons_category_rename(old_name, new_name)) {
+    BKE_report(op->reports, RPT_WARNING, "Cannot rename category (empty or duplicate name)");
+    return OPERATOR_CANCELLED;
+  }
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+static wmOperatorStatus addons_category_rename_invoke(bContext *C,
+                                                      wmOperator *op,
+                                                      const wmEvent * /*event*/)
+{
+  if (!RNA_struct_property_is_set(op->ptr, "new_name")) {
+    char old_name[128] = "";
+    RNA_string_get(op->ptr, "old_name", old_name);
+    RNA_string_set(op->ptr, "new_name", old_name);
+  }
+  return WM_operator_props_dialog_popup(C, op, 260, "Rename Add-on Category", "Rename");
+}
+
+void BUTTONS_OT_addons_category_rename(wmOperatorType *ot)
+{
+  ot->name = "Rename Category";
+  ot->description = "Rename a custom add-on category";
+  ot->idname = "BUTTONS_OT_addons_category_rename";
+  ot->invoke = addons_category_rename_invoke;
+  ot->exec = addons_category_rename_exec;
+  ot->flag = OPTYPE_INTERNAL;
+
+  PropertyRNA *prop = RNA_def_string(ot->srna, "old_name", nullptr, 128, "Old Name", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+  RNA_def_string(ot->srna, "new_name", nullptr, 128, "Name", "New category name");
+}
+
+static wmOperatorStatus addons_category_delete_exec(bContext *C, wmOperator *op)
+{
+  char name[128] = "";
+  RNA_string_get(op->ptr, "name", name);
+  if (!ED_view3d_addons_category_delete(name)) {
+    return OPERATOR_CANCELLED;
+  }
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+void BUTTONS_OT_addons_category_delete(wmOperatorType *ot)
+{
+  ot->name = "Delete Category";
+  ot->description = "Delete a custom category and return its add-ons to their default categories";
+  ot->idname = "BUTTONS_OT_addons_category_delete";
+  ot->exec = addons_category_delete_exec;
+  ot->flag = OPTYPE_INTERNAL;
+
+  PropertyRNA *prop = RNA_def_string(ot->srna, "name", nullptr, 128, "Name", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+}
+
+static wmOperatorStatus addons_category_assign_exec(bContext *C, wmOperator *op)
+{
+  char source_cat[128] = "";
+  char target_cat[128] = "";
+  RNA_string_get(op->ptr, "source_category", source_cat);
+  RNA_string_get(op->ptr, "target_category", target_cat);
+  if (!ED_view3d_addons_category_assign(source_cat, target_cat)) {
+    return OPERATOR_CANCELLED;
+  }
+  addons_tab_redraw(C);
+  return OPERATOR_FINISHED;
+}
+
+void BUTTONS_OT_addons_category_assign(wmOperatorType *ot)
+{
+  ot->name = "Assign Add-on Category";
+  ot->description = "Move an add-on category into a custom category or back to its default";
+  ot->idname = "BUTTONS_OT_addons_category_assign";
+  ot->exec = addons_category_assign_exec;
+  ot->flag = OPTYPE_INTERNAL;
+
+  PropertyRNA *prop = RNA_def_string(ot->srna, "source_category", nullptr, 128, "Source", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+  prop = RNA_def_string(ot->srna, "target_category", nullptr, 128, "Target", "");
+  RNA_def_property_flag(prop, PROP_HIDDEN | PROP_SKIP_SAVE);
+}
+
 /** \} */
 
 }  // namespace blender

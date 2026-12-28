@@ -676,6 +676,13 @@ ccl_device void svm_eval_nodes(KernelGlobals kg,
         svm_node_decal_evaluate(kg, sd, stack, node);
       }
       break;
+      SVM_CASE(NODE_TRIPLANAR_UV)
+      svm_node_triplanar_uv(kg, sd, stack, svm_node_get<SVMNodeTriplanarUV>(kg, &offset));
+      break;
+      SVM_CASE(NODE_TEX_IMAGE_TRIPLANAR)
+      svm_node_tex_image_triplanar(
+          kg, sd, stack, svm_node_get<SVMNodeTexImageTriplanar>(kg, &offset));
+      break;
       default:
         kernel_assert(!"Unknown node type was passed to the SVM machine");
         return;

@@ -102,6 +102,62 @@ static int node_shader_gpu_tex_image(GPUMaterial *mat,
   /* Only use UDIM tiles if projection is flat.
    * Otherwise treat the first tile as a single image. (See #141776). */
   const bool use_udim = ima->source == IMA_SRC_TILED && tex->projection == SHD_PROJ_FLAT;
+  int triplanar_normal_mode = 0;
+
+  if (!use_udim && tex->projection == SHD_PROJ_FLAT) {
+    if (const bNode *tri_node = node_shader_find_upstream_triplanar(node)) {
+      if (const TriplanarGPUCacheEntry *tri = node_shader_triplanar_gpu_cache_find(mat, tri_node)) {
+        triplanar_normal_mode = node_shader_detect_downstream_triplanar_normal_mode(node, tri_node);
+        GPUNodeLink *gpu_image = GPU_image(mat, ima, iuser, sampler_state);
+        /* Always create a distinct GPUNodeLink for height_ima: GPU_link() deletes non-output
+         * GPUNodeLink instances on first use, so passing gpu_image twice would double-free it. */
+        GPUNodeLink *height_gpu_image = (tri->height_image != nullptr) ?
+                                            GPU_image(mat, tri->height_image, nullptr, sampler_state) :
+                                            GPU_image(mat, ima, iuser, sampler_state);
+        float flags0[4] = {
+            float(tri->space),
+            float(tri->projection),
+            float(tri->sample_mode),
+            float(triplanar_normal_mode),
+        };
+        float flags1[4] = {
+            float(tri->anti_tile),
+            use_cubic ? 1.0f : 0.0f,
+            tri->pos_is_linked ? 1.0f : 0.0f,
+            tri->nor_is_linked ? 1.0f : 0.0f,
+        };
+        float has_height_ima = (tri->height_image != nullptr) ? 1.0f : 0.0f;
+
+        const float zero3[3] = {0.0f, 0.0f, 0.0f};
+        GPU_link(mat,
+                 "node_tex_image_triplanar",
+                 tri->pos_link ? tri->pos_link : GPU_constant(zero3),
+                 tri->nor_link ? tri->nor_link : GPU_constant(zero3),
+                 tri->tiling_link ? tri->tiling_link : GPU_uniform(tri->tiling_val),
+                 tri->offset_link ? tri->offset_link : GPU_uniform(tri->offset_val),
+                 tri->rotation_link ? tri->rotation_link : GPU_uniform(tri->rotation_val),
+                 tri->blend_link ? tri->blend_link : GPU_uniform(&tri->blend_val),
+                 tri->height_link ? tri->height_link : GPU_uniform(&tri->height_val),
+                 tri->height_contrast_link ? tri->height_contrast_link :
+                                             GPU_uniform(&tri->height_contrast_val),
+                 tri->anti_tile_scale_link ? tri->anti_tile_scale_link :
+                                             GPU_uniform(&tri->anti_tile_scale_val),
+                 tri->anti_tile_jitter_link ? tri->anti_tile_jitter_link :
+                                              GPU_uniform(&tri->anti_tile_jitter_val),
+                 GPU_constant(flags0),
+                 GPU_constant(flags1),
+                 GPU_constant(&has_height_ima),
+                 gpu_image,
+                 height_gpu_image,
+                 GPU_kernel_globals(),
+                 GPU_shading_data(),
+                 &out[0].link,
+                 &out[1].link);
+        goto post_sample_alpha;
+      }
+    }
+  }
+
   if (use_udim) {
     const char *gpu_node_name = use_cubic ? "node_tex_tile_cubic" : "node_tex_tile_linear";
     GPUNodeLink *gpu_image, *gpu_image_tile_mapping;
@@ -165,7 +221,8 @@ static int node_shader_gpu_tex_image(GPUMaterial *mat,
     }
   }
 
-  if (out[0].hasoutput && out[0].link) {
+post_sample_alpha:
+  if (triplanar_normal_mode == 0 && out[0].hasoutput && out[0].link) {
     if (ELEM(ima->alpha_mode, IMA_ALPHA_IGNORE, IMA_ALPHA_CHANNEL_PACKED) ||
         IMB_colormanagement_space_name_is_data(ima->colorspace_settings.name))
     {

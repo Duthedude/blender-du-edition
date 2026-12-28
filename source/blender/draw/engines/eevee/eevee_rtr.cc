@@ -12,6 +12,7 @@
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_rtr.hh"
 
@@ -21,15 +22,7 @@ namespace {
 
 static const IDProperty *rtr_get_pp_group(const Scene *scene)
 {
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  const Scene *orig_scene = DEG_get_original(scene);
-  const Scene *src = orig_scene ? orig_scene : scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
-  return (pp != nullptr && pp->type == IDP_GROUP) ? pp : nullptr;
+  return DRW_post_process_get_effective_group(scene, false);
 }
 
 static bool rtr_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -321,6 +314,9 @@ void RayTracedReflections::sync()
   trace_ps_.bind_texture("prev_res_pos_tx", &res_pos_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_rad_tx", &res_rad_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_meta_tx", &res_meta_prev_ptr_, nearest_clamp);
+  trace_ps_.bind_ubo("ve", &inst_.visual_env.ubo_data());
+  trace_ps_.bind_texture("cloud_shadow_tx", inst_.visual_env.cloud_shadow_tx(), linear_clamp);
+  trace_ps_.bind_texture("cloud_refl_tx", inst_.visual_env.cloud_refl_tx(), linear_clamp);
   trace_ps_.bind_tlas("scene_tlas", inst_.rt_scene.tlas());
   trace_ps_.bind_ssbo("rt_instances", &inst_.rt_scene.instances_buf());
   trace_ps_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
@@ -585,7 +581,22 @@ void RayTracedReflections::render(View &view, int2 extent, gpu::Texture *prev_ra
     res_rad_tmp_ptr_ = dummy_res_f16_tx_;
     res_meta_tmp_ptr_ = dummy_res_f32_tx_;
   }
-  const int num_passes = math::max(svgf_iterations_, 1);
+  int eff_svgf_iters = svgf_iterations_;
+  if (!bypass_denoise_ && inst_.is_image_render && !inst_.is_viewport_image_render &&
+      is_static_cam && use_temporal_ && svgf_iterations_ > 0)
+  {
+    const int rtr_res_scale = math::max(data_.extra.x, 1);
+    if (progressive_count_ >= 48 && rtr_res_scale == 1) {
+      eff_svgf_iters = 0;
+    }
+    else if (progressive_count_ >= 24) {
+      eff_svgf_iters = math::min(svgf_iterations_, 1);
+    }
+    else if (progressive_count_ >= 8) {
+      eff_svgf_iters = math::min(svgf_iterations_, 2);
+    }
+  }
+  const int num_passes = math::max(eff_svgf_iters, 1);
   if (!bypass_denoise_) {
     atrous_tmp_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
     atrous_var_tx_[0].acquire_2d(extent, gpu::TextureFormat::SFLOAT_16, rw_usage);
@@ -606,7 +617,7 @@ void RayTracedReflections::render(View &view, int2 extent, gpu::Texture *prev_ra
     data_iter_[0].push_update();
   }
   else {
-    const bool start_in_resolved = (svgf_iterations_ > 0 && (svgf_iterations_ % 2 == 0));
+    const bool start_in_resolved = (eff_svgf_iters > 0 && (eff_svgf_iters % 2 == 0));
     gpu::Texture *t_tmp = atrous_tmp_tx_;
     gpu::Texture *t_res = resolved_rtr_tx_;
     atrous_init_ptr_ = start_in_resolved ? t_res : t_tmp;
@@ -621,7 +632,7 @@ void RayTracedReflections::render(View &view, int2 extent, gpu::Texture *prev_ra
       atrous_var_dst_ptr_[k] = (num_passes > 1) ? atrous_var_tx_[(k & 1) ^ 1] :
                                                   static_cast<gpu::Texture *>(dummy_res_f16_tx_);
       static_cast<RTRData &>(data_iter_[k]) = static_cast<const RTRData &>(data_);
-      data_iter_[k].extra.w = (svgf_iterations_ > 0) ? (1 << k) : 0;
+      data_iter_[k].extra.w = (eff_svgf_iters > 0) ? (1 << k) : 0;
       if (k + 1 == num_passes) {
         data_iter_[k].config.w |= RTR_FLAG_FINAL_PASS;
       }
@@ -689,6 +700,26 @@ void RayTracedReflections::release_hit_dist()
     raw_rtr_tx_.release();
   }
   keep_hit_dist_ = false;
+}
+
+void RayTracedReflections::free_history()
+{
+  valid_history_ = false;
+  restir_valid_history_ = false;
+  has_scene_hashes_ = false;
+  progressive_count_ = 0;
+  history_tx_[0].free();
+  history_tx_[1].free();
+  moments_tx_[0].free();
+  moments_tx_[1].free();
+  restir_pos_hist_[0].free();
+  restir_pos_hist_[1].free();
+  restir_rad_hist_[0].free();
+  restir_rad_hist_[1].free();
+  restir_meta_hist_[0].free();
+  restir_meta_hist_[1].free();
+  history_extent_ = int2(0);
+  restir_extent_ = int2(0);
 }
 
 }  // namespace blender::eevee

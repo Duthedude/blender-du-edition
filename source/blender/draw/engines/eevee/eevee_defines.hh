@@ -287,6 +287,8 @@
 #define CLIP_PLANE_BUF 7
 /* Only during subsurface scattering */
 #define SUBSURFACE_BUF_SLOT 4
+/* Only during Virtual Geometry native GPUMaterial deferred pass (reuses free slot 4). */
+#define VG_UNIFORM_BUF_SLOT 4
 
 /* Storage Buffers. */
 #define LIGHT_CULL_BUF_SLOT 0
@@ -297,6 +299,14 @@
 #define SAMPLING_BUF_SLOT 6
 #define CRYPTOMATTE_BUF_SLOT 7
 #define DECAL_BUF_SLOT 12
+/* Only during Virtual Geometry native GPUMaterial deferred pass (slots 0..5 & 13 are free). */
+#define VG_CLUSTERS_BUF_SLOT 0
+#define VG_DATA_BUF_SLOT 1
+#define VG_INSTANCES_BUF_SLOT 2
+#define VG_VIS_CLUSTERS_BUF_SLOT 3
+#define VG_VIS_BUF_SLOT 4
+#define VG_MAT_MAP_BUF_SLOT 5
+#define VG_MAT_TILES_BUF_SLOT 13
 /* Only during surface capture. */
 #define SURFEL_BUF_SLOT 4
 /* Only during surface capture. */

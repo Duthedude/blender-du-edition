@@ -48,6 +48,7 @@
 
 #include "draw_cache.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 #include "eevee_rt_scene.hh"
 
@@ -59,15 +60,7 @@ constexpr uint32_t RT_MAX_TRIANGLES = 1500000u;
 
 static const IDProperty *rt_get_pp_group(const Scene *scene)
 {
-  if (scene == nullptr) {
-    return nullptr;
-  }
-  const Scene *orig_scene = DEG_get_original(scene);
-  const Scene *src = orig_scene ? orig_scene : scene;
-  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                                    nullptr;
-  return (pp != nullptr && pp->type == IDP_GROUP) ? pp : nullptr;
+  return DRW_post_process_get_effective_group(scene, false);
 }
 
 static bool rt_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -619,7 +612,22 @@ struct UpstreamTexInfo {
   float uv_rot_z = 0.0f;
   int mapping_type = 0; /* 0 = POINT, 1 = TEXTURE, 2 = VECTOR */
   float normal_strength = 1.0f;
+  bool normal_is_dx = false;
   float alpha_cutoff = 0.5f;
+  bool is_triplanar = false;
+  int tri_space = 0;
+  int tri_proj = 0;
+  int tri_normal_blend = 0;
+  bool tri_anti_tile = false;
+  float3 tri_tiling = float3(1.0f, 1.0f, 1.0f);
+  float3 tri_offset = float3(0.0f, 0.0f, 0.0f);
+  float3 tri_rotation = float3(0.0f, 0.0f, 0.0f);
+  float tri_blend = 4.0f;
+  float tri_height_mul = 1.0f;
+  float tri_height_contrast = 0.0f;
+  float tri_anti_scale = 1.0f;
+  float tri_anti_jitter = 1.0f;
+  blender::Image *tri_height_image = nullptr;
 };
 
 static void read_mapping_transform(const bNode *tex_node, UpstreamTexInfo &r_info)
@@ -656,6 +664,25 @@ static void read_mapping_transform(const bNode *tex_node, UpstreamTexInfo &r_inf
       else {
         r_info.mapping_type = 0;
       }
+    }
+    else if (from->type_legacy == SH_NODE_TRIPLANAR && from->storage != nullptr) {
+      const auto *tri = static_cast<const NodeShaderTriplanar *>(from->storage);
+      r_info.is_triplanar = true;
+      r_info.tri_space = int(tri->space);
+      r_info.tri_proj = int(tri->projection);
+      r_info.tri_normal_blend = int(tri->normal_blend);
+      r_info.tri_anti_tile = (tri->anti_tile != 0);
+      r_info.tri_height_image = reinterpret_cast<blender::Image *>(from->id);
+      read_socket_vec3(from, "Tiling"_ustr, r_info.tri_tiling);
+      read_socket_vec3(from, "Offset"_ustr, r_info.tri_offset);
+      read_socket_vec3(from, "Rotation"_ustr, r_info.tri_rotation);
+      read_socket_float(from, "Blend"_ustr, r_info.tri_blend);
+      read_socket_float(from, "Height"_ustr, r_info.tri_height_mul);
+      read_socket_float(from, "Height Contrast"_ustr, r_info.tri_height_contrast);
+      read_socket_float(from, "Anti-Tiling Scale"_ustr, r_info.tri_anti_scale);
+      read_socket_float(from, "Anti-Tiling Jitter"_ustr, r_info.tri_anti_jitter);
+      r_info.uv_scale = float2(r_info.tri_tiling.x, r_info.tri_tiling.y);
+      r_info.uv_offset = float2(r_info.tri_offset.x, r_info.tri_offset.y);
     }
     break;
   }
@@ -724,6 +751,10 @@ static bool find_upstream_image_texture(const bNodeSocket *sock, int depth, Upst
     float str = 1.0f;
     if (read_socket_float(from, "Strength"_ustr, str)) {
       r_info.normal_strength = math::clamp(str, 0.0f, 10.0f);
+    }
+    if (from->storage != nullptr) {
+      const auto *nm = static_cast<const NodeShaderNormalMap *>(from->storage);
+      r_info.normal_is_dx = (nm->convention == SHD_NORMAL_MAP_CONVENTION_DIRECTX);
     }
     const bNodeSocket *col_in = bke::node_find_socket(
         *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
@@ -1154,6 +1185,9 @@ void RTSceneManager::begin_sync()
     dummy_mat.alpha_params = float4(-1.0f, 0.5f, 1.0f, 3.0f);
     dummy_mat.uv_rot_base_nrm = float4(1.0f, 0.0f, 1.0f, 0.0f);
     dummy_mat.uv_rot_alpha = float4(1.0f, 0.0f, -1.0f, 0.0f);
+    dummy_mat.triplanar_params0 = float4(0.0f);
+    dummy_mat.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    dummy_mat.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
     materials_buf_.append(dummy_mat);
     frame_mat_em_images_.push_back(nullptr);
     frame_mat_em_str_images_.push_back(nullptr);
@@ -1284,6 +1318,9 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
   out.alpha_params = float4(-1.0f, 0.5f, 1.0f, 3.0f);
   out.uv_rot_base_nrm = float4(1.0f, 0.0f, 1.0f, 0.0f);
   out.uv_rot_alpha = float4(1.0f, 0.0f, -1.0f, 0.0f);
+  out.triplanar_params0 = float4(0.0f);
+  out.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  out.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
   if (bl_mat == nullptr) {
     return out;
   }
@@ -1316,6 +1353,9 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       r_cache_out->tex_em_str = (md.uv_rot_alpha.z >= -0.5f) ?
                                     lookup_ref(int(md.uv_rot_alpha.z + 0.5f)) :
                                     CachedMatTexRef{};
+      r_cache_out->tex_tri_height = (md.triplanar_params2.w >= -0.5f) ?
+                                        lookup_ref(int(md.triplanar_params2.w + 0.5f)) :
+                                        CachedMatTexRef{};
       r_cache_out->em_img = r_em_image;
       r_cache_out->em_str_img = r_em_str_image;
     }
@@ -1360,7 +1400,29 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       out.uv_rot_alpha.x = out.uv_rot_base_nrm.x;
       out.uv_rot_alpha.y = out.uv_rot_base_nrm.y;
       alpha_map_type = base_map_type;
+      if (ti.is_triplanar) {
+        const int tflags = 1 | ((ti.tri_space == 1) ? 2 : 0) | ((ti.tri_proj & 3) << 2) |
+                           (ti.tri_anti_tile ? 16 : 0) | ((ti.tri_normal_blend == 1) ? 32 : 0) |
+                           (ti.normal_is_dx ? 64 : 0);
+        out.triplanar_params0 = float4(
+            float(tflags), ti.tri_blend, ti.tri_tiling.z, ti.tri_offset.z);
+        out.triplanar_params1 = float4(
+            ti.tri_rotation.x, ti.tri_rotation.y, ti.tri_rotation.z, ti.tri_anti_scale);
+        int h_slot = -1;
+        if (ti.tri_height_image != nullptr) {
+          h_slot = acquire_bindless_slot(inst_, ti.tri_height_image, true);
+          if (h_slot >= 0 && r_cache_out != nullptr) {
+            slot_to_ref[h_slot] = {ti.tri_height_image, true};
+          }
+        }
+        out.triplanar_params2 = float4(
+            ti.tri_anti_jitter, ti.tri_height_contrast, ti.tri_height_mul, float(h_slot));
+      }
       has_uv_transform = true;
+    }
+    else if (ti.is_triplanar && ti.normal_is_dx && (int(out.triplanar_params0.x + 0.5f) & 1) != 0)
+    {
+      out.triplanar_params0.x = float(int(out.triplanar_params0.x + 0.5f) | 64);
     }
   };
 
@@ -1917,6 +1979,8 @@ RTSceneManager::CachedFrameMaterial &RTSceneManager::get_cached_material_value(
         cm.data.alpha_params.x = float(rebind(pm.tex_alpha));
         const int em_str_slot = rebind(pm.tex_em_str);
         cm.data.uv_rot_alpha.z = (em_str_slot >= 0) ? float(em_str_slot) : -1.0f;
+        const int tri_h_slot = rebind(pm.tex_tri_height);
+        cm.data.triplanar_params2.w = (tri_h_slot >= 0) ? float(tri_h_slot) : -1.0f;
         auto inserted = frame_mat_cache_.emplace(bl_mat, cm);
         return inserted.first->second;
       }
@@ -2292,6 +2356,9 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
   first_mat.uv_transform_alpha = float4(1.0f, 1.0f, 0.0f, 0.0f);
   first_mat.uv_rot_base_nrm = float4(1.0f, 0.0f, 1.0f, 0.0f);
   first_mat.uv_rot_alpha = float4(1.0f, 0.0f, -1.0f, 0.0f);
+  first_mat.triplanar_params0 = float4(0.0f);
+  first_mat.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  first_mat.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
 
   const uint32_t obj_decal_layer_mask = ob->decal_layer_mask;
   const uint32_t obj_decal_coll_bits = BKE_decal_object_collection_bits(

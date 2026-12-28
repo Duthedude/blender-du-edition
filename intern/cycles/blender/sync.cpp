@@ -349,6 +349,8 @@ void BlenderSync::sync_data(blender::RenderData &b_render,
 
   sync_objects_and_motion(b_render, b_depsgraph, b_screen, b_v3d, b_rv3d, width, height);
 
+  sync_cloud_shadow_gobo(b_depsgraph, b_v3d);
+
   geometry_synced.clear();
 
   /* Shader sync done at the end, since object sync uses it.

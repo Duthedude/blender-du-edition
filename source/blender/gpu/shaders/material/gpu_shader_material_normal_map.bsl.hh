@@ -71,3 +71,17 @@ void node_normal_map_mix(float strength, float3 new_normal, const ShadingData &s
 {
   out_N = normalize(mix(sd.N, new_normal, max(0.0f, strength)));
 }
+
+[[node]]
+void node_normal_map_triplanar_mix(float strength,
+                                   float3 new_normal,
+                                   float3 input_normal,
+                                   float3 &out_N)
+{
+  float3 base_n = normalize(input_normal);
+  float3 target_n = normalize(new_normal);
+  float s = max(0.0f, strength);
+  float n_z = max(dot(target_n, base_n), 0.001f);
+  float3 dN = target_n - base_n * n_z;
+  out_N = normalize(base_n * mix(1.0f, n_z, saturate(s)) + dN * s);
+}

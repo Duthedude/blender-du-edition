@@ -309,6 +309,7 @@ class Prefs(bpy.types.KeyConfigPreferences):
         # Check-boxes sub-layout.
         col = layout.column()
         sub = col.column(align=True)
+        sub.prop(prefs.inputs, "use_unity_navigation")
         sub.prop(self, "use_v3d_tab_menu")
         sub.prop(self, "use_pie_click_drag")
         sub.prop(self, "use_v3d_shade_ex_pie")
@@ -369,6 +370,7 @@ def load():
             use_pie_click_drag=kc_prefs.use_pie_click_drag,
             use_file_single_click=kc_prefs.use_file_single_click,
             use_alt_navigation=kc_prefs.use_alt_navigation,
+            use_unity_navigation=prefs.inputs.use_unity_navigation,
         ),
     )
 

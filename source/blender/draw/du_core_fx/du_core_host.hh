@@ -14,6 +14,7 @@
 
 namespace blender {
 struct Depsgraph;
+struct IDProperty;
 struct Scene;
 namespace gpu {
 class Texture;
@@ -21,6 +22,13 @@ class Texture;
 }  // namespace blender
 
 namespace blender::du_core_host {
+
+void post_process_begin_view(Depsgraph *depsgraph,
+                             const Scene *scene,
+                             const float cam_world_pos[3],
+                             bool use_evaluated);
+void post_process_end_view();
+const IDProperty *post_process_get_effective_group(const Scene *scene, bool use_evaluated);
 
 const DuCorePluginExports *get_exports();
 void reload_plugin();

@@ -129,9 +129,11 @@ struct [[host_shared]] PostProcessUberData {
 };
 
 struct [[host_shared]] PostProcessSharpenData {
-  /* xy: img_size, z: enable_lce, w: enable_cas */
+  /* xy: target img_size, z: pass_mode (0=combine, 1=lce_blur_x, 2=lce_blur_y),
+   * w: combine flags (bit0=enable_lce, bit1=enable_cas). */
   int4 size_flags;
-  /* x: lce_strength, y: lce_radius_px, z: cas_intensity, w: cas_radius_px */
+  /* Combine: x: lce_strength, y: lce_radius_px, z: cas_intensity, w: cas_radius_px.
+   * Blur X/Y: x: half_res_radius_px, yzw: unused. */
   float4 params;
 };
 

@@ -13,6 +13,7 @@
 void attrib_load(WorldPoint /*domain*/) {}
 void attrib_load(VolumePoint /*domain*/) {}
 void attrib_load(DecalPoint /*domain*/) {}
+void attrib_load(VGPoint /*domain*/) {}
 
 #ifndef NODETREE_FUNCTIONS /* Needed for linting. */
 #  define NODETREE_FUNCTIONS

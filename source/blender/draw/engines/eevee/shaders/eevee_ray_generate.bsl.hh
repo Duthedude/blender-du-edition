@@ -125,7 +125,11 @@ void generate_rays([[resource_table]] RayGenerate &srt,
   gbuffer::Header gbuf_header = reader.read_header(texel_fullres);
   ClosureUndetermined closure = reader.read_bin(texel_fullres, srt.closure_index);
 
+  const bool is_diffuse_cl = (closure.type == CLOSURE_BSDF_DIFFUSE_ID ||
+                              closure.type == CLOSURE_BSSRDF_BURLEY_ID ||
+                              closure.type == CLOSURE_BSDF_TRANSLUCENT_ID);
   if (closure.type == CLOSURE_NONE_ID ||
+      (uni.raytrace_buf.bypass_diffuse && is_diffuse_cl) ||
       (closure.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
        to_closure_reflection(closure).roughness < uni.raytrace_buf.bypass_refl_max_roughness))
   {

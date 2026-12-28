@@ -410,6 +410,289 @@ float2 rt_apply_uv_mapping(float2 uv, float4 xform, float2 rot_cs, int map_type)
   return (map_type == 2) ? r : (r + xform.zw);
 }
 
+/* -------------------------------------------------------------------- */
+/* Hardware RT Triplanar / Planar Bindless Sampling                     */
+/* -------------------------------------------------------------------- */
+
+float2 rt_tri_rot2d(float2 v, float angle)
+{
+  if (abs(angle) < 1e-6f) {
+    return v;
+  }
+  float c = cos(angle);
+  float s = sin(angle);
+  return float2(c * v.x - s * v.y, s * v.x + c * v.y);
+}
+
+float2 rt_tri_unrot2d(float2 v, float angle)
+{
+  if (abs(angle) < 1e-6f) {
+    return v;
+  }
+  float c = cos(angle);
+  float s = sin(angle);
+  return float2(c * v.x + s * v.y, -s * v.x + c * v.y);
+}
+
+float3 rt_tri_hash32(float2 p)
+{
+  float3 p3 = fract(float3(p.x, p.y, p.x) * float3(0.1031f, 0.1030f, 0.0973f));
+  p3 += dot(p3, p3.yxz + 33.33f);
+  return fract((p3.xxy + p3.yzz) * p3.zyx);
+}
+
+float4 rt_tri_sample_2d(int tex_id,
+                        float2 uv,
+                        float lod,
+                        bool anti_tile,
+                        float anti_scale,
+                        float anti_jitter,
+                        bool is_normal,
+                        bool is_dx)
+{
+  if (!anti_tile || anti_jitter <= 1e-5f) {
+    float4 c = du_bindless_sample(tex_id, uv, lod);
+    if (is_normal) {
+      float3 tn = c.xyz * 2.0f - 1.0f;
+      if (is_dx) {
+        tn.y = -tn.y;
+      }
+      return float4(tn, c.a);
+    }
+    return c;
+  }
+  float freq = max(anti_scale, 0.01f);
+  float2 p = uv * freq * 3.464101615f;
+  float2 skewed = float2(p.x - 0.577350269f * p.y, 1.154700538f * p.y);
+  float2 base_id = floor(skewed);
+  float2 f = fract(skewed);
+  float2 v1, v2, v3;
+  float3 bw;
+  if (f.x + f.y < 1.0f) {
+    v1 = base_id;
+    v2 = base_id + float2(1.0f, 0.0f);
+    v3 = base_id + float2(0.0f, 1.0f);
+    bw = float3(1.0f - f.x - f.y, f.x, f.y);
+  }
+  else {
+    v1 = base_id + float2(1.0f, 1.0f);
+    v2 = base_id + float2(1.0f, 0.0f);
+    v3 = base_id + float2(0.0f, 1.0f);
+    bw = float3(f.x + f.y - 1.0f, 1.0f - f.y, 1.0f - f.x);
+  }
+  bw = bw * bw * bw;
+  bw /= max(bw.x + bw.y + bw.z, 1e-6f);
+  float3 h1 = rt_tri_hash32(v1);
+  float3 h2 = rt_tri_hash32(v2);
+  float3 h3 = rt_tri_hash32(v3);
+  float a1 = (h1.z * 2.0f - 1.0f) * 3.14159265f * anti_jitter;
+  float a2 = (h2.z * 2.0f - 1.0f) * 3.14159265f * anti_jitter;
+  float a3 = (h3.z * 2.0f - 1.0f) * 3.14159265f * anti_jitter;
+  float4 s1 = du_bindless_sample(tex_id, rt_tri_rot2d(uv, a1) + h1.xy * anti_jitter, lod);
+  float4 s2 = du_bindless_sample(tex_id, rt_tri_rot2d(uv, a2) + h2.xy * anti_jitter, lod);
+  float4 s3 = du_bindless_sample(tex_id, rt_tri_rot2d(uv, a3) + h3.xy * anti_jitter, lod);
+  if (is_normal) {
+    float3 n1 = s1.xyz * 2.0f - 1.0f;
+    float3 n2 = s2.xyz * 2.0f - 1.0f;
+    float3 n3 = s3.xyz * 2.0f - 1.0f;
+    if (is_dx) {
+      n1.y = -n1.y;
+      n2.y = -n2.y;
+      n3.y = -n3.y;
+    }
+    n1.xy = rt_tri_unrot2d(n1.xy, a1);
+    n2.xy = rt_tri_unrot2d(n2.xy, a2);
+    n3.xy = rt_tri_unrot2d(n3.xy, a3);
+    return float4(n1 * bw.x + n2 * bw.y + n3 * bw.z, s1.a * bw.x + s2.a * bw.y + s3.a * bw.z);
+  }
+  return s1 * bw.x + s2 * bw.y + s3 * bw.z;
+}
+
+struct RTTriplanarSetup {
+  float2 uv_x;
+  float2 uv_y;
+  float2 uv_z;
+  float3 w;
+  float3 s;
+  float3 N_space;
+  float3 rot;
+  bool is_planar;
+  int proj;
+  bool obj_space;
+  bool anti_tile;
+  float anti_scale;
+  float anti_jitter;
+  bool rnm;
+  bool is_dx;
+};
+
+RTTriplanarSetup rt_triplanar_setup(const RTMaterialData &md,
+                                    const RTInstanceData &inst,
+                                    float3 P_ws,
+                                    float3 N_ws,
+                                    float3 n_local,
+                                    float lod)
+{
+  RTTriplanarSetup tp;
+  const int tflags = int(md.triplanar_params0.x + 0.5f);
+  tp.obj_space = (tflags & 2) != 0;
+  tp.proj = (tflags >> 2) & 3;
+  tp.is_planar = (tp.proj != 0);
+  tp.anti_tile = (tflags & 16) != 0;
+  tp.rnm = (tflags & 32) != 0;
+  tp.is_dx = (tflags & 64) != 0;
+  tp.rot = md.triplanar_params1.xyz;
+  tp.anti_scale = md.triplanar_params1.w;
+  tp.anti_jitter = md.triplanar_params2.x;
+
+  float3 P = tp.obj_space ? (inverse(inst.object_to_world) * float4(P_ws, 1.0f)).xyz : P_ws;
+  float3 N = tp.obj_space ? safe_normalize(n_local) : safe_normalize(N_ws);
+  tp.N_space = N;
+
+  float3 tiling = float3(md.uv_transform.xy, md.triplanar_params0.z);
+  float3 offset = float3(md.uv_transform.zw, md.triplanar_params0.w);
+  float3 P_s = P * tiling;
+  tp.s = float3(N.x >= 0.0f ? 1.0f : -1.0f, N.y >= 0.0f ? 1.0f : -1.0f, N.z >= 0.0f ? 1.0f : -1.0f);
+
+  float sx = tp.is_planar ? 1.0f : tp.s.x;
+  float sy = tp.is_planar ? -1.0f : tp.s.y;
+  float sz = tp.is_planar ? 1.0f : tp.s.z;
+
+  tp.uv_x = rt_tri_rot2d(float2(sx * P_s.y, P_s.z) + offset.yz, tp.rot.x);
+  tp.uv_y = rt_tri_rot2d(float2(-sy * P_s.x, P_s.z) + offset.xz, tp.rot.y);
+  tp.uv_z = rt_tri_rot2d(float2(P_s.x, sz * P_s.y) + offset.xy, tp.rot.z);
+
+  if (tp.proj == 1) {
+    tp.w = float3(0.0f, 0.0f, 1.0f);
+  }
+  else if (tp.proj == 2) {
+    tp.w = float3(1.0f, 0.0f, 0.0f);
+  }
+  else if (tp.proj == 3) {
+    tp.w = float3(0.0f, 1.0f, 0.0f);
+  }
+  else {
+    float exp_b = max(md.triplanar_params0.y, 0.01f);
+    tp.w = pow(max(abs(N), float3(1e-5f)), float3(exp_b));
+    tp.w /= max(tp.w.x + tp.w.y + tp.w.z, 1e-6f);
+
+    float h_contrast = max(md.triplanar_params2.y, 0.0f);
+    int h_tex_id = int(md.triplanar_params2.w);
+    if (h_contrast > 1e-4f && h_tex_id >= 0) {
+      float hx = (tp.w.x > 1e-4f) ?
+                     rt_tri_sample_2d(
+                         h_tex_id, tp.uv_x, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false)
+                         .r :
+                     0.0f;
+      float hy = (tp.w.y > 1e-4f) ?
+                     rt_tri_sample_2d(
+                         h_tex_id, tp.uv_y, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false)
+                         .r :
+                     0.0f;
+      float hz = (tp.w.z > 1e-4f) ?
+                     rt_tri_sample_2d(
+                         h_tex_id, tp.uv_z, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false)
+                         .r :
+                     0.0f;
+      float3 h_val = float3(hx, hy, hz) * max(md.triplanar_params2.z, 0.0f);
+      float3 h_w = tp.w * (1.0f + h_val * h_contrast);
+      float max_h = max(h_w.x, max(h_w.y, h_w.z));
+      float depth = max(1.0f / (1.0f + h_contrast * 6.0f), 0.02f);
+      tp.w = max(h_w - float3(max_h - depth), float3(0.0f));
+      tp.w /= max(tp.w.x + tp.w.y + tp.w.z, 1e-6f);
+    }
+  }
+  return tp;
+}
+
+float4 rt_triplanar_sample_color(const RTTriplanarSetup &tp, int tex_id, float lod)
+{
+  float4 acc = float4(0.0f);
+  if (tp.w.x > 1e-4f) {
+    acc += tp.w.x * rt_tri_sample_2d(
+                        tex_id, tp.uv_x, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false);
+  }
+  if (tp.w.y > 1e-4f) {
+    acc += tp.w.y * rt_tri_sample_2d(
+                        tex_id, tp.uv_y, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false);
+  }
+  if (tp.w.z > 1e-4f) {
+    acc += tp.w.z * rt_tri_sample_2d(
+                        tex_id, tp.uv_z, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, false, false);
+  }
+  return acc;
+}
+
+float3 rt_triplanar_blend_plane_n(
+    float3 tn, float plane_rot, float3 N, float3 T, float3 B, float3 plane_N, bool use_rnm)
+{
+  tn.xy = rt_tri_unrot2d(tn.xy, plane_rot);
+  float3 n_local = float3(dot(N, T), dot(N, B), max(dot(N, plane_N), 0.0f));
+  float3 blended;
+  if (use_rnm) {
+    float3 t = n_local + float3(0.0f, 0.0f, 1.0f);
+    float3 u = float3(-tn.x, -tn.y, max(tn.z, 0.001f));
+    blended = t * (dot(t, u) / max(t.z, 1e-4f)) - u;
+  }
+  else {
+    blended = float3(tn.x + n_local.x, tn.y + n_local.y, tn.z * n_local.z);
+  }
+  return blended.x * T + blended.y * B + blended.z * plane_N;
+}
+
+float3 rt_triplanar_sample_normal(
+    const RTTriplanarSetup &tp, int norm_tex_id, float lod, float strength, float3x3 nmat, float3 N_ws)
+{
+  float sx = tp.is_planar ? 1.0f : tp.s.x;
+  float sy = tp.is_planar ? -1.0f : tp.s.y;
+  float sz = tp.is_planar ? 1.0f : tp.s.z;
+  float3 n_acc = float3(0.0f);
+  if (tp.w.x > 1e-4f) {
+    float3 tn = rt_tri_sample_2d(
+                    norm_tex_id, tp.uv_x, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, true, tp.is_dx)
+                    .xyz;
+    n_acc += tp.w.x * rt_triplanar_blend_plane_n(tn,
+                                                 tp.rot.x,
+                                                 tp.N_space,
+                                                 float3(0.0f, sx, 0.0f),
+                                                 float3(0.0f, 0.0f, 1.0f),
+                                                 float3(tp.s.x, 0.0f, 0.0f),
+                                                 tp.rnm);
+  }
+  if (tp.w.y > 1e-4f) {
+    float3 tn = rt_tri_sample_2d(
+                    norm_tex_id, tp.uv_y, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, true, tp.is_dx)
+                    .xyz;
+    n_acc += tp.w.y * rt_triplanar_blend_plane_n(tn,
+                                                 tp.rot.y,
+                                                 tp.N_space,
+                                                 float3(-sy, 0.0f, 0.0f),
+                                                 float3(0.0f, 0.0f, 1.0f),
+                                                 float3(0.0f, tp.s.y, 0.0f),
+                                                 tp.rnm);
+  }
+  if (tp.w.z > 1e-4f) {
+    float3 tn = rt_tri_sample_2d(
+                    norm_tex_id, tp.uv_z, lod, tp.anti_tile, tp.anti_scale, tp.anti_jitter, true, tp.is_dx)
+                    .xyz;
+    n_acc += tp.w.z * rt_triplanar_blend_plane_n(tn,
+                                                 tp.rot.z,
+                                                 tp.N_space,
+                                                 float3(1.0f, 0.0f, 0.0f),
+                                                 float3(0.0f, sz, 0.0f),
+                                                 float3(0.0f, 0.0f, tp.s.z),
+                                                 tp.rnm);
+  }
+  float3 n_res = safe_normalize(n_acc);
+  if (tp.obj_space) {
+    n_res = safe_normalize(nmat * n_res);
+  }
+  float s_clamped = max(0.0f, strength);
+  float n_z = max(dot(n_res, N_ws), 0.001f);
+  float3 dN = n_res - N_ws * n_z;
+  return safe_normalize(N_ws * mix(1.0f, n_z, clamp(s_clamped, 0.0f, 1.0f)) + dN * s_clamped);
+}
+
 float3 rt_sample_probe_env(const LightprobeSphereRenderData &spheres,
                            SphericalHarmonicL1<float4> vol_sh,
                            float3 P,
@@ -538,49 +821,90 @@ RTHitSurface rt_fetch_hit_surface(const RTSceneBuffers &bufs,
     const int rough_chan = packed_flags & 3;
     const bool rough_invert = (packed_flags & 4) != 0;
     const int met_chan = (packed_flags >> 3) & 3;
+    const bool is_triplanar = (int(md.triplanar_params0.x + 0.5f) & 1) != 0;
 
-    if (md.tex_ids.x >= 0) {
-      float4 tex_c = du_bindless_sample(md.tex_ids.x, hit_uv, tex_lod);
-      s.albedo = clamp(tex_c.rgb * md.albedo_roughness.rgb, float3(0.0f), float3(1.0f));
-    }
-    if (md.tex_ids.y >= 0) {
-      float rv = sample_channel(du_bindless_sample(md.tex_ids.y, hit_uv, tex_lod), rough_chan);
-      if (rough_invert) {
-        rv = 1.0f - rv;
+    if (is_triplanar) {
+      RTTriplanarSetup tp = rt_triplanar_setup(md, inst, s.P, s.N_shade, n_local, tex_lod);
+      if (md.tex_ids.x >= 0) {
+        float4 tex_c = rt_triplanar_sample_color(tp, md.tex_ids.x, tex_lod);
+        s.albedo = clamp(tex_c.rgb * md.albedo_roughness.rgb, float3(0.0f), float3(1.0f));
       }
-      s.roughness = clamp(rv, 0.02f, 1.0f);
-    }
-    if (md.tex_ids.z >= 0) {
-      float mv = sample_channel(du_bindless_sample(md.tex_ids.z, hit_uv, tex_lod), met_chan);
-      s.metallic = clamp(mv, 0.0f, 1.0f);
-    }
-    if (md.tex_ids.w >= 0) {
-      float4 ec = du_bindless_sample(md.tex_ids.w, hit_uv, tex_lod);
-      s.emission = max(ec.rgb * md.emission_metallic.rgb, float3(0.0f));
-    }
-    if (md.uv_rot_alpha.z >= -0.5f) {
-      const int em_str_tex_id = int(md.uv_rot_alpha.z + 0.5f);
-      const int em_sf = int(md.uv_rot_alpha.w + 0.5f);
-      float4 es = du_bindless_sample(em_str_tex_id, hit_uv, tex_lod);
-      float em_mask = ((em_sf & 8) != 0) ? dot(es.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
-                                           sample_channel(es, em_sf & 3);
-      if ((em_sf & 4) != 0) {
-        em_mask = 1.0f - em_mask;
+      if (md.tex_ids.y >= 0) {
+        float rv = sample_channel(rt_triplanar_sample_color(tp, md.tex_ids.y, tex_lod), rough_chan);
+        if (rough_invert) {
+          rv = 1.0f - rv;
+        }
+        s.roughness = clamp(rv, 0.02f, 1.0f);
       }
-      s.emission *= max(em_mask, 0.0f);
+      if (md.tex_ids.z >= 0) {
+        float mv = sample_channel(rt_triplanar_sample_color(tp, md.tex_ids.z, tex_lod), met_chan);
+        s.metallic = clamp(mv, 0.0f, 1.0f);
+      }
+      if (md.tex_ids.w >= 0) {
+        float4 ec = rt_triplanar_sample_color(tp, md.tex_ids.w, tex_lod);
+        s.emission = max(ec.rgb * md.emission_metallic.rgb, float3(0.0f));
+      }
+      if (md.uv_rot_alpha.z >= -0.5f) {
+        const int em_str_tex_id = int(md.uv_rot_alpha.z + 0.5f);
+        const int em_sf = int(md.uv_rot_alpha.w + 0.5f);
+        float4 es = rt_triplanar_sample_color(tp, em_str_tex_id, tex_lod);
+        float em_mask = ((em_sf & 8) != 0) ? dot(es.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
+                                             sample_channel(es, em_sf & 3);
+        if ((em_sf & 4) != 0) {
+          em_mask = 1.0f - em_mask;
+        }
+        s.emission *= max(em_mask, 0.0f);
+      }
+      const int norm_tex_id = int(md.normal_params.x);
+      if (norm_tex_id >= 0 && ray_cone_roughness < 0.35f) {
+        float strength = clamp(md.normal_params.y, 0.0f, 10.0f);
+        s.N_shade = rt_triplanar_sample_normal(tp, norm_tex_id, tex_lod, strength, nmat, s.N_shade);
+      }
     }
+    else {
+      if (md.tex_ids.x >= 0) {
+        float4 tex_c = du_bindless_sample(md.tex_ids.x, hit_uv, tex_lod);
+        s.albedo = clamp(tex_c.rgb * md.albedo_roughness.rgb, float3(0.0f), float3(1.0f));
+      }
+      if (md.tex_ids.y >= 0) {
+        float rv = sample_channel(du_bindless_sample(md.tex_ids.y, hit_uv, tex_lod), rough_chan);
+        if (rough_invert) {
+          rv = 1.0f - rv;
+        }
+        s.roughness = clamp(rv, 0.02f, 1.0f);
+      }
+      if (md.tex_ids.z >= 0) {
+        float mv = sample_channel(du_bindless_sample(md.tex_ids.z, hit_uv, tex_lod), met_chan);
+        s.metallic = clamp(mv, 0.0f, 1.0f);
+      }
+      if (md.tex_ids.w >= 0) {
+        float4 ec = du_bindless_sample(md.tex_ids.w, hit_uv, tex_lod);
+        s.emission = max(ec.rgb * md.emission_metallic.rgb, float3(0.0f));
+      }
+      if (md.uv_rot_alpha.z >= -0.5f) {
+        const int em_str_tex_id = int(md.uv_rot_alpha.z + 0.5f);
+        const int em_sf = int(md.uv_rot_alpha.w + 0.5f);
+        float4 es = du_bindless_sample(em_str_tex_id, hit_uv, tex_lod);
+        float em_mask = ((em_sf & 8) != 0) ? dot(es.rgb, float3(0.2126f, 0.7152f, 0.0722f)) :
+                                             sample_channel(es, em_sf & 3);
+        if ((em_sf & 4) != 0) {
+          em_mask = 1.0f - em_mask;
+        }
+        s.emission *= max(em_mask, 0.0f);
+      }
 
-    const int norm_tex_id = int(md.normal_params.x);
-    if (norm_tex_id >= 0 && ray_cone_roughness < 0.35f) {
-      float3 t_local = oct_to_dir(unpack_oct_snorm16(td.packed_uv01_tangent.z));
-      float3 T_ws = safe_normalize(nmat * t_local);
-      T_ws = safe_normalize(T_ws - s.N_shade * dot(s.N_shade, T_ws));
-      float t_sign = (td.packed_uv01_tangent.w != 0u) ? 1.0f : -1.0f;
-      float3 B_ws = cross(s.N_shade, T_ws) * t_sign;
-      float3 ts_n = du_bindless_sample(norm_tex_id, nrm_uv, tex_lod).xyz * 2.0f - 1.0f;
-      float strength = clamp(md.normal_params.y, 0.0f, 10.0f);
-      ts_n.xy *= strength;
-      s.N_shade = safe_normalize(T_ws * ts_n.x + B_ws * ts_n.y + s.N_shade * max(ts_n.z, 0.01f));
+      const int norm_tex_id = int(md.normal_params.x);
+      if (norm_tex_id >= 0 && ray_cone_roughness < 0.35f) {
+        float3 t_local = oct_to_dir(unpack_oct_snorm16(td.packed_uv01_tangent.z));
+        float3 T_ws = safe_normalize(nmat * t_local);
+        T_ws = safe_normalize(T_ws - s.N_shade * dot(s.N_shade, T_ws));
+        float t_sign = (td.packed_uv01_tangent.w != 0u) ? 1.0f : -1.0f;
+        float3 B_ws = cross(s.N_shade, T_ws) * t_sign;
+        float3 ts_n = du_bindless_sample(norm_tex_id, nrm_uv, tex_lod).xyz * 2.0f - 1.0f;
+        float strength = clamp(md.normal_params.y, 0.0f, 10.0f);
+        ts_n.xy *= strength;
+        s.N_shade = safe_normalize(T_ws * ts_n.x + B_ws * ts_n.y + s.N_shade * max(ts_n.z, 0.01f));
+      }
     }
   }
 
@@ -784,14 +1108,25 @@ bool rt_candidate_alpha_pass(const RTSceneBuffers &bufs,
     const float w1 = bary.x;
     const float w2 = bary.y;
     const float w0 = max(1.0f - w1 - w2, 0.0f);
-    float2 uv0 = unpackHalf2x16(td.packed_uv01_tangent.x);
-    float2 uv1 = unpackHalf2x16(td.packed_uv01_tangent.y);
-    float2 uv2 = unpackHalf2x16(floatBitsToUint(td.geom_normal_uv2.w));
-    float2 raw_uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
-    const int map_types = int(md.normal_params.w + 0.5f);
-    float2 hit_uv = rt_apply_uv_mapping(
-        raw_uv, md.uv_transform_alpha, md.uv_rot_alpha.xy, (map_types >> 4) & 3);
-    float a = sample_channel(du_bindless_sample(alpha_tex_id, hit_uv, 0.0f), aflags & 3);
+    float a;
+    if ((int(md.triplanar_params0.x + 0.5f) & 1) != 0) {
+      const float3 P_hit = ray_origin + ray_dir * cand_t;
+      float3x3 nmat = float3x3(
+          inst.normal_to_world[0].xyz, inst.normal_to_world[1].xyz, inst.normal_to_world[2].xyz);
+      float3 N_ws = safe_normalize(nmat * td.geom_normal_uv2.xyz);
+      RTTriplanarSetup tp = rt_triplanar_setup(md, inst, P_hit, N_ws, td.geom_normal_uv2.xyz, 0.0f);
+      a = sample_channel(rt_triplanar_sample_color(tp, alpha_tex_id, 0.0f), aflags & 3);
+    }
+    else {
+      float2 uv0 = unpackHalf2x16(td.packed_uv01_tangent.x);
+      float2 uv1 = unpackHalf2x16(td.packed_uv01_tangent.y);
+      float2 uv2 = unpackHalf2x16(floatBitsToUint(td.geom_normal_uv2.w));
+      float2 raw_uv = uv0 * w0 + uv1 * w1 + uv2 * w2;
+      const int map_types = int(md.normal_params.w + 0.5f);
+      float2 hit_uv = rt_apply_uv_mapping(
+          raw_uv, md.uv_transform_alpha, md.uv_rot_alpha.xy, (map_types >> 4) & 3);
+      a = sample_channel(du_bindless_sample(alpha_tex_id, hit_uv, 0.0f), aflags & 3);
+    }
     if ((aflags & 4) != 0) {
       a = 1.0f - a;
     }
@@ -862,8 +1197,9 @@ void rt_eval_single_light_split(const accelerationStructure tlas,
   if (l.tilemap_index != LIGHT_NO_SHADOW) {
     const uint shadow_flags = gpu_RayFlagsTerminateOnFirstHit;
     float t_max = is_sun ? max_dist : max(lv.dist - bias * 2.0f, bias);
+    const float shadow_t_min = min(bias * 0.15f, 1e-4f);
     rayQuery sq;
-    rayQueryInitialize(sq, tlas, shadow_flags, 1u, P_orig, bias * 0.25f, lv.L, t_max);
+    rayQueryInitialize(sq, tlas, shadow_flags, 1u, P_orig, shadow_t_min, lv.L, t_max);
     int alpha_skips = 0;
     while (rayQueryProceed(sq)) {
       if (rayQueryGetIntersectionType(sq, false) == gpu_RayQueryCandidateIntersectionTriangle) {
@@ -1077,11 +1413,12 @@ float3 rt_eval_hit_lights_ext(const accelerationStructure tlas,
                               float3 rtdi_diff_rad,
                               float direct_scale,
                               float3 extra_direct_diff,
-                              float3 extra_direct_spec)
+                              float3 extra_direct_spec,
+                              float cloud_sun_vis)
 {
   /* Strictly unexposed linear physical radiance. */
   float3 bounce_lit = float3(0.0f);
-  const float3 P_orig = surf.P + surf.N_geom * bias;
+  const float3 P_orig = surf.P + surf.N_geom * bias + V_to_cam * (bias * 0.30f);
 
   const float ao_v = clamp(ao_vis, 0.0f, 1.0f);
   const float3 safe_alb = clamp(surf.albedo, float3(0.0f), float3(1.0f));
@@ -1163,7 +1500,9 @@ float3 rt_eval_hit_lights_ext(const accelerationStructure tlas,
     /* Suppress mirror-angle specular fireflies on diffuse GI hits while keeping full specular for
      * RTR reflection hits (include_sky_specular == true). */
     float3 ls_eff = include_sky_specular ? ls : min(ls, ld * 0.5f + float3(0.25f));
-    bounce_lit += has_rtdi_diff ? (ls_eff * dir_s) : ((ld * direct_ao_fac + ls_eff) * dir_s);
+    float cs_vis = clamp(cloud_sun_vis, 0.0f, 1.0f);
+    bounce_lit += has_rtdi_diff ? (ls_eff * (dir_s * cs_vis)) :
+                                  ((ld * direct_ao_fac + ls_eff) * (dir_s * cs_vis));
   }
 
   /* 3. Evaluate local lights (capped at 64 for bounded RT hit-shading cost). */
@@ -1206,7 +1545,8 @@ float3 rt_eval_hit_lights(const accelerationStructure tlas,
                           float gi_clamp,
                           float ambient_dimmer,
                           bool include_metallic_bounce,
-                          bool include_sky_specular)
+                          bool include_sky_specular,
+                          float cloud_sun_vis)
 {
   return rt_eval_hit_lights_ext(tlas,
                                 rt_bufs,
@@ -1230,7 +1570,8 @@ float3 rt_eval_hit_lights(const accelerationStructure tlas,
                                 float3(0.0f),
                                 1.0f,
                                 float3(0.0f),
-                                float3(0.0f));
+                                float3(0.0f),
+                                cloud_sun_vis);
 }
 
 /* Exact ray-vs-light intersection for glossy/mirror RTR primary rays so analytic LTC glare

@@ -40,6 +40,7 @@
 #include "eevee_rt_shadows.hh"
 #include "eevee_rtao.hh"
 #include "eevee_ssao.hh"
+#include "eevee_vg.hh"
 #include "eevee_ssr.hh"
 #include "eevee_rtdi.hh"
 #include "eevee_rtgi.hh"
@@ -176,6 +177,7 @@ class Instance : public DrawEngine {
   DLSSRayReconstruction dlss_rr;
   VisualEnvironment visual_env;
   PerfVolumetricModule perf_volumetric;
+  VirtualGeometryModule vg;
   CustomPassManager custom_passes;
 
   static CLG_LogRef log;
@@ -244,6 +246,13 @@ class Instance : public DrawEngine {
     int pacing_mode = 0;
     int delay_ms = 100;
     int rt_bands = 0;
+    /* Runtime intra-sample pacing state (reset per render_frame / render_sample). */
+    RenderEngine *engine = nullptr;
+    double last_sync_time = 0.0;
+    double sample_yield_ms = 0.0;
+    double smooth_gpu_ms = 0.0;
+    int submits_since_sync = 0;
+    bool aborted = false;
   } tdr;
 
   /** Debug mode from debug value. */
@@ -292,6 +301,7 @@ class Instance : public DrawEngine {
         dlss_rr(*this),
         visual_env(*this),
         perf_volumetric(*this),
+        vg(*this),
         custom_passes(*this) {};
   ~Instance() override {};
 

@@ -123,6 +123,7 @@ const EnumPropertyItem rna_enum_object_empty_drawtype_items[] = {
     {OB_EMPTY_DECAL, "DECAL", ICON_MOD_UVPROJECT, "Decal Projector", ""},
     {OB_EMPTY_MOTION_BLUR, "MOTION_BLUR", ICON_TIME, "Motion Blur Volume", ""},
     {OB_EMPTY_LOCAL_FOG, "LOCAL_FOG", ICON_VOLUME_DATA, "Local Volumetric Fog", ""},
+    {OB_EMPTY_POST_PROCESS, "POST_PROCESS", ICON_SHADERFX, "Post-Processing Volume", ""},
     {0, nullptr, 0, nullptr, nullptr},
 };
 
@@ -337,6 +338,7 @@ const EnumPropertyItem rna_enum_object_axis_flip_items[] = {
 #  include "BKE_modifier.hh"
 #  include "BKE_object.hh"
 #  include "BKE_object_deform.h"
+#  include "BKE_virtual_geometry.hh"
 #  include "BKE_particle.h"
 #  include "BKE_scene.hh"
 
@@ -2358,6 +2360,53 @@ static void rna_Object_decal_layers_set(PointerRNA *ptr, const bool *values)
   ob->decal_layer_mask = mask;
 }
 
+static int rna_Object_vg_static_mode_get(PointerRNA *ptr)
+{
+  const Object *ob = static_cast<Object *>(ptr->data);
+  if (ob->visibility_flag & OB_VG_STATIC_ON) {
+    return 1;
+  }
+  if (ob->visibility_flag & OB_VG_STATIC_OFF) {
+    return 2;
+  }
+  return 0;
+}
+
+static void rna_Object_vg_static_mode_set(PointerRNA *ptr, int value)
+{
+  Object *ob = static_cast<Object *>(ptr->data);
+  ob->visibility_flag &= ~(OB_VG_STATIC_ON | OB_VG_STATIC_OFF);
+  if (value == 1) {
+    ob->visibility_flag |= OB_VG_STATIC_ON;
+  }
+  else if (value == 2) {
+    ob->visibility_flag |= OB_VG_STATIC_OFF;
+  }
+}
+
+static bool rna_Object_use_virtual_geometry_get(PointerRNA *ptr)
+{
+  const Object *ob = static_cast<Object *>(ptr->data);
+  if (ob->visibility_flag & OB_VG_STATIC_ON) {
+    return true;
+  }
+  if (ob->visibility_flag & OB_VG_STATIC_OFF) {
+    return false;
+  }
+  if (ob->type == OB_MESH && ob->data != nullptr) {
+    const Mesh *mesh = id_cast<const Mesh *>(ob->data);
+    return BKE_mesh_vg_is_enabled(mesh);
+  }
+  return false;
+}
+
+static void rna_Object_use_virtual_geometry_set(PointerRNA *ptr, bool value)
+{
+  Object *ob = static_cast<Object *>(ptr->data);
+  ob->visibility_flag &= ~(OB_VG_STATIC_ON | OB_VG_STATIC_OFF);
+  ob->visibility_flag |= value ? OB_VG_STATIC_ON : OB_VG_STATIC_OFF;
+}
+
 static void rna_DecalProjector_layers_get(PointerRNA *ptr, bool *values)
 {
   const DecalProjectorData *dp = static_cast<DecalProjectorData *>(ptr->data);
@@ -3049,6 +3098,39 @@ static void rna_def_object_visibility(StructRNA *srna)
       prop,
       "Raycast Visibility",
       "Object visibility to raycast rays. Implicitly false for Blended materials in EEVEE.");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  static const EnumPropertyItem vg_static_mode_items[] = {
+      {0, "AUTO", 0, "Auto", "Follow scene Virtual Geometry scope and triangle threshold"},
+      {1,
+       "STATIC",
+       ICON_MESH_ICOSPHERE,
+       "Static (Virtual Geometry)",
+       "Always virtualize this static mesh when Virtual Geometry is enabled"},
+      {2,
+       "DYNAMIC",
+       0,
+       "Dynamic (Exclude)",
+       "Exclude this object from Virtual Geometry even in Auto Static mode"},
+      {0, nullptr, 0, nullptr, nullptr},
+  };
+
+  prop = RNA_def_property(srna, "vg_static_mode", PROP_ENUM, PROP_NONE);
+  RNA_def_property_enum_items(prop, vg_static_mode_items);
+  RNA_def_property_enum_funcs(
+      prop, "rna_Object_vg_static_mode_get", "rna_Object_vg_static_mode_set", nullptr);
+  RNA_def_property_ui_text(
+      prop, "Virtual Geometry Mode", "Per-object Virtual Geometry Static override");
+  RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
+
+  prop = RNA_def_property(srna, "use_virtual_geometry", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_funcs(
+      prop, "rna_Object_use_virtual_geometry_get", "rna_Object_use_virtual_geometry_set");
+  RNA_def_property_ui_text(
+      prop,
+      "Virtual Geometry (Static)",
+      "Mark this mesh as Static for Virtual Geometry GPU-driven LOD rendering");
+  RNA_def_property_ui_icon(prop, ICON_MESH_ICOSPHERE, 0);
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_Object_internal_update_draw");
 }
 

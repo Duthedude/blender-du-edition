@@ -104,7 +104,8 @@ struct [[host_shared]] RayTraceData {
   float svgf_radius;
   /** Skip GGX reflection tracing below this roughness when RTR/SSR handles it. */
   float bypass_refl_max_roughness;
-  float _pad_rt0;
+  /** Skip diffuse/SSS/translucent native tracing & FastGI when hardware RTGI handles it. */
+  bool32_t bypass_diffuse;
   float _pad_rt1;
   float _pad_rt2;
 

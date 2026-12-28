@@ -71,6 +71,10 @@ struct GPUCapabilities {
   /* Metal related workarounds. */
   /* Minimum per-vertex stride in bytes (For a vertex buffer). */
   int minimum_per_vertex_stride = 1;
+
+  /* Appended at end to preserve ABI layout across incremental builds. */
+  bool shader_int64_atomics_support = false;
+  bool draw_indirect_count_support = false;
 };
 
 extern GPUCapabilities GCaps;

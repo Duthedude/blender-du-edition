@@ -14,6 +14,7 @@
 #include "DEG_depsgraph_query.hh"
 #include "GPU_debug.hh"
 
+#include "DRW_post_process.hh"
 #include "eevee_instance.hh"
 
 #include "eevee_raytrace.hh"
@@ -84,12 +85,7 @@ void RayTraceModule::init()
   svgf_iterations_ = 4;
   svgf_radius_ = 1.0f;
   if (inst_.scene != nullptr) {
-    const Scene *orig_scene = DEG_get_original(inst_.scene);
-    const Scene *src = orig_scene ? orig_scene : inst_.scene;
-    const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&src->id));
-    const IDProperty *pp = sys_root ?
-                               IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
-                               nullptr;
+    const IDProperty *pp = DRW_post_process_get_effective_group(inst_.scene, false);
     if (pp != nullptr && pp->type == IDP_GROUP) {
       const IDProperty *p_den = IDP_GetPropertyFromGroup_null(pp, "ssrt_denoiser");
       if (p_den != nullptr) {
@@ -119,6 +115,7 @@ void RayTraceModule::init()
   data_.svgf_step_size = 0;
   data_.svgf_radius = use_svgf_ ? svgf_radius_ : 0.0f;
   data_.bypass_refl_max_roughness = 0.0f;
+  data_.bypass_diffuse = false;
 
   /* TODO: Support raytracing for panoramic camera. */
   if (use_raytracing_ && inst_.camera.is_panoramic()) {
@@ -630,11 +627,22 @@ RayTraceResult RayTraceModule::render(RayTraceBuffer &rt_buffer,
       random_in_tile(inst_.sampling.sample_index(), fast_gi_resolution_scale));
 
   const bool is_main_opaque_rt = (screen_radiance_back_tx == nullptr);
+  const bool bypass_diffuse = is_main_opaque_rt && inst_.rtgi.enabled();
+  data_.bypass_diffuse = bypass_diffuse;
   data_.bypass_refl_max_roughness = is_main_opaque_rt ?
                                         (inst_.rtr.enabled() ? (inst_.rtr.max_roughness() * 0.72f) :
                                          (inst_.ssr.enabled() ? (inst_.ssr.max_roughness() * 0.72f) :
                                                                 0.0f)) :
                                         0.0f;
+  if (bypass_diffuse) {
+    const bool has_non_diffuse = (active_closures & (CLOSURE_REFLECTION | CLOSURE_REFRACTION)) !=
+                                 0;
+    const bool all_refl_bypassed = (active_closures & CLOSURE_REFRACTION) == 0 &&
+                                   (data_.bypass_refl_max_roughness >= 0.99f);
+    if (!has_non_diffuse || all_refl_bypassed) {
+      use_fast_gi_scan = false;
+    }
+  }
 
   /* TODO(fclem): Eventually all uniform data is setup here. */
 

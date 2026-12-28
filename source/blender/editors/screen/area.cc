@@ -10,9 +10,11 @@
 #include <cctype>
 #include <cstdio>
 #include <cstring>
+#include <fstream>
 #include <functional>
 #include <map>
 #include <memory>
+#include <set>
 #include <string>
 
 #include "MEM_guardedalloc.h"
@@ -22,12 +24,14 @@
 #include "BLI_linklist.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_vector_c.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_rand.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
 #include "BLI_string_utils.hh"
 #include "BLI_utildefines.hh"
 
+#include "BKE_appdir.hh"
 #include "BKE_context.hh"
 #include "BKE_global.hh"
 #include "BKE_main.hh"
@@ -3323,6 +3327,589 @@ void ED_view3d_sidebar_show_addons_set(bool value)
   g_show_addons_in_view3d_sidebar = value;
 }
 
+/* -------------------------------------------------------------------- */
+/** \name View3D Add-ons Tab Configuration (Custom Categories & Sort)
+ * \{ */
+
+struct View3DAddonsMenuConfig {
+  bool loaded = false;
+  bool manage_open = false;
+  View3DAddonsSortMode sort_mode = View3DAddonsSortMode::NameAsc;
+  Vector<std::string> custom_categories;
+  /* normalized original category key -> custom category display name */
+  std::map<std::string, std::string> cat_assignments;
+  /* (normalized key, display name) refreshed each layout pass */
+  Vector<std::pair<std::string, std::string>> discovered_orig_cats;
+};
+
+static View3DAddonsMenuConfig g_addons_cfg;
+
+static std::string addon_trim_str(const std::string &s)
+{
+  size_t b = 0;
+  while (b < s.size() && std::isspace(static_cast<unsigned char>(s[b]))) {
+    b++;
+  }
+  size_t e = s.size();
+  while (e > b && std::isspace(static_cast<unsigned char>(s[e - 1]))) {
+    e--;
+  }
+  return s.substr(b, e - b);
+}
+
+static std::string normalize_addon_cat_key(const std::string &s)
+{
+  std::string trimmed = addon_trim_str(s);
+  std::string out;
+  out.reserve(trimmed.size());
+  for (unsigned char ch : trimmed) {
+    out.push_back(char(std::tolower(ch)));
+  }
+  return out;
+}
+
+static bool addon_strings_iequals(const char *a, const std::string &b)
+{
+  return normalize_addon_cat_key(a ? std::string(a) : std::string()) == normalize_addon_cat_key(b);
+}
+
+static bool addon_name_less(const std::string &a, const std::string &b, bool desc)
+{
+  const std::string ka = normalize_addon_cat_key(a);
+  const std::string kb = normalize_addon_cat_key(b);
+  if (ka != kb) {
+    return desc ? (ka > kb) : (ka < kb);
+  }
+  return desc ? (a > b) : (a < b);
+}
+
+static std::string addon_json_escape(const std::string &s)
+{
+  std::string out;
+  out.reserve(s.size() + 4);
+  for (char c : s) {
+    if (c == '\\') {
+      out += "\\\\";
+    }
+    else if (c == '"') {
+      out += "\\\"";
+    }
+    else if (c == '\n') {
+      out += "\\n";
+    }
+    else if (c == '\r') {
+      out += "\\r";
+    }
+    else if (c == '\t') {
+      out += "\\t";
+    }
+    else {
+      out.push_back(c);
+    }
+  }
+  return out;
+}
+
+static bool addon_json_parse_string(const std::string &src, size_t &pos, std::string &r_out)
+{
+  if (pos >= src.size() || src[pos] != '"') {
+    return false;
+  }
+  pos++;
+  r_out.clear();
+  while (pos < src.size()) {
+    char c = src[pos++];
+    if (c == '"') {
+      return true;
+    }
+    if (c == '\\' && pos < src.size()) {
+      char e = src[pos++];
+      switch (e) {
+        case '\\':
+          r_out.push_back('\\');
+          break;
+        case '"':
+          r_out.push_back('"');
+          break;
+        case 'n':
+          r_out.push_back('\n');
+          break;
+        case 'r':
+          r_out.push_back('\r');
+          break;
+        case 't':
+          r_out.push_back('\t');
+          break;
+        default:
+          r_out.push_back(e);
+          break;
+      }
+    }
+    else {
+      r_out.push_back(c);
+    }
+  }
+  return false;
+}
+
+static void addon_json_skip_ws(const std::string &src, size_t &pos)
+{
+  while (pos < src.size() && std::isspace(static_cast<unsigned char>(src[pos]))) {
+    pos++;
+  }
+}
+
+static std::string addon_menu_config_path()
+{
+  const std::optional<std::string> cfg_dir = BKE_appdir_folder_id_create(BLENDER_USER_CONFIG,
+                                                                         nullptr);
+  if (!cfg_dir.has_value() || cfg_dir->empty()) {
+    return {};
+  }
+  char path[FILE_MAX];
+  BLI_path_join(path, sizeof(path), cfg_dir->c_str(), "du_addons_menu.json");
+  return std::string(path);
+}
+
+static void addon_menu_config_save()
+{
+  const std::string path = addon_menu_config_path();
+  if (path.empty()) {
+    return;
+  }
+  std::ofstream out(path, std::ios::binary | std::ios::trunc);
+  if (!out.is_open()) {
+    return;
+  }
+  out << "{\n";
+  out << "  \"sort_mode\": " << int(g_addons_cfg.sort_mode) << ",\n";
+  out << "  \"custom_categories\": [";
+  for (int64_t i = 0; i < g_addons_cfg.custom_categories.size(); i++) {
+    if (i > 0) {
+      out << ", ";
+    }
+    out << "\"" << addon_json_escape(g_addons_cfg.custom_categories[i]) << "\"";
+  }
+  out << "],\n";
+  out << "  \"cat_assignments\": {\n";
+  size_t idx = 0;
+  for (const auto &kv : g_addons_cfg.cat_assignments) {
+    out << "    \"" << addon_json_escape(kv.first) << "\": \"" << addon_json_escape(kv.second)
+        << "\"";
+    if (++idx < g_addons_cfg.cat_assignments.size()) {
+      out << ",";
+    }
+    out << "\n";
+  }
+  out << "  }\n";
+  out << "}\n";
+}
+
+static void addon_menu_config_ensure_loaded()
+{
+  if (g_addons_cfg.loaded) {
+    return;
+  }
+  g_addons_cfg.loaded = true;
+
+  const std::string path = addon_menu_config_path();
+  if (path.empty()) {
+    return;
+  }
+  std::ifstream in(path, std::ios::binary);
+  if (!in.is_open()) {
+    return;
+  }
+  std::string src((std::istreambuf_iterator<char>(in)), std::istreambuf_iterator<char>());
+  size_t pos = 0;
+  addon_json_skip_ws(src, pos);
+  if (pos >= src.size() || src[pos] != '{') {
+    return;
+  }
+  pos++;
+  while (pos < src.size()) {
+    addon_json_skip_ws(src, pos);
+    if (pos < src.size() && src[pos] == '}') {
+      break;
+    }
+    std::string key;
+    if (!addon_json_parse_string(src, pos, key)) {
+      break;
+    }
+    addon_json_skip_ws(src, pos);
+    if (pos >= src.size() || src[pos] != ':') {
+      break;
+    }
+    pos++;
+    addon_json_skip_ws(src, pos);
+
+    if (key == "sort_mode") {
+      int mode = 1;
+      char *endp = nullptr;
+      mode = int(std::strtol(src.c_str() + pos, &endp, 10));
+      if (endp != src.c_str() + pos) {
+        pos = size_t(endp - src.c_str());
+        if (mode >= int(View3DAddonsSortMode::Manual) &&
+            mode <= int(View3DAddonsSortMode::NameDesc))
+        {
+          g_addons_cfg.sort_mode = static_cast<View3DAddonsSortMode>(mode);
+        }
+      }
+    }
+    else if (key == "custom_categories" && pos < src.size() && src[pos] == '[') {
+      pos++;
+      std::set<std::string> seen;
+      while (pos < src.size()) {
+        addon_json_skip_ws(src, pos);
+        if (pos < src.size() && src[pos] == ']') {
+          pos++;
+          break;
+        }
+        std::string val;
+        if (!addon_json_parse_string(src, pos, val)) {
+          break;
+        }
+        val = addon_trim_str(val);
+        const std::string nk = normalize_addon_cat_key(val);
+        if (!nk.empty() && seen.insert(nk).second) {
+          g_addons_cfg.custom_categories.append(val);
+        }
+        addon_json_skip_ws(src, pos);
+        if (pos < src.size() && src[pos] == ',') {
+          pos++;
+        }
+      }
+    }
+    else if (key == "cat_assignments" && pos < src.size() && src[pos] == '{') {
+      pos++;
+      while (pos < src.size()) {
+        addon_json_skip_ws(src, pos);
+        if (pos < src.size() && src[pos] == '}') {
+          pos++;
+          break;
+        }
+        std::string k, v;
+        if (!addon_json_parse_string(src, pos, k)) {
+          break;
+        }
+        addon_json_skip_ws(src, pos);
+        if (pos >= src.size() || src[pos] != ':') {
+          break;
+        }
+        pos++;
+        addon_json_skip_ws(src, pos);
+        if (!addon_json_parse_string(src, pos, v)) {
+          break;
+        }
+        const std::string nk = normalize_addon_cat_key(k);
+        const std::string tv = addon_trim_str(v);
+        if (!nk.empty() && !tv.empty()) {
+          g_addons_cfg.cat_assignments[nk] = tv;
+        }
+        addon_json_skip_ws(src, pos);
+        if (pos < src.size() && src[pos] == ',') {
+          pos++;
+        }
+      }
+    }
+    else {
+      /* Skip unknown primitive/string cleanly. */
+      if (pos < src.size() && src[pos] == '"') {
+        std::string tmp;
+        addon_json_parse_string(src, pos, tmp);
+      }
+      else {
+        while (pos < src.size() && src[pos] != ',' && src[pos] != '}') {
+          pos++;
+        }
+      }
+    }
+    addon_json_skip_ws(src, pos);
+    if (pos < src.size() && src[pos] == ',') {
+      pos++;
+    }
+  }
+}
+
+static bool addon_has_custom_category(const std::string &name, std::string *r_canonical = nullptr)
+{
+  const std::string nk = normalize_addon_cat_key(name);
+  if (nk.empty()) {
+    return false;
+  }
+  for (const std::string &c : g_addons_cfg.custom_categories) {
+    if (normalize_addon_cat_key(c) == nk) {
+      if (r_canonical != nullptr) {
+        *r_canonical = c;
+      }
+      return true;
+    }
+  }
+  return false;
+}
+
+View3DAddonsSortMode ED_view3d_addons_sort_mode_get()
+{
+  addon_menu_config_ensure_loaded();
+  return g_addons_cfg.sort_mode;
+}
+
+void ED_view3d_addons_sort_cycle()
+{
+  addon_menu_config_ensure_loaded();
+  if (g_addons_cfg.sort_mode == View3DAddonsSortMode::NameAsc) {
+    g_addons_cfg.sort_mode = View3DAddonsSortMode::NameDesc;
+  }
+  else {
+    g_addons_cfg.sort_mode = View3DAddonsSortMode::NameAsc;
+  }
+  addon_menu_config_save();
+}
+
+void ED_view3d_addons_manage_toggle()
+{
+  addon_menu_config_ensure_loaded();
+  g_addons_cfg.manage_open = !g_addons_cfg.manage_open;
+}
+
+bool ED_view3d_addons_category_add(const char *name)
+{
+  addon_menu_config_ensure_loaded();
+  const std::string trimmed = addon_trim_str(name ? std::string(name) : std::string());
+  if (trimmed.empty() || addon_has_custom_category(trimmed)) {
+    return false;
+  }
+  g_addons_cfg.custom_categories.append(trimmed);
+  addon_menu_config_save();
+  return true;
+}
+
+bool ED_view3d_addons_category_rename(const char *old_name, const char *new_name)
+{
+  addon_menu_config_ensure_loaded();
+  const std::string old_key = normalize_addon_cat_key(old_name ? std::string(old_name) :
+                                                                 std::string());
+  const std::string new_trim = addon_trim_str(new_name ? std::string(new_name) : std::string());
+  const std::string new_key = normalize_addon_cat_key(new_trim);
+  if (old_key.empty() || new_key.empty()) {
+    return false;
+  }
+  if (old_key != new_key && addon_has_custom_category(new_trim)) {
+    return false;
+  }
+  bool found = false;
+  for (std::string &c : g_addons_cfg.custom_categories) {
+    if (normalize_addon_cat_key(c) == old_key) {
+      c = new_trim;
+      found = true;
+      break;
+    }
+  }
+  if (!found) {
+    return false;
+  }
+  for (auto &kv : g_addons_cfg.cat_assignments) {
+    if (normalize_addon_cat_key(kv.second) == old_key) {
+      kv.second = new_trim;
+    }
+  }
+  addon_menu_config_save();
+  return true;
+}
+
+bool ED_view3d_addons_category_delete(const char *name)
+{
+  addon_menu_config_ensure_loaded();
+  const std::string key = normalize_addon_cat_key(name ? std::string(name) : std::string());
+  if (key.empty()) {
+    return false;
+  }
+  int64_t remove_idx = -1;
+  for (int64_t i = 0; i < g_addons_cfg.custom_categories.size(); i++) {
+    if (normalize_addon_cat_key(g_addons_cfg.custom_categories[i]) == key) {
+      remove_idx = i;
+      break;
+    }
+  }
+  if (remove_idx < 0) {
+    return false;
+  }
+  g_addons_cfg.custom_categories.remove_and_reorder(remove_idx);
+  for (auto it = g_addons_cfg.cat_assignments.begin(); it != g_addons_cfg.cat_assignments.end();) {
+    if (normalize_addon_cat_key(it->second) == key) {
+      it = g_addons_cfg.cat_assignments.erase(it);
+    }
+    else {
+      ++it;
+    }
+  }
+  addon_menu_config_save();
+  return true;
+}
+
+bool ED_view3d_addons_category_assign(const char *source_cat_key, const char *target_cat)
+{
+  addon_menu_config_ensure_loaded();
+  const std::string src_key = normalize_addon_cat_key(
+      source_cat_key ? std::string(source_cat_key) : std::string());
+  if (src_key.empty()) {
+    return false;
+  }
+  const std::string target_trim = addon_trim_str(target_cat ? std::string(target_cat) :
+                                                              std::string());
+  if (target_trim.empty()) {
+    g_addons_cfg.cat_assignments.erase(src_key);
+    addon_menu_config_save();
+    return true;
+  }
+  std::string canonical;
+  if (!addon_has_custom_category(target_trim, &canonical)) {
+    return false;
+  }
+  g_addons_cfg.cat_assignments[src_key] = canonical;
+  addon_menu_config_save();
+  return true;
+}
+
+static std::string addon_fallback_panel_label(const PanelType *pt)
+{
+  if (pt == nullptr) {
+    return {};
+  }
+  std::string id = pt->idname;
+  const size_t pt_pos = id.find("_PT_");
+  if (pt_pos != std::string::npos) {
+    id = id.substr(pt_pos + 4);
+  }
+  std::string out;
+  out.reserve(id.size());
+  bool cap = true;
+  for (unsigned char ch : id) {
+    if (ch == '_') {
+      if (!out.empty() && out.back() != ' ') {
+        out.push_back(' ');
+      }
+      cap = true;
+    }
+    else {
+      out.push_back(cap ? char(std::toupper(ch)) : char(std::tolower(ch)));
+      cap = false;
+    }
+  }
+  out = addon_trim_str(out);
+  return out.empty() ? std::string(pt->idname) : out;
+}
+
+static void addon_assign_menu_cb(bContext * /*C*/, ui::Layout *layout, void *arg)
+{
+  const char *src_key = static_cast<const char *>(arg);
+  if (src_key == nullptr) {
+    return;
+  }
+  auto it = g_addons_cfg.cat_assignments.find(std::string(src_key));
+  const std::string current = (it != g_addons_cfg.cat_assignments.end()) ? it->second :
+                                                                           std::string();
+
+  PointerRNA op_def = layout->op("BUTTONS_OT_addons_category_assign",
+                                 "Default (Original)",
+                                 current.empty() ? ICON_CHECKMARK : ICON_NONE);
+  RNA_string_set(&op_def, "source_category", src_key);
+  RNA_string_set(&op_def, "target_category", "");
+
+  if (!g_addons_cfg.custom_categories.is_empty()) {
+    layout->separator();
+    for (const std::string &cat : g_addons_cfg.custom_categories) {
+      const bool active = (!current.empty() &&
+                           normalize_addon_cat_key(current) == normalize_addon_cat_key(cat));
+      PointerRNA op_ptr = layout->op("BUTTONS_OT_addons_category_assign",
+                                     cat,
+                                     active ? ICON_CHECKMARK : ICON_NONE);
+      RNA_string_set(&op_ptr, "source_category", src_key);
+      RNA_string_set(&op_ptr, "target_category", cat.c_str());
+    }
+  }
+}
+
+static void addons_toolbar_panel_draw(const bContext * /*C*/, Panel *panel)
+{
+  ui::Layout &layout = *panel->layout;
+
+  ui::Layout &row = layout.row(true);
+  const View3DAddonsSortMode sort_mode = g_addons_cfg.sort_mode;
+  const char *sort_label = (sort_mode == View3DAddonsSortMode::NameDesc) ?
+                               "Z-A" :
+                               ((sort_mode == View3DAddonsSortMode::NameAsc) ? "A-Z" : "Sort");
+  const int sort_icon = (sort_mode == View3DAddonsSortMode::NameDesc) ?
+                            ICON_SORT_DESC :
+                            ((sort_mode == View3DAddonsSortMode::NameAsc) ? ICON_SORT_ASC :
+                                                                            ICON_SORTALPHA);
+  row.op("BUTTONS_OT_addons_sort_cycle", sort_label, sort_icon);
+  row.op("BUTTONS_OT_addons_category_add", "Category", ICON_ADD);
+  row.op("BUTTONS_OT_addons_manage_toggle",
+         "",
+         g_addons_cfg.manage_open ? ICON_DISCLOSURE_TRI_DOWN : ICON_COLLAPSEMENU);
+
+  if (!g_addons_cfg.manage_open) {
+    return;
+  }
+
+  ui::Layout &box = layout.box();
+  ui::Layout &col = box.column(false);
+  col.label("Custom Categories", ICON_FILE_FOLDER);
+  if (g_addons_cfg.custom_categories.is_empty()) {
+    col.label("None yet - click '+ Category' above", ICON_INFO);
+  }
+  else {
+    for (const std::string &cat : g_addons_cfg.custom_categories) {
+      ui::Layout &crow = col.row(true);
+      crow.label(cat, ICON_BLANK1);
+      PointerRNA ren_ptr = crow.op("BUTTONS_OT_addons_category_rename", "", ICON_GREASEPENCIL);
+      RNA_string_set(&ren_ptr, "old_name", cat.c_str());
+      RNA_string_set(&ren_ptr, "new_name", cat.c_str());
+      PointerRNA del_ptr = crow.op("BUTTONS_OT_addons_category_delete", "", ICON_TRASH);
+      RNA_string_set(&del_ptr, "name", cat.c_str());
+    }
+
+    if (!g_addons_cfg.discovered_orig_cats.is_empty()) {
+      col.separator();
+      col.label("Assign Add-ons", ICON_PLUGIN);
+      for (const auto &orig : g_addons_cfg.discovered_orig_cats) {
+        ui::Layout &arow = col.row(true);
+        ui::Layout &split = arow.split(0.5f, true);
+        split.label(orig.second, ICON_NONE);
+        auto ait = g_addons_cfg.cat_assignments.find(orig.first);
+        std::string cur_label = (ait != g_addons_cfg.cat_assignments.end()) ? ait->second :
+                                                                              "Default";
+        split.menu_fn_argN_free(
+            cur_label, ICON_NONE, addon_assign_menu_cb, BLI_strdup(orig.first.c_str()));
+      }
+    }
+  }
+}
+
+static PanelType *get_addons_toolbar_panel_type()
+{
+  static std::unique_ptr<PanelType> pt;
+  if (!pt) {
+    pt = std::make_unique<PanelType>();
+    STRNCPY_UTF8(pt->idname, "PROP_PT_A_TOOLBAR");
+    STRNCPY_UTF8(pt->label, "");
+    STRNCPY_UTF8(pt->context, "addons");
+    pt->space_type = SPACE_PROPERTIES;
+    pt->region_type = RGN_TYPE_WINDOW;
+    pt->flag = PANEL_TYPE_NO_HEADER;
+    pt->draw = addons_toolbar_panel_draw;
+  }
+  return pt.get();
+}
+
+static void addons_empty_custom_cat_draw(const bContext * /*C*/, Panel *panel)
+{
+  panel->layout->label("Empty - assign add-ons in Manage", ICON_INFO);
+}
+
+/** \} */
+
 static bool is_builtin_view3d_sidebar_category(const char *category)
 {
   if (category == nullptr || category[0] == '\0') {
@@ -3391,15 +3978,21 @@ static void find_primary_view3d_area_region(const bContext *C,
   }
 }
 
-static PanelType *get_or_create_addon_category_panel_type(const std::string &cat_name)
+static PanelType *get_or_create_addon_category_panel_type(const std::string &cat_name,
+                                                          bool is_custom = false,
+                                                          bool is_empty = false)
 {
   static std::map<std::string, std::unique_ptr<PanelType>> cache;
-  auto it = cache.find(cat_name);
+  const std::string cache_key = (is_custom ? std::string("custom:") : std::string("orig:")) +
+                                normalize_addon_cat_key(cat_name);
+  auto it = cache.find(cache_key);
   if (it != cache.end()) {
+    STRNCPY_UTF8(it->second->label, cat_name.c_str());
+    it->second->draw = (is_custom && is_empty) ? addons_empty_custom_cat_draw : nullptr;
     return it->second.get();
   }
   auto pt = std::make_unique<PanelType>();
-  const size_t h = std::hash<std::string>{}(cat_name);
+  const size_t h = std::hash<std::string>{}(cache_key);
   std::string safe;
   safe.reserve(24);
   for (unsigned char ch : cat_name) {
@@ -3419,8 +4012,9 @@ static PanelType *get_or_create_addon_category_panel_type(const std::string &cat
   pt->space_type = SPACE_PROPERTIES;
   pt->region_type = RGN_TYPE_WINDOW;
   pt->flag = PANEL_TYPE_DEFAULT_CLOSED;
+  pt->draw = (is_custom && is_empty) ? addons_empty_custom_cat_draw : nullptr;
   PanelType *raw = pt.get();
-  cache.emplace(cat_name, std::move(pt));
+  cache.emplace(cache_key, std::move(pt));
   return raw;
 }
 
@@ -3954,6 +4548,8 @@ void ED_region_panels_layout_ex(const bContext *C,
 
 void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
 {
+  addon_menu_config_ensure_loaded();
+
   ScrArea *area = CTX_wm_area(C);
   View2D *v2d = &region->v2d;
   WorkSpace *workspace = CTX_wm_workspace(C);
@@ -3977,7 +4573,26 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
   SpaceType *st_v3d = BKE_spacetype_from_id(SPACE_VIEW3D);
   ARegionType *art_ui = st_v3d ? BKE_regiontype_from_id(st_v3d, RGN_TYPE_UI) : nullptr;
 
-  std::map<std::string, Vector<PanelType *>> grouped;
+  struct AddonGroup {
+    std::string key;
+    std::string display_name;
+    bool is_custom = false;
+    Vector<PanelType *> panels;
+    std::set<std::string> seen_idnames;
+  };
+
+  std::map<std::string, AddonGroup> groups_by_key;
+  std::map<std::string, std::string> orig_cat_display_by_key;
+
+  /* Always include user-created custom categories (even when empty). */
+  for (const std::string &custom_name : g_addons_cfg.custom_categories) {
+    const std::string ckey = "custom:" + normalize_addon_cat_key(custom_name);
+    AddonGroup &grp = groups_by_key[ckey];
+    grp.key = ckey;
+    grp.display_name = custom_name;
+    grp.is_custom = true;
+  }
+
   if (art_ui != nullptr) {
     ScopedDrawAreaRegion scoped_ctx(C, v3d_area, v3d_win);
     std::array<const char *, 4> contexts = ED_view3d_buttons_contexts(C);
@@ -3998,9 +4613,66 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
       if (pt.draw && pt.poll && !pt.poll(C, &pt)) {
         continue;
       }
-      grouped[std::string(pt.category)].append(&pt);
+
+      const std::string orig_display = addon_trim_str(pt.category);
+      const std::string orig_key = normalize_addon_cat_key(orig_display);
+      if (orig_key.empty()) {
+        continue;
+      }
+      if (orig_cat_display_by_key.find(orig_key) == orig_cat_display_by_key.end()) {
+        orig_cat_display_by_key.emplace(orig_key, orig_display);
+      }
+
+      /* Route to assigned custom category if present and still valid. */
+      std::string target_key;
+      bool target_is_custom = false;
+      std::string target_display = orig_display;
+      auto ait = g_addons_cfg.cat_assignments.find(orig_key);
+      if (ait != g_addons_cfg.cat_assignments.end()) {
+        std::string canonical;
+        if (addon_has_custom_category(ait->second, &canonical)) {
+          target_key = "custom:" + normalize_addon_cat_key(canonical);
+          target_is_custom = true;
+          target_display = canonical;
+        }
+      }
+      if (target_key.empty()) {
+        target_key = "orig:" + orig_key;
+      }
+
+      AddonGroup &grp = groups_by_key[target_key];
+      if (grp.key.empty()) {
+        grp.key = target_key;
+        grp.display_name = target_display;
+        grp.is_custom = target_is_custom;
+      }
+      if (grp.seen_idnames.insert(std::string(pt.idname)).second) {
+        grp.panels.append(&pt);
+      }
     }
   }
+
+  /* Update discovered original categories list for the Manage UI. */
+  g_addons_cfg.discovered_orig_cats.clear();
+  for (const auto &kv : orig_cat_display_by_key) {
+    g_addons_cfg.discovered_orig_cats.append({kv.first, kv.second});
+  }
+  std::sort(g_addons_cfg.discovered_orig_cats.begin(),
+            g_addons_cfg.discovered_orig_cats.end(),
+            [](const auto &a, const auto &b) { return addon_name_less(a.second, b.second, false); });
+
+  Vector<AddonGroup *> ordered_groups;
+  ordered_groups.reserve(groups_by_key.size());
+  for (auto &entry : groups_by_key) {
+    ordered_groups.append(&entry.second);
+  }
+  const bool sort_desc = (g_addons_cfg.sort_mode == View3DAddonsSortMode::NameDesc);
+  const bool sort_active = (g_addons_cfg.sort_mode != View3DAddonsSortMode::Manual);
+  std::sort(ordered_groups.begin(),
+            ordered_groups.end(),
+            [sort_desc](const AddonGroup *a, const AddonGroup *b) {
+              return addon_name_less(a->display_name, b->display_name, sort_desc);
+            });
 
   const int max_panel_width = round_fl_to_int(BLI_rctf_size_x(&v2d->cur));
   const int em = (region->runtime->type->prefsizex) ? 10 : 20;
@@ -4011,10 +4683,112 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
   const bool search_filter_active = (search_filter != nullptr && search_filter[0] != '\0');
   ui::view2d_view_ortho(v2d);
 
-  for (const auto &entry : grouped) {
-    const std::string &cat_name = entry.first;
-    const Vector<PanelType *> &cat_panels = entry.second;
-    PanelType *cat_pt = get_or_create_addon_category_panel_type(cat_name);
+  /* Pin compact Sort / +Category / Manage toolbar at the very top. */
+  {
+    PanelType *tb_pt = get_addons_toolbar_panel_type();
+    Panel *tb_panel = ui::panel_find_by_type(&region->panels, tb_pt);
+    if (tb_panel == nullptr) {
+      for (Panel &p : region->panels) {
+        if (STREQ(p.panelname, tb_pt->idname)) {
+          p.type = tb_pt;
+          tb_panel = &p;
+          break;
+        }
+      }
+    }
+    const int tb_width = panel_draw_width_from_max_width_get(region, tb_pt, max_panel_width);
+    ed_panel_draw(C,
+                  region,
+                  &region->panels,
+                  tb_pt,
+                  tb_panel,
+                  tb_width,
+                  em,
+                  nullptr,
+                  nullptr,
+                  wm::OpCallContext::InvokeRegionWin);
+    if (Panel *placed_tb = ui::panel_find_by_type(&region->panels, tb_pt)) {
+      placed_tb->sortorder = 0;
+    }
+  }
+
+  int top_sort_order = 1;
+
+  for (AddonGroup *grp : ordered_groups) {
+    const std::string &cat_name = grp->display_name;
+    Vector<PanelType *> &cat_panels = grp->panels;
+
+    /* Count duplicate sibling labels within this category (e.g., third-party add-on panels). */
+    std::map<std::string, int> label_counts;
+    for (PanelType *pt : cat_panels) {
+      const std::string lk = normalize_addon_cat_key(pt->label);
+      label_counts[lk]++;
+    }
+
+    auto effective_label = [&](const PanelType *pt) -> std::string {
+      const std::string lk = normalize_addon_cat_key(pt->label);
+      if (cat_panels.size() > 1 && (lk.empty() || (label_counts[lk] > 1 && lk == normalize_addon_cat_key(cat_name)))) {
+        return addon_fallback_panel_label(pt);
+      }
+      return std::string(pt->label);
+    };
+
+    if (sort_active) {
+      std::sort(cat_panels.begin(),
+                cat_panels.end(),
+                [&](const PanelType *a, const PanelType *b) {
+                  const std::string la = effective_label(a);
+                  const std::string lb = effective_label(b);
+                  return addon_name_less(la, lb, sort_desc);
+                });
+    }
+
+    /* Deduplicate single-panel default categories whose label repeats the category name. */
+    if (!grp->is_custom && cat_panels.size() == 1) {
+      PanelType *only_pt = cat_panels[0];
+      if (only_pt->label[0] != '\0' && addon_strings_iequals(only_pt->label, cat_name)) {
+        Panel *direct_panel = ui::panel_find_by_type(&region->panels, only_pt);
+        if (direct_panel == nullptr) {
+          for (Panel &p : region->panels) {
+            if (STREQ(p.panelname, only_pt->idname)) {
+              p.type = only_pt;
+              direct_panel = &p;
+              break;
+            }
+          }
+        }
+        const int width = panel_draw_width_from_max_width_get(region, only_pt, max_panel_width);
+        if (direct_panel && ui::panel_is_dragging(direct_panel)) {
+          update_tot_size = false;
+        }
+        const int prev_flag = only_pt->flag;
+        if (direct_panel == nullptr) {
+          only_pt->flag |= PANEL_TYPE_DEFAULT_CLOSED;
+        }
+        ed_panel_draw(C,
+                      region,
+                      &region->panels,
+                      only_pt,
+                      direct_panel,
+                      width,
+                      em,
+                      nullptr,
+                      search_filter,
+                      wm::OpCallContext::InvokeRegionWin,
+                      v3d_area,
+                      v3d_win);
+        only_pt->flag = prev_flag;
+        if (sort_active) {
+          if (Panel *placed = ui::panel_find_by_type(&region->panels, only_pt)) {
+            placed->sortorder = top_sort_order++;
+          }
+        }
+        continue;
+      }
+    }
+
+    PanelType *cat_pt = get_or_create_addon_category_panel_type(
+        cat_name, grp->is_custom, cat_panels.is_empty());
 
     Panel *cat_panel = ui::panel_find_by_type(&region->panels, cat_pt);
     if (cat_panel == nullptr) {
@@ -4032,17 +4806,40 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
       update_tot_size = false;
     }
 
+    if (cat_panels.is_empty() && cat_pt->draw != nullptr) {
+      ed_panel_draw(C,
+                    region,
+                    &region->panels,
+                    cat_pt,
+                    cat_panel,
+                    width,
+                    em,
+                    nullptr,
+                    search_filter,
+                    wm::OpCallContext::InvokeRegionWin);
+      if (sort_active) {
+        if (Panel *placed = ui::panel_find_by_type(&region->panels, cat_pt)) {
+          placed->sortorder = top_sort_order++;
+        }
+      }
+      continue;
+    }
+
     ui::Block *block = block_begin(C, region, cat_pt->idname, ui::EmbossType::Emboss);
     bool open = false;
     cat_panel = panel_begin(region, &region->panels, block, cat_pt, cat_panel, &open);
     cat_panel->runtime->layout_panels.clear();
     cat_panel->labelofs = 0;
+    if (sort_active) {
+      cat_panel->sortorder = top_sort_order++;
+    }
     if (search_filter_active) {
       block_apply_search_filter(block, search_filter);
     }
     block_end(C, block, true);
 
     if (open || search_filter_active) {
+      int child_sort_order = 0;
       for (PanelType *pt : cat_panels) {
         Panel *child_panel = ui::panel_find_by_type(&cat_panel->children, pt);
         if (child_panel == nullptr) {
@@ -4053,6 +4850,13 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
               break;
             }
           }
+        }
+        char saved_label[BKE_ST_MAXNAME];
+        STRNCPY_UTF8(saved_label, pt->label);
+        const std::string eff = effective_label(pt);
+        const bool swapped_label = (eff != saved_label);
+        if (swapped_label) {
+          STRNCPY_UTF8(pt->label, eff.c_str());
         }
         ed_panel_draw(C,
                       region,
@@ -4066,6 +4870,14 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
                       wm::OpCallContext::InvokeRegionWin,
                       v3d_area,
                       v3d_win);
+        if (swapped_label) {
+          STRNCPY_UTF8(pt->label, saved_label);
+        }
+        if (sort_active) {
+          if (Panel *placed_child = ui::panel_find_by_type(&cat_panel->children, pt)) {
+            placed_child->sortorder = child_sort_order++;
+          }
+        }
       }
     }
 

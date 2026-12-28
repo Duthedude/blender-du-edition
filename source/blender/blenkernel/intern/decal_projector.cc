@@ -217,7 +217,8 @@ void BKE_decal_material_ensure_nodetree(Material *ma)
     return;
   }
   if (!ma->nodetree) {
-    ma->nodetree = bke::node_tree_add_tree(nullptr, "Shader Nodetree", "ShaderNodeTree");
+    ma->nodetree = bke::node_tree_add_tree_embedded(
+        nullptr, &ma->id, "Shader Nodetree", "ShaderNodeTree");
     ma->use_nodes = 1;
   }
   bNodeTree *ntree = ma->nodetree;

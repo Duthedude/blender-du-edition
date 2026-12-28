@@ -58,6 +58,7 @@ void forward_lighting_eval(KernelGlobals &kg,
     ctx.thickness = thickness;
     ctx.rts_override_idx = -1;
     ctx.rts_override_vis = 1.0f;
+    ctx.cloud_sun_vis = 1.0f;
 
     /* TODO(fclem): If transmission (no SSS) is present, we could reduce LIGHT_CLOSURE_EVAL_COUNT
      * by 1 for this evaluation and skip evaluating the transmission closure twice. */

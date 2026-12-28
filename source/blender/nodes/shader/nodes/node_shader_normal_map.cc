@@ -96,6 +96,27 @@ static int gpu_shader_normal_map(GPUMaterial *mat,
     newnormal = GPU_uniform(in[1]);
   }
 
+  const char *input_fn_name = (nm->base == SHD_NORMAL_MAP_BASE_DISPLACED) ?
+                                  "input_normal_displaced" :
+                                  "input_normal_original";
+
+  GPUNodeLink *input_normal;
+  GPU_link(mat, input_fn_name, GPU_shading_data(), &input_normal);
+
+  /* When fed by a Triplanar-projected Image Texture in Tangent Space, the Image Texture node
+   * already resolved Whiteout/RNM world-space normal blending (including DirectX Y-flip) with
+   * zero UV / CD_TANGENT requirement. */
+  if (node_shader_is_triplanar_normal_input(node)) {
+    GPU_link(mat, "color_to_normal_new_shading", newnormal, &newnormal);
+    GPU_link(mat,
+             "node_normal_map_triplanar_mix",
+             strength,
+             newnormal,
+             input_normal,
+             &out[0].link);
+    return true;
+  }
+
   const char *color_to_normal_fnc_name = "color_to_normal_new_shading";
   if (ELEM(nm->space, SHD_SPACE_BLENDER_OBJECT, SHD_SPACE_BLENDER_WORLD)) {
     color_to_normal_fnc_name = "color_to_blender_normal_new_shading";
@@ -106,13 +127,6 @@ static int gpu_shader_normal_map(GPUMaterial *mat,
   if (nm->convention == SHD_NORMAL_MAP_CONVENTION_DIRECTX) {
     GPU_link(mat, "color_invert_green_channel", newnormal, &newnormal);
   }
-
-  const char *input_fn_name = (nm->base == SHD_NORMAL_MAP_BASE_DISPLACED) ?
-                                  "input_normal_displaced" :
-                                  "input_normal_original";
-
-  GPUNodeLink *input_normal;
-  GPU_link(mat, input_fn_name, GPU_shading_data(), &input_normal);
 
   switch (nm->space) {
     case SHD_SPACE_TANGENT:

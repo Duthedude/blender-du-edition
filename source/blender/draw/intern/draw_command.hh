@@ -124,6 +124,9 @@ enum class Type : uint8_t {
   /** Special commands stored in separate buffers. */
   SubPass,
   DrawMulti,
+
+  /* Appended at end to preserve enum ABI values across incremental builds. */
+  DrawIndirectCount,
 };
 
 /**
@@ -430,6 +433,24 @@ struct DrawIndirect {
   std::string serialize() const;
 };
 
+struct DrawIndirectCountArgs {
+  gpu::StorageBuf *indirect_buf = nullptr;
+  gpu::StorageBuf *count_buf = nullptr;
+  uint32_t count_offset = 0;
+  uint32_t max_draw_count = 0;
+  uint32_t stride = 16;
+  /* Appended at end to preserve ABI layout. */
+  uint32_t indirect_offset = 0;
+};
+
+struct DrawIndirectCount {
+  gpu::Batch *batch;
+  const DrawIndirectCountArgs *args;
+
+  void execute(RecordingState &state) const;
+  std::string serialize() const;
+};
+
 struct Dispatch {
   bool is_reference;
   union {
@@ -525,6 +546,7 @@ union Undetermined {
   Draw draw;
   DrawMulti draw_multi;
   DrawIndirect draw_indirect;
+  DrawIndirectCount draw_indirect_count;
   Dispatch dispatch;
   DispatchIndirect dispatch_indirect;
   Barrier barrier;

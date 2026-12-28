@@ -325,6 +325,8 @@ class PassBase {
   void draw_procedural_indirect(GPUPrimType primitive,
                                 StorageBuffer<DrawCommand, true> &indirect_buffer,
                                 ResourceID res_id = {0});
+  void draw_procedural_indirect_count(GPUPrimType primitive,
+                                      const command::DrawIndirectCountArgs &args);
 
   /**
    * Record a compute dispatch call.
@@ -657,6 +659,7 @@ template<class T> inline command::Undetermined &PassBase<T>::create_command(comm
            Type::DispatchIndirect,
            Type::Draw,
            Type::DrawIndirect,
+           Type::DrawIndirectCount,
            Type::TextureCopy))
   {
     is_empty_ = false;
@@ -740,6 +743,8 @@ void PassBase<T>::warm_shader_specialization(command::RecordingState &state) con
         break;
       case command::Type::DrawIndirect:
         break;
+      case command::Type::DrawIndirectCount:
+        break;
       case command::Type::Dispatch:
         break;
       case command::Type::DispatchIndirect:
@@ -803,6 +808,9 @@ template<class T> void PassBase<T>::submit(command::RecordingState &state) const
         break;
       case command::Type::DrawIndirect:
         commands_[header.index].draw_indirect.execute(state);
+        break;
+      case command::Type::DrawIndirectCount:
+        commands_[header.index].draw_indirect_count.execute(state);
         break;
       case command::Type::Dispatch:
         commands_[header.index].dispatch.execute(state);
@@ -869,6 +877,9 @@ template<class T> std::string PassBase<T>::serialize(std::string line_prefix) co
         break;
       case Type::DrawIndirect:
         ss << line_prefix << commands_[header.index].draw_indirect.serialize() << std::endl;
+        break;
+      case Type::DrawIndirectCount:
+        ss << line_prefix << commands_[header.index].draw_indirect_count.serialize() << std::endl;
         break;
       case Type::Dispatch:
         ss << line_prefix << commands_[header.index].dispatch.serialize() << std::endl;
@@ -1004,6 +1015,15 @@ inline void PassBase<T>::draw_procedural_indirect(
     GPUPrimType primitive, StorageBuffer<DrawCommand, true> &indirect_buffer, ResourceID res_id)
 {
   this->draw_indirect(procedural_batch_get(primitive), indirect_buffer, res_id);
+}
+
+template<class T>
+inline void PassBase<T>::draw_procedural_indirect_count(
+    GPUPrimType primitive, const command::DrawIndirectCountArgs &args)
+{
+  BLI_assert(shader_);
+  create_command(Type::DrawIndirectCount).draw_indirect_count = {procedural_batch_get(primitive),
+                                                                 &args};
 }
 
 /** \} */

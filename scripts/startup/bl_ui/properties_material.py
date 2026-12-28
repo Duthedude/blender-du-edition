@@ -412,6 +412,43 @@ class MATERIAL_PT_hdrp_surface_inputs(MaterialButtonsPanel, Panel):
 
         layout.separator(factor=0.45)
         uv_col = layout.column(align=False)
+        _draw_hdrp_prop_row(uv_col, mat, "hdrp_mapping_mode", "Mapping")
+        if mat.hdrp_mapping_mode != 'UV':
+            sp = uv_col.split(factor=_HDRP_SPLIT, align=False)
+            sp.label(text="Space")
+            sp_row = sp.row(align=True)
+            sp_row.scale_y = 0.85
+            sp_row.prop(mat, "hdrp_triplanar_space", expand=True)
+
+            if mat.hdrp_mapping_mode == 'PLANAR':
+                ax = uv_col.split(factor=_HDRP_SPLIT, align=False)
+                ax.label(text="Axis")
+                ax_row = ax.row(align=True)
+                ax_row.scale_y = 0.85
+                ax_row.prop(mat, "hdrp_triplanar_axis", expand=True)
+            else:
+                _draw_hdrp_pair_row(
+                    uv_col, mat, "Blend",
+                    "hdrp_triplanar_blend", "Sharp",
+                    "hdrp_triplanar_height_contrast", "Height",
+                    slider1=False, slider2=False,
+                )
+                md = uv_col.split(factor=_HDRP_SPLIT, align=False)
+                md.label(text="Quality")
+                md_row = md.row(align=True)
+                md_row.scale_y = 0.85
+                md_row.prop(mat, "hdrp_triplanar_sample_mode", text="")
+                md_row.prop(mat, "hdrp_triplanar_normal_blend", text="")
+
+            _draw_hdrp_prop_row(uv_col, mat, "hdrp_triplanar_rotation", "Rotation")
+            at = uv_col.split(factor=_HDRP_SPLIT, align=False)
+            at.label(text="Anti-Tiling")
+            at_row = at.row(align=True)
+            at_row.prop(mat, "hdrp_triplanar_anti_tile", text="")
+            if mat.hdrp_triplanar_anti_tile:
+                at_row.prop(mat, "hdrp_triplanar_anti_tile_scale", text="Scale")
+                at_row.prop(mat, "hdrp_triplanar_anti_tile_jitter", text="Jitter", slider=True)
+
         _draw_hdrp_vec2_row(uv_col, mat, "hdrp_tiling", "Tiling")
         _draw_hdrp_vec2_row(uv_col, mat, "hdrp_offset", "Offset")
 
@@ -818,6 +855,9 @@ class MATERIAL_PT_decal(MaterialButtonsPanel, Panel):
 
         if not mat.is_decal or not mat.decal_settings:
             return
+
+        row_se = layout.row(align=True)
+        row_se.operator("object.decal_open_shader_editor", text="Edit in Shader Editor", icon='NODETREE')
 
         layout.separator(factor=0.5)
         draw_decal_base(layout, mat.decal_settings)

@@ -104,6 +104,36 @@ void VKCommandBufferWrapper::draw_indirect(VkBuffer buffer,
   functions->vkCmdDrawIndirect(vk_command_buffer_, buffer, offset, draw_count, stride);
 }
 
+void VKCommandBufferWrapper::draw_indirect_count(VkBuffer buffer,
+                                                 VkDeviceSize offset,
+                                                 VkBuffer count_buffer,
+                                                 VkDeviceSize count_buffer_offset,
+                                                 uint32_t max_draw_count,
+                                                 uint32_t stride)
+{
+  if (functions->vkCmdDrawIndirectCount != nullptr) {
+    functions->vkCmdDrawIndirectCount(vk_command_buffer_,
+                                      buffer,
+                                      offset,
+                                      count_buffer,
+                                      count_buffer_offset,
+                                      max_draw_count,
+                                      stride);
+  }
+  else if (functions->vkCmdDrawIndirectCountKHR != nullptr) {
+    functions->vkCmdDrawIndirectCountKHR(vk_command_buffer_,
+                                         buffer,
+                                         offset,
+                                         count_buffer,
+                                         count_buffer_offset,
+                                         max_draw_count,
+                                         stride);
+  }
+  else {
+    fprintf(stderr, "VKCommandBufferWrapper::draw_indirect_count: entry point unavailable!\n");
+  }
+}
+
 void VKCommandBufferWrapper::draw_indexed_indirect(VkBuffer buffer,
                                                    VkDeviceSize offset,
                                                    uint32_t draw_count,

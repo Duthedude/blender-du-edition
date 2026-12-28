@@ -29,10 +29,12 @@
 #include "BKE_main.hh"
 #include "BKE_material.hh"
 #include "BKE_object.hh"
+#include "BKE_object_types.hh"
 #include "BKE_report.hh"
 
 #include "DEG_depsgraph.hh"
 #include "DEG_depsgraph_build.hh"
+#include "DEG_depsgraph_query.hh"
 
 #include "ED_object.hh"
 #include "ED_outliner.hh"
@@ -345,8 +347,8 @@ static bool allow_parenting_without_modifier_key(SpaceOutliner *space_outliner)
 {
   switch (space_outliner->outlinevis) {
     case SO_VIEW_LAYER:
-      return space_outliner->filter & SO_FILTER_NO_COLLECTION;
     case SO_SCENES:
+      /* Unity-style hierarchy: drag object onto object directly parents without holding Shift. */
       return true;
     default:
       return false;
@@ -381,6 +383,11 @@ static bool parent_drop_poll(bContext *C, wmDrag *drag, const wmEvent *event)
     return false;
   }
 
+  /* Hold Ctrl to link/move collections instead of parenting. */
+  if ((event->modifier & KM_CTRL) != 0) {
+    return false;
+  }
+
   if (!allow_parenting_without_modifier_key(space_outliner)) {
     if ((event->modifier & (KM_SHIFT | KM_CTRL)) != KM_SHIFT) {
       return false;
@@ -390,6 +397,16 @@ static bool parent_drop_poll(bContext *C, wmDrag *drag, const wmEvent *event)
   TreeElement *te = outliner_drop_find(C, event);
   if (!te) {
     return false;
+  }
+
+  /* In custom sort mode, allow dropping on top/bottom thin edges to reorder siblings instead of
+   * parenting; dropping on the center of an object row always parents. */
+  if (space_outliner->sort_method == SO_SORT_CUSTOM) {
+    TreeElementInsertType insert_type = TE_INSERT_INTO;
+    outliner_drop_insert_find(C, event->xy, &insert_type);
+    if (insert_type != TE_INSERT_INTO) {
+      return false;
+    }
   }
 
   const Main *bmain = CTX_data_main(C);
@@ -429,6 +446,8 @@ static void parent_drop_set_parents(bContext *C,
   bool parent_set = false;
   bool linked_objects = false;
 
+  Collection *parent_col = BKE_collection_object_find(bmain, scene, nullptr, parent);
+
   for (wmDragID *drag_id = drag; drag_id; drag_id = drag_id->next) {
     if (GS(drag_id->id->name) == ID_OB) {
       Object *object = id_cast<Object *>(drag_id->id);
@@ -443,6 +462,28 @@ static void parent_drop_set_parents(bContext *C,
               reports, C, scene, object, parent, parent_type, false, keep_transform, nullptr))
       {
         parent_set = true;
+
+        /* Keep child in the parent's collection (Unity hierarchy: no greyed-out duplicate row). */
+        if (parent_col != nullptr && ID_IS_EDITABLE(parent_col) &&
+            !ID_IS_OVERRIDE_LIBRARY(parent_col) &&
+            !BKE_collection_has_object(parent_col, object))
+        {
+          Collection *from_col = collection_parent_from_ID(drag_id->from_parent);
+          if (from_col != nullptr && from_col != parent_col && ID_IS_EDITABLE(from_col) &&
+              !ID_IS_OVERRIDE_LIBRARY(from_col))
+          {
+            BKE_collection_object_move(bmain, scene, parent_col, from_col, object);
+            for (Object *ob_iter = bmain->objects.first(); ob_iter;
+                 ob_iter = static_cast<Object *>(ob_iter->id.next))
+            {
+              if (BKE_object_is_child_recursive(object, ob_iter) &&
+                  BKE_collection_has_object(from_col, ob_iter))
+              {
+                BKE_collection_object_move(bmain, scene, parent_col, from_col, ob_iter);
+              }
+            }
+          }
+        }
       }
     }
   }
@@ -452,9 +493,11 @@ static void parent_drop_set_parents(bContext *C,
   }
 
   if (parent_set) {
+    BKE_main_collection_sync(bmain);
     DEG_relations_tag_update(bmain);
     WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
     WM_event_add_notifier(C, NC_OBJECT | ND_PARENT, nullptr);
+    WM_event_add_notifier(C, NC_SCENE | ND_LAYER_CONTENT, scene);
   }
 }
 
@@ -560,12 +603,18 @@ static wmOperatorStatus parent_clear_invoke(bContext *C, wmOperator * /*op*/, co
     return OPERATOR_CANCELLED;
   }
 
+  /* Ensure evaluated world matrices are up-to-date before keeping transforms on unparent. */
+  Depsgraph *depsgraph = CTX_data_ensure_evaluated_depsgraph(C);
+
   ListBaseT<wmDrag> *lb = static_cast<ListBaseT<wmDrag> *>(event->customdata);
   wmDrag *drag = lb->first();
 
   for (wmDragID &drag_id : drag->ids) {
     if (GS(drag_id.id->name) == ID_OB) {
       Object *object = id_cast<Object *>(drag_id.id);
+      if (const Object *ob_eval = DEG_get_evaluated(depsgraph, object)) {
+        object->runtime->object_to_world = ob_eval->object_to_world();
+      }
 
       object::parent_clear(bmain,
                            object,
@@ -1587,6 +1636,15 @@ static wmOperatorStatus collection_drop_invoke(bContext *C,
     }
   }
 
+  /* Unity-style unparent: dragging a child object onto a Collection row unparents it while
+   * keeping its exact world position/rotation/scale (unless Ctrl-linking or parent is also dragged). */
+  const bool drop_unparents_to_collection = is_collection_element(data.te) &&
+                                            ((event->modifier & KM_CTRL) == 0);
+  Depsgraph *depsgraph_unparent = nullptr;
+  if (drop_unparents_to_collection) {
+    depsgraph_unparent = CTX_data_ensure_evaluated_depsgraph(C);
+  }
+
   for (wmDragID &drag_id : drag->ids) {
     /* Ctrl enables linking, so we don't need a from collection then. */
     Collection *from = ((event->modifier & (KM_SHIFT | KM_CTRL)) == KM_CTRL) ?
@@ -1596,6 +1654,26 @@ static wmOperatorStatus collection_drop_invoke(bContext *C,
     if (GS(drag_id.id->name) == ID_OB) {
       /* Move/link object into collection. */
       Object *object = id_cast<Object *>(drag_id.id);
+
+      if (drop_unparents_to_collection && object->parent != nullptr &&
+          BKE_id_is_editable(bmain, &object->id))
+      {
+        bool parent_also_dragged = false;
+        for (wmDragID &other_id : drag->ids) {
+          if (other_id.id == &object->parent->id) {
+            parent_also_dragged = true;
+            break;
+          }
+        }
+        if (!parent_also_dragged) {
+          if (const Object *ob_eval = DEG_get_evaluated(depsgraph_unparent, object)) {
+            object->runtime->object_to_world = ob_eval->object_to_world();
+          }
+          object::parent_clear(bmain, object, object::CLEAR_PARENT_KEEP_TRANSFORM);
+          WM_event_add_notifier(C, NC_OBJECT | ND_TRANSFORM, nullptr);
+          WM_event_add_notifier(C, NC_OBJECT | ND_PARENT, nullptr);
+        }
+      }
 
       if (from) {
         BKE_collection_object_move(bmain, scene, data.to, from, object);

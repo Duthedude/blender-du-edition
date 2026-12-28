@@ -41,6 +41,9 @@
 #include "WM_api.hh"
 #include "WM_types.hh"
 
+#include "RNA_access.hh"
+#include "RNA_define.hh"
+
 #include "ED_screen.hh"
 #include "ED_space_api.hh"
 #include "ED_transform_snap_object_context.hh"
@@ -105,6 +108,8 @@ enum {
   WALK_MODAL_DIR_LOCAL_UP_STOP,
   WALK_MODAL_DIR_LOCAL_DOWN,
   WALK_MODAL_DIR_LOCAL_DOWN_STOP,
+  WALK_MODAL_PAN_ENABLE,
+  WALK_MODAL_PAN_DISABLE,
 };
 
 enum eWalkDirectionFlag {
@@ -173,6 +178,9 @@ void walk_modal_keymap(wmKeyConfig *keyconf)
       {WALK_MODAL_DIR_LOCAL_DOWN_STOP, "LOCAL_DOWN_STOP", 0, "Stop Move Local Down", ""},
 
       {WALK_MODAL_TELEPORT, "TELEPORT", 0, "Teleport", "Move forward a few units at once"},
+
+      {WALK_MODAL_PAN_ENABLE, "PAN_ENABLE", 0, "Pan", "Pan along the current view plane"},
+      {WALK_MODAL_PAN_DISABLE, "PAN_DISABLE", 0, "Pan (Off)", "Resume view rotation"},
 
       {WALK_MODAL_ACCELERATE, "ACCELERATE", 0, "Accelerate", ""},
       {WALK_MODAL_DECELERATE, "DECELERATE", 0, "Decelerate", ""},
@@ -254,6 +262,8 @@ struct WalkInfo {
 
   eWalkState state;
   bool redraw;
+  /** Unity-style hold-RMB fly mode: confirm on RMB release, no crosshair, always free-fly. */
+  bool hold_rmb;
 
   /**
    * Needed for auto-key-framing, when animation isn't playing, only keyframe on confirmation.
@@ -331,6 +341,23 @@ struct WalkInfo {
 
   /** To use for fast/slow speeds. */
   float speed_factor;
+
+  /** Unity-style Camera Navigation physics (easing, acceleration, speed range). */
+  bool use_easing;
+  float easing_duration;
+  bool use_acceleration;
+  float acceleration_speed;
+  float speed_min;
+  float speed_max;
+  float current_vel[3];
+  float move_hold_time;
+  /** Unity-style RMB release coasting: ungrab cursor and let easing smoothly decelerate to 0. */
+  wmWindow *win;
+  bool cursor_grabbed;
+  bool rmb_coasting;
+  bool pass_through_on_confirm;
+  /** When true (MMB held), pan along the current view plane instead of rotating. */
+  bool pan_view;
 
   eWalkLockState zlock;
   /** Nicer dynamics. */
@@ -586,12 +613,31 @@ static bool initWalkInfo(bContext *C, WalkInfo *walk, wmOperator *op, const int 
   const float userdef_jump_height = U.walk_navigation.jump_height / walk->grid;
   const float userdef_view_height = U.walk_navigation.view_height / walk->grid;
 
-  if (fabsf(U.walk_navigation.walk_speed - g_walk.userdef_speed) > 0.1f ||
-      fabsf(walk->grid - g_walk.grid) > FLT_EPSILON)
-  {
-    g_walk.base_speed = U.walk_navigation.walk_speed / walk->grid;
-    g_walk.userdef_speed = U.walk_navigation.walk_speed;
-  }
+  walk->speed_min = (U.walk_navigation.walk_speed_min > 0.0f) ? U.walk_navigation.walk_speed_min :
+                                                              0.001f;
+  walk->speed_max = (U.walk_navigation.walk_speed_max > walk->speed_min) ?
+                        U.walk_navigation.walk_speed_max :
+                        max_ff(walk->speed_min + 0.001f, 20.0f);
+  walk->use_easing = (U.walk_navigation.flag & USER_WALK_EASING) != 0;
+  walk->easing_duration = (U.walk_navigation.easing_duration > 0.0f) ?
+                              U.walk_navigation.easing_duration :
+                              0.25f;
+  walk->use_acceleration = (U.walk_navigation.flag & USER_WALK_ACCELERATION) != 0;
+  walk->acceleration_speed = (U.walk_navigation.acceleration_speed > 0.0f) ?
+                                 U.walk_navigation.acceleration_speed :
+                                 1.0f;
+  zero_v3(walk->current_vel);
+  walk->move_hold_time = 0.0f;
+  walk->win = win;
+  walk->cursor_grabbed = false;
+  walk->rmb_coasting = false;
+  walk->pass_through_on_confirm = false;
+  walk->pan_view = false;
+
+  const float clamped_user_speed = clamp_f(
+      U.walk_navigation.walk_speed, walk->speed_min, walk->speed_max);
+  g_walk.base_speed = clamped_user_speed / walk->grid;
+  g_walk.userdef_speed = clamped_user_speed;
 
   if (fabsf(userdef_jump_height - g_walk.userdef_jump_height) > 0.1f ||
       fabsf(walk->grid - g_walk.grid) > FLT_EPSILON)
@@ -606,12 +652,13 @@ static bool initWalkInfo(bContext *C, WalkInfo *walk, wmOperator *op, const int 
   walk->speed = 0.0f;
   walk->is_fast = false;
   walk->is_slow = false;
+  walk->hold_rmb = RNA_boolean_get(op->ptr, "hold_rmb");
 
   /* User preference settings. */
   walk->teleport.duration = U.walk_navigation.teleport_time;
   walk->mouse_speed = U.walk_navigation.mouse_speed;
 
-  if (U.walk_navigation.flag & USER_WALK_GRAVITY) {
+  if (!walk->hold_rmb && (U.walk_navigation.flag & USER_WALK_GRAVITY)) {
     walk_navigation_mode_set(walk, WALK_MODE_GRAVITY);
   }
   else {
@@ -658,8 +705,12 @@ static bool initWalkInfo(bContext *C, WalkInfo *walk, wmOperator *op, const int 
 
   walk->time_lastdraw = BLI_time_now_seconds();
 
-  walk->draw_handle_pixel = ED_region_draw_cb_activate(
-      walk->region->runtime->type, drawWalkPixel, walk, REGION_DRAW_POST_PIXEL);
+  walk->draw_handle_pixel = walk->hold_rmb ?
+                                nullptr :
+                                ED_region_draw_cb_activate(walk->region->runtime->type,
+                                                           drawWalkPixel,
+                                                           walk,
+                                                           REGION_DRAW_POST_PIXEL);
 
   walk->rv3d->rflag |= RV3D_NAVIGATING;
 
@@ -672,6 +723,7 @@ static bool initWalkInfo(bContext *C, WalkInfo *walk, wmOperator *op, const int 
   copy_v2_v2_int(walk->prev_mval, mval);
 
   WM_cursor_grab_enable(win, WM_CURSOR_WRAP_NONE, &walk->region->winrct, true);
+  walk->cursor_grabbed = true;
 
   return true;
 }
@@ -708,7 +760,9 @@ static wmOperatorStatus walkEnd(bContext *C, WalkInfo *walk)
 
   WM_event_timer_remove(CTX_wm_manager(C), win, walk->timer);
 
-  ED_region_draw_cb_exit(walk->region->runtime->type, walk->draw_handle_pixel);
+  if (walk->draw_handle_pixel) {
+    ED_region_draw_cb_exit(walk->region->runtime->type, walk->draw_handle_pixel);
+  }
 
   ed::transform::snap_object_context_destroy(walk->snap_context);
 
@@ -722,11 +776,15 @@ static wmOperatorStatus walkEnd(bContext *C, WalkInfo *walk)
   }
 #endif
 
-  WM_cursor_grab_disable(win, nullptr);
+  if (walk->cursor_grabbed) {
+    WM_cursor_grab_disable(win, nullptr);
+    walk->cursor_grabbed = false;
+  }
 
   if (walk->state == WALK_CONFIRM) {
+    const bool pass_through = walk->pass_through_on_confirm;
     MEM_delete(walk);
-    return OPERATOR_FINISHED;
+    return pass_through ? (OPERATOR_FINISHED | OPERATOR_PASS_THROUGH) : OPERATOR_FINISHED;
   }
 
   MEM_delete(walk);
@@ -735,6 +793,34 @@ static wmOperatorStatus walkEnd(bContext *C, WalkInfo *walk)
 
 static void walkEvent(WalkInfo *walk, const wmEvent *event)
 {
+  /* Unity-style RMB release coasting: smoothly finish easing deceleration without blocking the
+   * user's mouse cursor, and immediately resume flying on RMB press or pass through any click/key. */
+  if (walk->rmb_coasting) {
+    if (event->type == TIMER && event->customdata == walk->timer) {
+      walk->redraw = true;
+      return;
+    }
+    if (event->type == RIGHTMOUSE && event->val == KM_PRESS) {
+      walk->rmb_coasting = false;
+      walk->time_lastdraw = BLI_time_now_seconds();
+      copy_v2_v2_int(walk->prev_mval, event->mval);
+      if (!walk->cursor_grabbed && walk->win != nullptr) {
+        WM_cursor_grab_enable(walk->win, WM_CURSOR_WRAP_NONE, &walk->region->winrct, true);
+        walk->cursor_grabbed = true;
+      }
+      return;
+    }
+    if (ISMOUSE_MOTION(event->type) || event->type == EVT_MODAL_MAP || event->val == KM_RELEASE ||
+        event->type == TIMER)
+    {
+      return;
+    }
+    walk->rmb_coasting = false;
+    walk->pass_through_on_confirm = (event->type != WINDEACTIVATE);
+    walk->state = WALK_CONFIRM;
+    return;
+  }
+
   if (event->type == TIMER && event->customdata == walk->timer) {
     walk->redraw = true;
   }
@@ -811,22 +897,92 @@ static void walkEvent(WalkInfo *walk, const wmEvent *event)
   }
 #endif /* WITH_INPUT_NDOF */
   /* Handle modal key-map first. */
+  else if (walk->hold_rmb && event->type == MIDDLEMOUSE) {
+    if (event->val == KM_PRESS) {
+      walk->pan_view = true;
+    }
+    else if (event->val == KM_RELEASE) {
+      walk->pan_view = false;
+    }
+  }
+  else if (walk->hold_rmb &&
+           ((event->type == RIGHTMOUSE && event->val == KM_RELEASE) ||
+            event->type == WINDEACTIVATE))
+  {
+    walk->pan_view = false;
+    const bool can_coast = (event->type == RIGHTMOUSE) && walk->use_easing &&
+                           (walk->easing_duration > 1e-4f) &&
+                           (walk->gravity_state == WALK_GRAVITY_STATE_OFF) &&
+                           (len_squared_v3(walk->current_vel) > 1e-6f);
+    if (can_coast) {
+      walk->active_directions = eWalkDirectionFlag(0);
+      walk->moffset[0] = 0;
+      walk->moffset[1] = 0;
+      walk->move_hold_time = 0.0f;
+      if (walk->cursor_grabbed && walk->win != nullptr) {
+        WM_cursor_grab_disable(walk->win, nullptr);
+        walk->cursor_grabbed = false;
+      }
+      walk->rmb_coasting = true;
+    }
+    else {
+      walk->state = WALK_CONFIRM;
+    }
+  }
   else if (event->type == EVT_MODAL_MAP) {
     switch (event->val) {
       case WALK_MODAL_CANCEL: {
+        if (walk->hold_rmb && event->prev_type == RIGHTMOUSE) {
+          if (event->prev_val == KM_RELEASE) {
+            walk->pan_view = false;
+            const bool can_coast = walk->use_easing && (walk->easing_duration > 1e-4f) &&
+                                   (walk->gravity_state == WALK_GRAVITY_STATE_OFF) &&
+                                   (len_squared_v3(walk->current_vel) > 1e-6f);
+            if (can_coast) {
+              walk->active_directions = eWalkDirectionFlag(0);
+              walk->moffset[0] = 0;
+              walk->moffset[1] = 0;
+              walk->move_hold_time = 0.0f;
+              if (walk->cursor_grabbed && walk->win != nullptr) {
+                WM_cursor_grab_disable(walk->win, nullptr);
+                walk->cursor_grabbed = false;
+              }
+              walk->rmb_coasting = true;
+            }
+            else {
+              walk->state = WALK_CONFIRM;
+            }
+          }
+          break;
+        }
         walk->state = WALK_CANCEL;
         break;
       }
       case WALK_MODAL_CONFIRM: {
+        if (walk->hold_rmb) {
+          break;
+        }
         walk->state = WALK_CONFIRM;
         break;
       }
       case WALK_MODAL_ACCELERATE: {
-        g_walk.base_speed *= 1.0f + (walk->is_slow ? 0.01f : 0.1f);
+        const float min_base = walk->speed_min / walk->grid;
+        const float max_base = walk->speed_max / walk->grid;
+        g_walk.base_speed = clamp_f(
+            g_walk.base_speed * (1.0f + (walk->is_slow ? 0.02f : 0.15f)), min_base, max_base);
+        U.walk_navigation.walk_speed = clamp_f(
+            g_walk.base_speed * walk->grid, walk->speed_min, walk->speed_max);
+        g_walk.userdef_speed = U.walk_navigation.walk_speed;
         break;
       }
       case WALK_MODAL_DECELERATE: {
-        g_walk.base_speed /= 1.0f + (walk->is_slow ? 0.01f : 0.1f);
+        const float min_base = walk->speed_min / walk->grid;
+        const float max_base = walk->speed_max / walk->grid;
+        g_walk.base_speed = clamp_f(
+            g_walk.base_speed / (1.0f + (walk->is_slow ? 0.02f : 0.15f)), min_base, max_base);
+        U.walk_navigation.walk_speed = clamp_f(
+            g_walk.base_speed * walk->grid, walk->speed_min, walk->speed_max);
+        g_walk.userdef_speed = U.walk_navigation.walk_speed;
         break;
       }
         /* Implement WASD keys. */
@@ -957,7 +1113,25 @@ static void walkEvent(WalkInfo *walk, const wmEvent *event)
         break;
       }
 
+      case WALK_MODAL_PAN_ENABLE: {
+        walk->pan_view = true;
+        break;
+      }
+      case WALK_MODAL_PAN_DISABLE: {
+        walk->pan_view = false;
+        break;
+      }
+
       case WALK_MODAL_TELEPORT: {
+        if (walk->hold_rmb && event->prev_type == MIDDLEMOUSE) {
+          if (event->prev_val == KM_PRESS) {
+            walk->pan_view = true;
+          }
+          else if (event->prev_val == KM_RELEASE) {
+            walk->pan_view = false;
+          }
+          break;
+        }
         float loc[3], nor[3];
         float distance;
         const bool ret = walk_ray_cast(walk->rv3d, walk, loc, nor, &distance);
@@ -994,6 +1168,9 @@ static void walkEvent(WalkInfo *walk, const wmEvent *event)
 #undef JUMP_SPEED_MIN
 
       case WALK_MODAL_GRAVITY_TOGGLE: {
+        if (walk->hold_rmb) {
+          break;
+        }
         if (walk->navigation_mode == WALK_MODE_GRAVITY) {
           walk_navigation_mode_set(walk, WALK_MODE_FREE);
         }
@@ -1095,8 +1272,8 @@ static int walkApply(bContext *C, WalkInfo *walk, bool is_confirm)
   walk->moffset[0] = 0;
   walk->moffset[1] = 0;
 
-  /* Revert mouse. */
-  if (walk->is_reversed) {
+  /* Revert mouse (for look rotation only, never invert view-plane panning). */
+  if (walk->is_reversed && !walk->pan_view) {
     moffset[1] = -moffset[1];
   }
 
@@ -1110,8 +1287,11 @@ static int walkApply(bContext *C, WalkInfo *walk, bool is_confirm)
     walk->jump_height = WALK_JUMP_HEIGHT;
   }
 
+  const bool has_easing_vel = (walk->gravity_state == WALK_GRAVITY_STATE_OFF) &&
+                              (len_squared_v3(walk->current_vel) > 1e-10f);
+
   /* Should we redraw? */
-  if ((walk->active_directions) || moffset[0] || moffset[1] ||
+  if ((walk->active_directions) || has_easing_vel || moffset[0] || moffset[1] ||
       walk->zlock == WALK_AXISLOCK_STATE_ACTIVE || walk->gravity_state != WALK_GRAVITY_STATE_OFF ||
       walk->teleport.state == WALK_TELEPORT_STATE_ON || is_confirm)
   {
@@ -1149,7 +1329,19 @@ static int walkApply(bContext *C, WalkInfo *walk, bool is_confirm)
 
     copy_m3_m4(mat, rv3d->viewinv);
 
-    {
+    float pan_dvec[3] = {0.0f, 0.0f, 0.0f};
+    if (walk->pan_view) {
+      /* Pan along the current view plane (standard Unity/Blender Hand-pan direction). */
+      if (moffset[0] || moffset[1]) {
+        const float proj_y = max_ff(fabsf(rv3d->winmat[1][1]), 0.1f);
+        const float win_h = max_ff(float(region->winy), 1.0f);
+        const float pan_depth = max_ff(walk->speed * 2.0f, 0.01f);
+        const float pan_scale = (2.0f * pan_depth) / (win_h * proj_y);
+        madd_v3_v3fl(pan_dvec, rv3d->viewinv[0], float(moffset[0]) * pan_scale);
+        madd_v3_v3fl(pan_dvec, rv3d->viewinv[1], float(moffset[1]) * pan_scale);
+      }
+    }
+    else {
       /* Rotate about the X axis- look up/down. */
       if (moffset[1]) {
         float upvec[3];
@@ -1248,96 +1440,115 @@ static int walkApply(bContext *C, WalkInfo *walk, bool is_confirm)
       }
     }
 
-    /* WASD - 'move' translation code. */
-    if ((walk->active_directions) && (walk->gravity_state == WALK_GRAVITY_STATE_OFF)) {
-
-      short direction;
+    /* WASD - 'move' translation code with Unity-style Easing & Progressive Acceleration. */
+    if (walk->gravity_state == WALK_GRAVITY_STATE_OFF) {
+      float target_vel[3] = {0.0f, 0.0f, 0.0f};
       zero_v3(dvec);
 
-      if ((walk->active_directions & WALK_BIT_LOCAL_FORWARD) ||
-          (walk->active_directions & WALK_BIT_LOCAL_BACKWARD))
-      {
+      if (walk->active_directions) {
+        short direction;
+        float move_dir[3] = {0.0f, 0.0f, 0.0f};
 
-        direction = 0;
-
-        if (walk->active_directions & WALK_BIT_LOCAL_FORWARD) {
-          direction += 1;
-        }
-
-        if (walk->active_directions & WALK_BIT_LOCAL_BACKWARD) {
-          direction -= 1;
-        }
-
-        copy_v3_fl3(dvec_tmp, 0.0f, 0.0f, direction);
-        mul_m3_v3(mat, dvec_tmp);
-
-        if (walk->navigation_mode == WALK_MODE_GRAVITY) {
-          dvec_tmp[2] = 0.0f;
-        }
-
-        add_v3_v3(dvec, dvec_tmp);
-      }
-
-      if ((walk->active_directions & WALK_BIT_LOCAL_LEFT) ||
-          (walk->active_directions & WALK_BIT_LOCAL_RIGHT))
-      {
-
-        direction = 0;
-
-        if (walk->active_directions & WALK_BIT_LOCAL_LEFT) {
-          direction += 1;
-        }
-
-        if (walk->active_directions & WALK_BIT_LOCAL_RIGHT) {
-          direction -= 1;
-        }
-
-        dvec_tmp[0] = direction * rv3d->viewinv[0][0];
-        dvec_tmp[1] = direction * rv3d->viewinv[0][1];
-        dvec_tmp[2] = 0.0f;
-
-        add_v3_v3(dvec, dvec_tmp);
-      }
-
-      /* Up and down movement is only available in free mode, not gravity mode. */
-      if (walk->navigation_mode == WALK_MODE_FREE) {
-
-        if (walk->active_directions & (WALK_BIT_GLOBAL_UP | WALK_BIT_GLOBAL_DOWN)) {
-
+        if ((walk->active_directions & WALK_BIT_LOCAL_FORWARD) ||
+            (walk->active_directions & WALK_BIT_LOCAL_BACKWARD))
+        {
           direction = 0;
-
-          if (walk->active_directions & WALK_BIT_GLOBAL_UP) {
-            direction -= 1;
-          }
-
-          if (walk->active_directions & WALK_BIT_GLOBAL_DOWN) {
+          if (walk->active_directions & WALK_BIT_LOCAL_FORWARD) {
             direction += 1;
           }
-
+          if (walk->active_directions & WALK_BIT_LOCAL_BACKWARD) {
+            direction -= 1;
+          }
           copy_v3_fl3(dvec_tmp, 0.0f, 0.0f, direction);
-          add_v3_v3(dvec, dvec_tmp);
+          mul_m3_v3(mat, dvec_tmp);
+          if (walk->navigation_mode == WALK_MODE_GRAVITY) {
+            dvec_tmp[2] = 0.0f;
+          }
+          add_v3_v3(move_dir, dvec_tmp);
         }
 
-        if (walk->active_directions & (WALK_BIT_LOCAL_UP | WALK_BIT_LOCAL_DOWN)) {
-
+        if ((walk->active_directions & WALK_BIT_LOCAL_LEFT) ||
+            (walk->active_directions & WALK_BIT_LOCAL_RIGHT))
+        {
           direction = 0;
-
-          if (walk->active_directions & WALK_BIT_LOCAL_UP) {
-            direction -= 1;
-          }
-
-          if (walk->active_directions & WALK_BIT_LOCAL_DOWN) {
+          if (walk->active_directions & WALK_BIT_LOCAL_LEFT) {
             direction += 1;
           }
+          if (walk->active_directions & WALK_BIT_LOCAL_RIGHT) {
+            direction -= 1;
+          }
+          dvec_tmp[0] = direction * rv3d->viewinv[0][0];
+          dvec_tmp[1] = direction * rv3d->viewinv[0][1];
+          dvec_tmp[2] = 0.0f;
+          add_v3_v3(move_dir, dvec_tmp);
+        }
 
-          madd_v3_v3fl(dvec, rv3d->viewinv[1], direction);
+        /* Up and down movement is only available in free mode, not gravity mode. */
+        if (walk->navigation_mode == WALK_MODE_FREE) {
+          if (walk->active_directions & (WALK_BIT_GLOBAL_UP | WALK_BIT_GLOBAL_DOWN)) {
+            direction = 0;
+            if (walk->active_directions & WALK_BIT_GLOBAL_UP) {
+              direction -= 1;
+            }
+            if (walk->active_directions & WALK_BIT_GLOBAL_DOWN) {
+              direction += 1;
+            }
+            copy_v3_fl3(dvec_tmp, 0.0f, 0.0f, direction);
+            add_v3_v3(move_dir, dvec_tmp);
+          }
+
+          if (walk->active_directions & (WALK_BIT_LOCAL_UP | WALK_BIT_LOCAL_DOWN)) {
+            direction = 0;
+            if (walk->active_directions & WALK_BIT_LOCAL_UP) {
+              direction -= 1;
+            }
+            if (walk->active_directions & WALK_BIT_LOCAL_DOWN) {
+              direction += 1;
+            }
+            madd_v3_v3fl(move_dir, rv3d->viewinv[1], direction);
+          }
+        }
+
+        if (normalize_v3(move_dir) > 0.0f) {
+          walk->move_hold_time += time_redraw_clamped;
+          float eff_speed = walk->speed;
+          if (walk->use_acceleration) {
+            const float ramp_t = max_ff(0.0f, walk->move_hold_time - 0.12f);
+            const float accel_mult = min_ff(
+                1.0f + (ramp_t * 0.6f + ramp_t * ramp_t * 0.45f) * walk->acceleration_speed,
+                25.0f);
+            eff_speed *= accel_mult;
+          }
+          mul_v3_v3fl(target_vel, move_dir, eff_speed);
+        }
+        else {
+          walk->move_hold_time = 0.0f;
         }
       }
+      else {
+        walk->move_hold_time = 0.0f;
+      }
 
-      normalize_v3(dvec);
+      if (walk->use_easing && walk->easing_duration > 1e-4f) {
+        const float tau = max_ff(walk->easing_duration * 0.35f, 0.01f);
+        const float alpha = 1.0f - expf(-time_redraw_clamped / tau);
+        interp_v3_v3v3(walk->current_vel, walk->current_vel, target_vel, alpha);
+        const float stop_eps_sq = 1e-6f * max_ff(walk->speed * walk->speed, 1e-4f);
+        if (walk->active_directions == 0 && len_squared_v3(walk->current_vel) < stop_eps_sq) {
+          zero_v3(walk->current_vel);
+          if (walk->rmb_coasting) {
+            walk->rmb_coasting = false;
+            walk->state = WALK_CONFIRM;
+          }
+        }
+      }
+      else {
+        copy_v3_v3(walk->current_vel, target_vel);
+      }
 
       /* Apply movement. */
-      mul_v3_fl(dvec, walk->speed * time_redraw);
+      mul_v3_v3fl(dvec, walk->current_vel, time_redraw_clamped);
+      add_v3_v3(dvec, pan_dvec);
     }
 
     /* Stick to the floor. */
@@ -1456,7 +1667,7 @@ static int walkApply(bContext *C, WalkInfo *walk, bool is_confirm)
     }
 
     if (rv3d->persp == RV3D_CAMOB) {
-      walk->need_rotation_keyframe |= (moffset[0] || moffset[1] ||
+      walk->need_rotation_keyframe |= (((moffset[0] || moffset[1]) && !walk->pan_view) ||
                                        walk->zlock == WALK_AXISLOCK_STATE_ACTIVE);
       walk->need_translation_keyframe |= (len_squared_v3(dvec_tmp) > FLT_EPSILON);
       walkMoveCamera(
@@ -1543,6 +1754,8 @@ static void walk_draw_status(bContext *C, wmOperator *op)
 
   status.opmodal(
       IFACE_("Jump"), op->type, WALK_MODAL_JUMP, walk->gravity_state == WALK_GRAVITY_STATE_JUMP);
+
+  status.opmodal(IFACE_("Pan"), op->type, WALK_MODAL_PAN_ENABLE, walk->pan_view);
 
   status.opmodal(IFACE_("Teleport"),
                  op->type,
@@ -1679,6 +1892,14 @@ void VIEW3D_OT_walk(wmOperatorType *ot)
   /* NOTE: #OPTYPE_BLOCKING isn't used because this needs to grab & hide the cursor.
    * where as blocking confines the cursor to the window bounds, even when hidden. */
   ot->flag = 0;
+
+  PropertyRNA *prop = RNA_def_boolean(
+      ot->srna,
+      "hold_rmb",
+      false,
+      "Hold Right Mouse",
+      "Unity-style fly mode: confirm and exit immediately when Right Mouse is released");
+  RNA_def_property_flag(prop, PROP_SKIP_SAVE | PROP_HIDDEN);
 }
 
 /** \} */
