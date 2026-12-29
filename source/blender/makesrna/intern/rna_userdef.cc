@@ -6004,6 +6004,20 @@ static void rna_def_userdef_edit(BlenderRNA *brna)
                            "Collection Instance Empty Size",
                            "Display size of the empty when new collection instances are created");
 
+  prop = RNA_def_property(srna, "use_default_mesh_material", PROP_BOOLEAN, PROP_NONE);
+  RNA_def_property_boolean_sdna(prop, nullptr, "flag", USER_DEFAULT_MESH_MATERIAL);
+  RNA_def_property_ui_text(
+      prop,
+      "Default Prototype Material",
+      "Automatically assign the default Proto_GridBox Triplanar material to newly created meshes");
+
+  prop = RNA_def_property(srna, "default_mesh_material_image", PROP_STRING, PROP_FILEPATH);
+  RNA_def_property_string_sdna(prop, nullptr, "default_mesh_material_image");
+  RNA_def_property_ui_text(
+      prop,
+      "Default Material Texture",
+      "Custom texture for the default mesh material (leave empty for built-in Proto_GridBox_Color)");
+
   /* Text Editor */
 
   prop = RNA_def_property(srna, "use_text_edit_auto_close", PROP_BOOLEAN, PROP_NONE);

@@ -139,9 +139,16 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
     /* Material */
     if (b_id->id_type() == blender::ID_MA) {
       const blender::Material *b_mat = blender::id_cast<const blender::Material *>(b_id);
-      if ((b_mat->decal_flag & blender::MA_DECAL_IS_DECAL) == 0) {
+      if ((b_mat->decal_flag & blender::MA_DECAL_IS_DECAL) != 0) {
+        decals_need_sync_ = true;
+      }
+      else {
         shader_map.set_recalc(b_id);
       }
+    }
+    /* Image / Collection changes affecting decals */
+    else if (b_id->id_type() == blender::ID_IM || b_id->id_type() == blender::ID_GR) {
+      decals_need_sync_ = true;
     }
     /* Light */
     else if (b_id->id_type() == blender::ID_LA) {
@@ -167,7 +174,10 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
 
         /* Geometry (mesh, hair, volume). */
         if (can_have_geometry) {
-          if (updated_transform || updated_shading) {
+          const bool updated_params = (b_id->recalc &
+                                       (blender::ID_RECALC_SYNC_TO_EVAL |
+                                        blender::ID_RECALC_PARAMETERS)) != 0;
+          if (updated_transform || updated_shading || updated_params) {
             object_map.set_recalc(b_ob);
           }
 
@@ -235,9 +245,10 @@ void BlenderSync::sync_recalc(blender::Depsgraph &b_depsgraph,
       }
       shader_map.set_recalc(b_id);
     }
-    /* Scene */
+    /* Scene (also tagged on object delete/hide/unlink -> resync decals to clear ghosts). */
     else if (b_id->id_type() == blender::ID_SCE) {
       shader_map.set_recalc(b_id);
+      decals_need_sync_ = true;
     }
     /* Volume */
     else if (b_id->id_type() == blender::ID_VO) {

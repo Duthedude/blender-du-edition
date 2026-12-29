@@ -346,7 +346,9 @@ void main()
 
   gl_FragDepth = clamp(depth_f, 1e-7, 1.0);
   out_combined = float4(emission, 0.0); /* transmittance alpha 0.0 = opaque */
-  out_header = 1u | (3u << 4u);
+  uint mat_flags = uint(mat.normal_params.z + 0.5);
+  uint no_decal_bit = ((mat_flags & 128u) != 0u) ? (1u << 16u) : 0u;
+  out_header = 1u | (3u << 4u) | no_decal_bit;
   out_normal = vg_gbuf_normal_pack(wn);
   out_closure0 = vg_closure_color_pack(diff_col);
   out_closure1 = refl_pack;

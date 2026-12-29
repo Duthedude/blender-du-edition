@@ -108,6 +108,9 @@ static int vg_pp_debug_enum(const IDProperty *pp, const char *name)
     if (STREQ(s, "MATERIAL_PATH")) {
       return VG_DEBUG_MATERIAL_PATH;
     }
+    if (STREQ(s, "WIREFRAME")) {
+      return VG_DEBUG_WIREFRAME;
+    }
   }
   return VG_DEBUG_OFF;
 }
@@ -181,10 +184,9 @@ void VirtualGeometryModule::init()
     rt_lod_tris_ = std::clamp(vg_pp_int(pp, "vg_rt_lod_tris", 8000), 1000, 65000);
     debug_mode_ = vg_pp_debug_enum(pp, "vg_debug_view");
   }
-  if (!enabled_ && was_enabled) {
+  if (!enabled_ && (was_enabled || draw::vg::vg_paged_pool_get().needs_gpu_free())) {
     /* Immediately release all VG GPU buffers & paged cluster pool when disabled. */
     free_buffers();
-    prev_obmats_.clear();
     has_prev_persmat_ = false;
     frame_index_ = 0;
     draw::vg::vg_paged_pool_get().free_buffers();
@@ -479,16 +481,18 @@ void VirtualGeometryModule::accumulate_closures(eClosureBits &r_closure_bits,
   }
 }
 
-bool VirtualGeometryModule::sync_object(Object *ob,
+bool VirtualGeometryModule::sync_object(const ObjectHandle &ob_handle,
+                                        const int inst_i,
                                         Mesh *mesh,
-                                        uint32_t resource_id,
-                                        const float4x4 &obmat,
-                                        bool allow_auto,
-                                        bool force_vg)
+                                        const bool allow_auto,
+                                        const bool force_vg)
 {
+  Object *ob = ob_handle.object;
   if (!enabled_ || ob == nullptr || mesh == nullptr) {
     return false;
   }
+  const uint32_t resource_id = ob_handle.res_handle.sub_handle(inst_i).index();
+  const float4x4 &obmat = ob_handle.object_to_world(inst_i);
   draw::vg::VGPagedPool &pool = draw::vg::vg_paged_pool_get();
   const draw::vg::VGPoolEntry *entry = nullptr;
   if (BKE_mesh_vg_is_enabled(mesh)) {
@@ -524,13 +528,18 @@ bool VirtualGeometryModule::sync_object(Object *ob,
       const RTMaterialData md = inst_.rt_scene.extract_material_data(bl_mat, em_img, em_str_img);
       static_assert(sizeof(VGRTMat) == sizeof(RTMaterialData));
       std::memcpy(&vm, &md, sizeof(VGRTMat));
+      if (bl_mat != nullptr && (bl_mat->decal_flag & MA_DECAL_DISABLE_RECEIVE) != 0) {
+        const uint32_t fbits = uint32_t(vm.normal_params.z + 0.5f) | 128u;
+        vm.normal_params.z = float(fbits);
+      }
     }
     cpu_materials_.append(vm);
   }
 
-  auto prev_it = prev_obmats_.find(ob);
-  const float4x4 prev_obmat = (prev_it != prev_obmats_.end()) ? prev_it->second : obmat;
-  prev_obmats_[ob] = obmat;
+  float4x4 prev_obmat = obmat;
+  float4x4 next_obmat = obmat;
+  const bool obj_has_motion = inst_.velocity.get_object_motion(
+      ob_handle, inst_i, obmat, prev_obmat, next_obmat);
 
   const float sx = math::length(obmat[0].xyz());
   const float sy = math::length(obmat[1].xyz());
@@ -541,10 +550,18 @@ bool VirtualGeometryModule::sync_object(Object *ob,
   VGInstanceData idata = {};
   idata.obmat = obmat;
   idata.prev_obmat = prev_obmat;
+  idata.next_obmat = next_obmat;
+  uint32_t inst_flags = 0u;
+  if (neg_scale) {
+    inst_flags |= VG_INST_FLAG_NEG_SCALE;
+  }
+  if (obj_has_motion) {
+    inst_flags |= VG_INST_FLAG_HAS_MOTION;
+  }
   idata.cluster_info = uint4(entry->cluster_base,
                              entry->cluster_count,
                              resource_id & 0x7FFFFFFFu,
-                             neg_scale ? VG_INST_FLAG_NEG_SCALE : 0u);
+                             inst_flags);
   float ms = max_scale;
   uint32_t ms_bits = 0;
   std::memcpy(&ms_bits, &ms, sizeof(uint32_t));
@@ -628,6 +645,10 @@ void VirtualGeometryModule::render_prepass(View &view,
   u.winmat = winmat;
   u.prev_persmat = has_prev_persmat_ ? prev_persmat_ : persmat;
   u.next_persmat = persmat;
+  const eVelocityStep vel_next_step = inst_.velocity.next_step_get();
+  u.vel_cam_prev_persmat = (*inst_.velocity.camera_steps[STEP_PREVIOUS]).persmat;
+  u.vel_cam_curr_persmat = (*inst_.velocity.camera_steps[STEP_CURRENT]).persmat;
+  u.vel_cam_next_persmat = (*inst_.velocity.camera_steps[vel_next_step]).persmat;
   u.cam_pos_proj = float4(cam_pos, proj_scale);
   u.screen_params = float4(
       float(extent.x), float(extent.y), 1.0f / std::max(1, extent.x), 1.0f / std::max(1, extent.y));
@@ -641,8 +662,9 @@ void VirtualGeometryModule::render_prepass(View &view,
                         0,
                         debug_mode_);
   u.hzb_params = int4(extent.x, extent.y, hzb_mips, int(total_scene_clusters_));
+  const uint32_t u_flags = inst_.velocity.camera_has_motion() ? VG_UNIFORM_FLAG_CAM_MOTION : 0u;
   u.pool_params = uint4(
-      pool.total_data_words(), uint32_t(cpu_mat_map_.size()), pool.total_clusters(), 0u);
+      pool.total_data_words(), uint32_t(cpu_mat_map_.size()), pool.total_clusters(), u_flags);
   uniforms_ = u;
   uniforms_.push_update();
 
@@ -749,6 +771,7 @@ void VirtualGeometryModule::render_prepass(View &view,
   prepass_write_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
   prepass_write_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
   inst_.manager->submit(prepass_write_ps_, view);
+  inst_.tdr_split_point();
 
   /* 6. 2-Phase HZB Post-Pass: rebuild current-frame HiZ and recover disoccluded clusters
    * so fast camera pans/rotations never exhibit 1-frame occlusion pop-in. */
@@ -835,6 +858,7 @@ void VirtualGeometryModule::render_prepass(View &view,
       prepass_write_post_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
       prepass_write_post_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
       inst_.manager->submit(prepass_write_post_ps_, view);
+      inst_.tdr_split_point();
     }
   }
 
@@ -974,8 +998,8 @@ void VirtualGeometryModule::render_debug(View &view, int2 extent, gpu::Texture *
   }
   ensure_shaders();
   draw::vg::VGPagedPool &pool = draw::vg::vg_paged_pool_get();
-  if (!debug_sh_ || !vis_buf_ || !pool.clusters_buf() || !vis_clusters_buf_ || !overdraw_buf_ ||
-      !cluster_raster_mode_buf_ || !instances_buf_ || !mat_map_buf_)
+  if (!debug_sh_ || !vis_buf_ || !pool.clusters_buf() || !pool.data_buf() || !vis_clusters_buf_ ||
+      !overdraw_buf_ || !cluster_raster_mode_buf_ || !instances_buf_ || !mat_map_buf_)
   {
     return;
   }
@@ -989,6 +1013,7 @@ void VirtualGeometryModule::render_debug(View &view, int2 extent, gpu::Texture *
   debug_ps_.bind_ssbo(4, cluster_raster_mode_buf_);
   debug_ps_.bind_ssbo(5, instances_buf_);
   debug_ps_.bind_ssbo(6, mat_map_buf_);
+  debug_ps_.bind_ssbo(7, pool.data_buf());
   debug_ps_.bind_texture(0, &inst_.hiz_buffer.front.ref_tx_);
   debug_ps_.bind_image(0, combined_tx);
   debug_ps_.dispatch(int3((extent.x + 7) / 8, (extent.y + 7) / 8, 1));

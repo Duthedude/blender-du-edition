@@ -174,6 +174,20 @@ class VelocityModule {
 
   bool camera_has_motion() const;
   bool camera_changed_projection() const;
+  eVelocityStep next_step_get() const
+  {
+    return next_step_;
+  }
+
+  /**
+   * Returns previous/next world transforms for \a ob_handle instance \a inst_i from the current
+   * velocity sync step. Returns true if the object itself moved relative to \a curr_obmat.
+   */
+  bool get_object_motion(const ObjectHandle &ob_handle,
+                         int inst_i,
+                         const float4x4 &curr_obmat,
+                         float4x4 &r_prev_obmat,
+                         float4x4 &r_next_obmat) const;
 
   /* Returns frame time difference between two steps. */
   float step_time_delta_get(eVelocityStep start, eVelocityStep end) const;

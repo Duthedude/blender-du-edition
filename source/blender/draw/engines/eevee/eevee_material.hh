@@ -8,6 +8,8 @@
 
 #pragma once
 
+#include <memory>
+
 #include "DNA_material_types.h"
 #include "DNA_pointcloud_types.h"
 
@@ -92,14 +94,14 @@ static inline void material_type_from_shader_uuid(uint64_t shader_uuid,
                                                   bool &transparent_shadows)
 {
   const uint64_t geometry_mask = ((1u << 4u) - 1u);
-  const uint64_t pipeline_mask = ((1u << 4u) - 1u);
+  const uint64_t pipeline_mask = ((1u << 5u) - 1u);
   const uint64_t thickness_mask = ((1u << 1u) - 1u);
   const uint64_t displacement_mask = ((1u << 1u) - 1u);
   geometry_type = static_cast<eMaterialGeometry>(shader_uuid & geometry_mask);
   pipeline_type = static_cast<eMaterialPipeline>((shader_uuid >> 4u) & pipeline_mask);
-  displacement_type = static_cast<eMaterialDisplacement>((shader_uuid >> 8u) & displacement_mask);
-  thickness_type = static_cast<eMaterialThickness>((shader_uuid >> 9u) & thickness_mask);
-  transparent_shadows = (shader_uuid >> 10u) & 1u;
+  displacement_type = static_cast<eMaterialDisplacement>((shader_uuid >> 9u) & displacement_mask);
+  thickness_type = static_cast<eMaterialThickness>((shader_uuid >> 10u) & thickness_mask);
+  transparent_shadows = (shader_uuid >> 11u) & 1u;
 }
 
 static inline uint64_t shader_uuid_from_material_type(
@@ -112,15 +114,15 @@ static inline uint64_t shader_uuid_from_material_type(
   BLI_assert(int64_t(displacement_type) < (1 << 1));
   BLI_assert(int64_t(thickness_type) < (1 << 1));
   BLI_assert(int64_t(geometry_type) < (1 << 4));
-  BLI_assert(int64_t(pipeline_type) < (1 << 4));
+  BLI_assert(int64_t(pipeline_type) < (1 << 5));
   uint64_t transparent_shadows = blend_flags & MA_BL_TRANSPARENT_SHADOW ? 1 : 0;
 
   uint64_t uuid;
   uuid = geometry_type;
-  uuid |= pipeline_type << 4;
-  uuid |= displacement_type << 8;
-  uuid |= thickness_type << 9;
-  uuid |= transparent_shadows << 10;
+  uuid |= uint64_t(pipeline_type) << 4;
+  uuid |= uint64_t(displacement_type) << 9;
+  uuid |= uint64_t(thickness_type) << 10;
+  uuid |= transparent_shadows << 11;
   return uuid;
 }
 
@@ -383,11 +385,32 @@ class MaterialModule {
   uint64_t gpu_pass_next_update_ = 0;
   uint64_t prev_decal_cutout_hash_ = 0;
 
+  struct DecalBakedAlphaEntry {
+    draw::Texture albedo_alpha_tx = {"DecalCutoutBake_AlbedoAlpha"};
+    draw::Texture normal_rm_tx = {"DecalCutoutBake_NormalRM"};
+    draw::Texture emission_tx = {"DecalCutoutBake_Emission"};
+    uint64_t ntree_hash = 0;
+    uint64_t last_seen_epoch = 0;
+    bool valid = false;
+  };
+  struct PendingDecalAlphaBake {
+    const blender::Material *mat = nullptr;
+    uint64_t ntree_hash = 0;
+    GPUMaterial *gpumat = nullptr;
+  };
+  Map<const blender::Material *, std::unique_ptr<DecalBakedAlphaEntry>> decal_baked_alpha_map_;
+  Vector<PendingDecalAlphaBake> pending_decal_alpha_bakes_;
+  draw::Framebuffer decal_bake_fb_ = {"DecalCutoutBake_FB"};
+  draw::View decal_bake_view_ = {"DecalCutoutBake_View"};
+  draw::PassSimple decal_bake_ps_ = {"DecalCutoutBake_Pass"};
+  uint64_t decal_bake_epoch_ = 0;
+
  public:
   MaterialModule(Instance &inst);
   ~MaterialModule();
 
   void begin_sync();
+  void render_pending_decal_alpha_bakes();
 
   /**
    * Returned Material references are valid until the next call to this function or material_get().

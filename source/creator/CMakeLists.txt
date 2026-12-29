@@ -2074,6 +2074,13 @@ install(
   DESTINATION ${TARGETDIR_VER}/datafiles
 )
 
+# Default Prototype Materials
+
+install(
+  DIRECTORY ${CMAKE_SOURCE_DIR}/release/datafiles/default_materials
+  DESTINATION ${TARGETDIR_VER}/datafiles
+)
+
 
 # -----------------------------------------------------------------------------
 # Bundle assets

@@ -293,6 +293,72 @@ static Image *decal_trace_first_image(const bNodeTree &ntree,
   return nullptr;
 }
 
+static bool decal_trace_alpha_source(const bNodeTree &ntree,
+                                     const bNodeSocket &in_sock,
+                                     Image *&r_img,
+                                     int &r_channel,
+                                     bool &r_needs_gpu_bake)
+{
+  r_img = nullptr;
+  r_channel = 3;
+  r_needs_gpu_bake = false;
+
+  const bNodeLink *cur_link = decal_find_input_link(ntree, in_sock);
+  for (int depth = 0; depth < 8 && cur_link && cur_link->fromnode && cur_link->fromsock; depth++) {
+    const bNode &from = *cur_link->fromnode;
+    const bNodeSocket &from_sock = *cur_link->fromsock;
+    if (from.type_legacy == NODE_REROUTE) {
+      const bNodeSocket *re_in = bke::node_find_socket(from, SOCK_IN, "Input"_ustr);
+      cur_link = re_in ? decal_find_input_link(ntree, *re_in) : nullptr;
+      continue;
+    }
+    if (from.type_legacy == SH_NODE_TEX_IMAGE && from.id != nullptr) {
+      r_img = id_cast<Image *>(from.id);
+      r_channel = (StringRef(from_sock.identifier) == "Alpha") ? 3 : 4;
+      r_needs_gpu_bake = false;
+      return true;
+    }
+    if (ELEM(from.type_legacy, SH_NODE_SEPARATE_COLOR, SH_NODE_SEPRGB_LEGACY)) {
+      const StringRef sock_id = from_sock.identifier;
+      int sep_ch = 0;
+      if (sock_id == "Green" || sock_id == "G") {
+        sep_ch = 1;
+      }
+      else if (sock_id == "Blue" || sock_id == "B") {
+        sep_ch = 2;
+      }
+      const bNodeSocket *sep_in = bke::node_find_socket(from, SOCK_IN, "Color"_ustr);
+      if (!sep_in) {
+        sep_in = bke::node_find_socket(from, SOCK_IN, "Image"_ustr);
+      }
+      const bNodeLink *up_link = sep_in ? decal_find_input_link(ntree, *sep_in) : nullptr;
+      for (int ud = 0; ud < 8 && up_link && up_link->fromnode && up_link->fromnode->type_legacy == NODE_REROUTE; ud++) {
+        const bNodeSocket *re_in = bke::node_find_socket(*up_link->fromnode, SOCK_IN, "Input"_ustr);
+        up_link = re_in ? decal_find_input_link(ntree, *re_in) : nullptr;
+      }
+      if (up_link && up_link->fromnode && up_link->fromnode->type_legacy == SH_NODE_TEX_IMAGE &&
+          up_link->fromnode->id != nullptr)
+      {
+        r_img = id_cast<Image *>(up_link->fromnode->id);
+        r_channel = sep_ch;
+        r_needs_gpu_bake = false;
+        return true;
+      }
+      /* Non-trivial input into Separate Color -> bake on GPU with image fallback for Cycles. */
+      r_img = decal_trace_first_image(ntree, in_sock);
+      r_channel = sep_ch;
+      r_needs_gpu_bake = true;
+      return true;
+    }
+    /* Math, Invert, ColorRamp, Mix, procedural textures, Triplanar, etc. */
+    r_img = decal_trace_first_image(ntree, in_sock);
+    r_channel = (StringRef(from_sock.identifier) == "Alpha") ? 3 : 4;
+    r_needs_gpu_bake = true;
+    return true;
+  }
+  return false;
+}
+
 static void apply_nodetree_fallback_params(const Material *ma, DecalProjectorEntry &entry)
 {
   if (!entry.uses_nodetree || !ma || !ma->nodetree) {
@@ -317,22 +383,39 @@ static void apply_nodetree_fallback_params(const Material *ma, DecalProjectorEnt
         entry.base_color_map = img;
         p.tex_flags |= DECAL_TEX_BASE;
       }
-      else if (bc->default_value) {
-        const float *v = static_cast<const bNodeSocketValueRGBA *>(bc->default_value)->value;
-        p.base_color[0] = v[0];
-        p.base_color[1] = v[1];
-        p.base_color[2] = v[2];
+      else {
+        /* Clear stale Inspector Base Map when Shader Editor uses a solid color or procedural. */
+        entry.base_color_map = nullptr;
+        p.tex_flags &= ~DECAL_TEX_BASE;
+        if (!decal_find_input_link(ntree, *bc) && bc->default_value) {
+          const float *v = static_cast<const bNodeSocketValueRGBA *>(bc->default_value)->value;
+          p.base_color[0] = v[0];
+          p.base_color[1] = v[1];
+          p.base_color[2] = v[2];
+        }
       }
     }
     if (const bNodeSocket *a_in = bke::node_find_socket(surf, SOCK_IN, "Alpha"_ustr)) {
-      if (Image *img = decal_trace_first_image(ntree, *a_in)) {
-        if (img != entry.base_color_map) {
-          entry.custom_alpha_map = img;
+      /* Clear stale Inspector Custom Alpha so Shader Editor Alpha always wins. */
+      entry.custom_alpha_map = nullptr;
+      p.tex_flags &= ~DECAL_TEX_CUSTOM_ALPHA;
+      p.flags0 &= ~DECAL_FLAG0_CUSTOM_ALPHA;
+      p.custom_alpha_channel = 3;
+      entry.alpha_needs_gpu_bake = false;
+
+      Image *alpha_img = nullptr;
+      int alpha_ch = 3;
+      bool needs_bake = false;
+      if (decal_trace_alpha_source(ntree, *a_in, alpha_img, alpha_ch, needs_bake)) {
+        entry.alpha_needs_gpu_bake = needs_bake;
+        if (alpha_img != nullptr && (alpha_img != entry.base_color_map || alpha_ch != 3)) {
+          entry.custom_alpha_map = alpha_img;
           p.tex_flags |= DECAL_TEX_CUSTOM_ALPHA;
           p.flags0 |= DECAL_FLAG0_CUSTOM_ALPHA;
+          p.custom_alpha_channel = alpha_ch;
         }
       }
-      else if (a_in->default_value) {
+      else if (!decal_find_input_link(ntree, *a_in) && a_in->default_value) {
         const float a = static_cast<const bNodeSocketValueFloat *>(a_in->default_value)->value;
         p.size_opacity[3] *= std::clamp(a, 0.0f, 1.0f);
       }
@@ -374,6 +457,14 @@ static void apply_nodetree_fallback_params(const Material *ma, DecalProjectorEnt
         }
       }
     }
+  }
+  else {
+    /* Non-Principled shader output: bake alpha on GPU without stale Inspector textures. */
+    entry.base_color_map = nullptr;
+    entry.custom_alpha_map = nullptr;
+    p.tex_flags &= ~(DECAL_TEX_BASE | DECAL_TEX_CUSTOM_ALPHA);
+    p.flags0 &= ~DECAL_FLAG0_CUSTOM_ALPHA;
+    entry.alpha_needs_gpu_bake = true;
   }
 }
 
@@ -448,6 +539,12 @@ static void populate_collection_bits_recursive(const Collection *coll,
       const Object *ob_orig = DEG_get_original(cob.ob);
       if (ob_orig != nullptr) {
         r_ob_bits[ob_orig->id.session_uid] |= bit;
+        if (ob_orig->instance_collection != nullptr) {
+          const Collection *inst_orig = DEG_get_original(ob_orig->instance_collection);
+          if (inst_orig != nullptr) {
+            populate_collection_bits_recursive(inst_orig, bit, visited_uids, r_ob_bits);
+          }
+        }
       }
     }
   }
@@ -734,7 +831,7 @@ void BKE_decal_collect_scene_projectors(Depsgraph *depsgraph,
     if ((dp.material->decal_flag & MA_DECAL_IS_DECAL) == 0) {
       continue;
     }
-    if (ob->visibility_flag & OB_HIDE_RENDER) {
+    if (DEG_get_mode(depsgraph) == DAG_EVAL_RENDER && (ob->visibility_flag & OB_HIDE_RENDER)) {
       continue;
     }
 
@@ -758,7 +855,8 @@ void BKE_decal_collect_scene_projectors(Depsgraph *depsgraph,
     }
 
     DecalProjectorEntry entry;
-    entry.ob = ob;
+    /* Store persistent original Object* (never stack temp_dupli_object from DEG iterator). */
+    entry.ob = DEG_get_original(ob);
     entry.decal_mat = dp.material;
     entry.session_uid = ob->id.session_uid;
     entry.draw_order = dp.draw_order;
@@ -766,21 +864,30 @@ void BKE_decal_collect_scene_projectors(Depsgraph *depsgraph,
     fill_packed_params(ob, dp, *dp.material->decal_settings, coll_bit, entry.params, entry);
     apply_nodetree_fallback_params(dp.material, entry);
     r_projectors.append(entry);
-
-    if (r_projectors.size() >= DECAL_MAX_PROJECTORS) {
-      break;
-    }
   }
   DEG_OBJECT_ITER_END;
 
-  std::sort(r_projectors.begin(),
-            r_projectors.end(),
-            [](const DecalProjectorEntry &a, const DecalProjectorEntry &b) {
-                     if (a.draw_order != b.draw_order) {
-                       return a.draw_order < b.draw_order;
-                     }
-                     return a.session_uid < b.session_uid;
-                   });
+  /* Sort by index so MSVC std::stable_sort never instantiates std::aligned_storage on
+   * over-aligned DecalProjectorEntry. */
+  Vector<int> order(r_projectors.size());
+  for (const int i : r_projectors.index_range()) {
+    order[i] = i;
+  }
+  std::stable_sort(order.begin(), order.end(), [&](const int ia, const int ib) {
+    const DecalProjectorEntry &a = r_projectors[ia];
+    const DecalProjectorEntry &b = r_projectors[ib];
+    if (a.draw_order != b.draw_order) {
+      return a.draw_order < b.draw_order;
+    }
+    return a.session_uid < b.session_uid;
+  });
+  const int keep_count = std::min<int>(int(order.size()), DECAL_MAX_PROJECTORS);
+  Vector<DecalProjectorEntry> sorted_projectors;
+  sorted_projectors.reserve(keep_count);
+  for (int i = 0; i < keep_count; i++) {
+    sorted_projectors.append(r_projectors[order[i]]);
+  }
+  r_projectors = std::move(sorted_projectors);
 
   uint64_t h = 1469598103934665603ULL;
   h = hash_combine_u64(h, uint64_t(r_projectors.size()));

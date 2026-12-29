@@ -42,7 +42,9 @@ using PFN_Init_Ext2 = NVSDK_NGX_Result(NVSDK_CONV *)(unsigned long long InApplic
                                                      PFN_vkGetDeviceProcAddr InGDPA,
                                                      NVSDK_NGX_Version InSDKVersion,
                                                      const NVSDK_NGX_FeatureCommonInfo *InFeatureInfo);
-using PFN_Shutdown1 = NVSDK_NGX_Result(NVSDK_CONV *)(VkDevice InDevice);
+using PFN_Shutdown = NVSDK_NGX_Result(NVSDK_CONV *)(void);
+using PFN_Shutdown1 = NVSDK_NGX_Result(NVSDK_CONV *)(VkDevice InDevice,
+                                                     unsigned int *OutNDevicesLeft);
 using PFN_AllocateParameters = NVSDK_NGX_Result(NVSDK_CONV *)(NVSDK_NGX_Parameter **OutParameters);
 using PFN_GetCapabilityParameters =
     NVSDK_NGX_Result(NVSDK_CONV *)(NVSDK_NGX_Parameter **OutParameters);
@@ -67,6 +69,7 @@ using PFN_GetFeatureRequirements =
 struct Api {
   NGXLibHandle lib = nullptr;
   PFN_Init_Ext2 Init_Ext2 = nullptr;
+  PFN_Shutdown Shutdown = nullptr;
   PFN_Shutdown1 Shutdown1 = nullptr;
   PFN_AllocateParameters AllocateParameters = nullptr;
   PFN_GetCapabilityParameters GetCapabilityParameters = nullptr;
@@ -87,6 +90,8 @@ struct Api {
     }
     Init_Ext2 = reinterpret_cast<PFN_Init_Ext2>(
         du_vk_NGXGetLibrarySymbol(lib, "NVSDK_NGX_VULKAN_Init_Ext2"));
+    Shutdown = reinterpret_cast<PFN_Shutdown>(
+        du_vk_NGXGetLibrarySymbol(lib, "NVSDK_NGX_VULKAN_Shutdown"));
     Shutdown1 = reinterpret_cast<PFN_Shutdown1>(
         du_vk_NGXGetLibrarySymbol(lib, "NVSDK_NGX_VULKAN_Shutdown1"));
     AllocateParameters = reinterpret_cast<PFN_AllocateParameters>(
@@ -108,25 +113,15 @@ struct Api {
 
   bool is_loaded() const
   {
-    return Init_Ext2 && Shutdown1 && AllocateParameters && DestroyParameters && CreateFeature1 &&
-           ReleaseFeature && EvaluateFeature;
+    return Init_Ext2 && (Shutdown1 || Shutdown) && AllocateParameters && DestroyParameters &&
+           CreateFeature1 && ReleaseFeature && EvaluateFeature;
   }
 
   void unload()
   {
-    if (lib != nullptr) {
-      du_vk_NGXCloseLibrary(lib);
-      lib = nullptr;
-    }
-    Init_Ext2 = nullptr;
-    Shutdown1 = nullptr;
-    AllocateParameters = nullptr;
-    GetCapabilityParameters = nullptr;
-    DestroyParameters = nullptr;
-    CreateFeature1 = nullptr;
-    ReleaseFeature = nullptr;
-    EvaluateFeature = nullptr;
-    GetFeatureRequirements = nullptr;
+    /* Deliberately keep _nvngx.dll loaded for the lifetime of the process (matching NVIDIA's
+     * standalone NGX loader headers): calling FreeLibrary(_nvngx.dll) while detached NGX OTA
+     * worker threads or CRT atexit callbacks are still live causes access violations on exit. */
   }
 };
 

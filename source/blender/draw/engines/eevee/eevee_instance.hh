@@ -207,6 +207,12 @@ class Instance : public DrawEngine {
   bool is_image_render = false;
   /** True if the instance is created only for viewport image render. */
   bool is_viewport_image_render = false;
+  /** True if final render is an animation sequence with persistent RT/DLSS temporal state. */
+  bool is_f12_animation = false;
+  /** True on frame 1 / start frame or detected camera cut during F12 animation. */
+  bool anim_cut_or_start_flag = false;
+  /** True when persistent animation history cache was swapped into this instance. */
+  bool anim_history_swapped_in = false;
   /** True if current viewport is drawn during playback. */
   bool is_playback = false;
   /** True if current viewport is drawn during navigation operator. */
@@ -239,6 +245,7 @@ class Instance : public DrawEngine {
    */
   struct TDRSettings {
     bool enabled = false;
+    bool viewport_light_tdr = false;
     bool split_passes = false;
     bool gpu_wait = false;
     bool live_preview = false;
@@ -246,6 +253,7 @@ class Instance : public DrawEngine {
     int pacing_mode = 0;
     int delay_ms = 100;
     int rt_bands = 0;
+    int completed_samples = 0;
     /* Runtime intra-sample pacing state (reset per render_frame / render_sample). */
     RenderEngine *engine = nullptr;
     double last_sync_time = 0.0;
@@ -413,6 +421,19 @@ class Instance : public DrawEngine {
     return is_light_bake;
   }
 
+  bool is_f12_animation_with_temporal() const
+  {
+    return is_f12_animation && !is_viewport() && !is_baking() &&
+           (dlss_rr.enabled() || rtdi.enabled() || rtgi.enabled() || rtr.enabled());
+  }
+
+  bool anim_cut_or_start() const
+  {
+    return anim_cut_or_start_flag;
+  }
+
+  static void free_animation_history_cache();
+
   bool overlays_enabled() const
   {
     return overlays_enabled_;
@@ -472,7 +493,8 @@ class Instance : public DrawEngine {
                          int3 &dispatch,
                          int &band_y,
                          int2 extent,
-                         int group_size = 8);
+                         int group_size = 8,
+                         int min_bands = 1);
 
  private:
   /**

@@ -70,8 +70,8 @@ struct [[host_shared]] ClampData {
   float indirect_diffuse_scale;
   float reflection_lighting_scale;
   float reflection_probe_scale;
-  int _pad0;
-  int _pad1;
+  float bent_diffuse_amount;
+  float bent_specular_amount;
 };
 
 /* Emulation of the light path node. */
@@ -102,6 +102,12 @@ struct [[host_shared]] PipelineInfoData {
   int decal_cutout_head;
   /* True when using screen-space blue-noise alpha hashing (default); false for world-space. */
   bool32_t alpha_hash_screen_space;
+  /* True when Hardware RT BLAS contains GPU-evaluated shader displacement (zeroes prepass inward
+   * ray origin offset). */
+  bool32_t rt_disp_blas_active;
+  int _pad_rt0;
+  int _pad_rt1;
+  int _pad_rt2;
 };
 
 /* Combines data from several modules to avoid wasting binding slots. */

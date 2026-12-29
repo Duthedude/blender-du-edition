@@ -51,8 +51,8 @@ class ScreenSpaceAO {
   TextureFromPool raw_ao_tx_ = {"ssao_raw_tx"};
   TextureFromPool guide_ns_tx_ = {"ssao_guide_ns_tx"};
   TextureFromPool atrous_tmp_tx_ = {"ssao_atrous_tmp_tx"};
-  TextureFromPool bent_ping_tx_ = {"ssao_bent_ping_tx"};
-  TextureFromPool bent_pong_tx_ = {"ssao_bent_pong_tx"};
+  TextureFromPool bent_tmp_tx_ = {"ssao_bent_tmp_tx"};
+  TextureFromPool resolved_bent_tx_ = {"ssao_resolved_bent_tx"};
   TextureFromPool resolved_ao_tx_ = {"ssao_resolved_tx"};
 
   gpu::Texture *hist_read_ptr_ = nullptr;
@@ -92,6 +92,7 @@ class ScreenSpaceAO {
   void init();
   void sync();
   void render(View &view, int2 extent);
+  void release_ao_frame();
   void release_frame();
 
   bool enabled() const
@@ -102,6 +103,16 @@ class ScreenSpaceAO {
   gpu::Texture **resolved_tx()
   {
     return &resolved_ao_tx_;
+  }
+
+  gpu::Texture **resolved_bent_tx()
+  {
+    return &resolved_bent_tx_;
+  }
+
+  gpu::Texture **dummy_bent_tx()
+  {
+    return &dummy_bent_rw_tx_;
   }
 };
 

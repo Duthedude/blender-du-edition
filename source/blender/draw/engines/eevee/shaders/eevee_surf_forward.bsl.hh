@@ -103,6 +103,16 @@ void surf_forward([[resource_table]] KernelGlobals &kg,
 
   const ViewMatrices view = views.get(0);
 
+  if (uni.pipeline_buf.decal_cutout_head >= 0) {
+    const ObjectInfos oi = kg.infos.get(resource_id);
+    if (decal_cutout_should_discard(
+            uni, oi, interp.P, interp.N, front_face, view.viewinv[3].xyz, true))
+    {
+      gpu_discard_fragment();
+      return;
+    }
+  }
+
   float3 barycentric_co = float3(0.0f);
   if (pipe.use_barycentric) [[static_branch]] {
     barycentric_co = bary_co;

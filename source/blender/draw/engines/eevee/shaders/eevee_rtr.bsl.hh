@@ -21,6 +21,7 @@
 #include "eevee_reverse_z_lib.bsl.hh"
 #include "eevee_rt_light_loop.bsl.hh"
 #include "eevee_rtr_shared.hh"
+#include "eevee_velocity_shared.hh"
 #include "eevee_visual_env_shared.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
@@ -41,6 +42,7 @@ struct TraceResources {
   [[sampler(10)]] sampler2D prev_res_meta_tx;
   [[sampler(11)]] sampler2D cloud_shadow_tx;
   [[sampler(12)]] sampler2D cloud_refl_tx;
+  [[sampler(13)]] sampler2D vector_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
   /* RGBA16F: rgb = raw linear reflected radiance, a = hit distance (meters, -1 = invalid/skip) */
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_rtr_img;
@@ -79,6 +81,7 @@ struct TemporalResources {
   [[sampler(4)]] sampler2D history_rtr_tx;
   [[sampler(5)]] sampler2D history_depth_tx;
   [[sampler(6)]] sampler2D history_moments_tx;
+  [[sampler(7)]] sampler2D vector_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D accum_rtr_img;
   [[image(1, write, SFLOAT_32_32)]] image2D out_lin_depth_img;
   [[image(2, write, SFLOAT_16_16_16_16)]] image2D out_moments_img;
@@ -447,7 +450,9 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
   const bool cull_back = (srt.rtr.config.w & RTR_FLAG_CULL_BACKFACES) != 0;
   const uint ray_flags = cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u;
 
-  const float cam_dist = length(view.position() - P);
+  const float cam_dist = view.is_perspective() ? length(view.position() - P) :
+                                                 (2.0f / max(abs(view.winmat[0][0]), 1e-4f));
+  const float disp_vg_bias = max(texelFetch(srt.prepass_normal_tx, pc, 0).a, 0.0f);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
   const float direct_fade = 1.0f - smoothstep(0.15f, 0.35f, rough);
   const bool valid_feedback = (mode == RTR_MODE_MIXED) &&
@@ -489,7 +494,7 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
       R = safe_normalize(R - 2.0f * r_ng * N_geom + N_geom * 0.05f);
     }
 
-    float3 orig = P + N_geom * eff_bias;
+    float3 orig = P + N_geom * (eff_bias + disp_vg_bias);
     float3 dir = R;
     float3 throughput = float3(1.0f);
     float3 sample_rad = float3(0.0f);
@@ -922,6 +927,15 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
                 srt.ve, srt.cloud_refl_tx, first_dir);
             light_rad *= cloud_T;
           }
+          /* Cap glossy/rough direct light-disc hits to prevent Dirac fireflies in SVGF. */
+          if (rough > 0.04f) {
+            const float light_cap = max(
+                gi_clamp * mix(4.0f, 0.8f, smoothstep(0.04f, 0.35f, rough)), 4.0f);
+            const float lmax = max(max(light_rad.r, light_rad.g), light_rad.b);
+            if (lmax > light_cap) {
+              light_rad *= light_cap / lmax;
+            }
+          }
           sample_rad = mix(sample_rad, light_rad, direct_fade);
           if (direct_fade > 0.5f) {
             first_hit_t = min(light_t, max_len);
@@ -967,36 +981,69 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
       float sel_W = (sel_phat > 1e-7f) ? ((ris_w_sum / float(sample_count)) / sel_phat) : 0.0f;
       float sel_M = 1.0f;
 
+      const bool is_static_r = (srt.rtr.config.w & RTR_FLAG_STATIC_CAMERA) != 0;
+      const bool is_dyn_r = (srt.rtr.config.w & RTR_FLAG_SCENE_DYNAMIC) != 0;
+      const float m_cap_r = is_dyn_r ? 6.0f : (is_static_r ? 16.0f : 10.0f);
+      const float w_phat_cap_r = max(gi_clamp * 2.0f, 50.0f);
+      sel_W = min(sel_W, 40.0f);
+      if (sel_phat > 1e-7f && sel_phat * sel_W > w_phat_cap_r) {
+        sel_W = w_phat_cap_r / sel_phat;
+      }
+
       if ((srt.rtr.config.w & RTR_FLAG_RESTIR_VALID_HIST) != 0) {
-        int2 prev_tc = tc;
+        float2 prev_uv = uv;
         bool valid_prev = false;
-        if ((srt.rtr.config.w & RTR_FLAG_STATIC_CAMERA) != 0) {
+        if (is_static_r && !is_dyn_r) {
           valid_prev = true;
         }
         else {
-          float4 prev_clip = srt.rtr.history_persmat * float4(P, 1.0f);
-          if (prev_clip.w > 1e-5f) {
-            float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-            if (all(greaterThanEqual(prev_uv, float2(0.0f))) &&
-                all(lessThan(prev_uv, float2(1.0f))))
-            {
-              prev_tc = clamp_px(int2(prev_uv * float2(trace_sz)), trace_sz);
-              valid_prev = true;
+          const float4 vel = texelFetch(srt.vector_tx, pc, 0);
+          if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
+            prev_uv = uv + vel.xy * 100.0f;
+            valid_prev = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                         all(lessThan(prev_uv, float2(1.0f)));
+          }
+          if (!valid_prev) {
+            float4 prev_clip = srt.rtr.history_persmat * float4(P, 1.0f);
+            if (prev_clip.w > 1e-5f) {
+              prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+              valid_prev = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                           all(lessThan(prev_uv, float2(1.0f)));
             }
           }
         }
         if (valid_prev) {
-          float4 pm = texelFetch(srt.prev_res_meta_tx, prev_tc, 0);
-          float prev_W = pm.x;
-          float prev_M = min(pm.y, 16.0f);
-          float prev_z = pm.z;
-          float3 prev_N = rt_common::oct_to_dir(
-              rt_common::unpack_oct_snorm16(floatBitsToUint(pm.w)));
-          if (prev_M > 0.5f && abs(prev_z - lin_z) / max(lin_z, 0.05f) < 0.04f &&
-              dot(N_geom, prev_N) > 0.90f)
-          {
-            float4 pp = texelFetch(srt.prev_res_pos_tx, prev_tc, 0);
-            float4 pr = texelFetch(srt.prev_res_rad_tx, prev_tc, 0);
+          int2 base_prev = int2(floor(prev_uv * float2(trace_sz) - 0.5f));
+          int2 best_prev = clamp_px(int2(prev_uv * float2(trace_sz)), trace_sz);
+          float best_score = 1e9f;
+          bool found_tap = false;
+          for (int ty = 0; ty <= 1; ty++) {
+            for (int tx = 0; tx <= 1; tx++) {
+              int2 tap = clamp_px(base_prev + int2(tx, ty), trace_sz);
+              float4 tpm = texelFetch(srt.prev_res_meta_tx, tap, 0);
+              if (tpm.y <= 0.5f) {
+                continue;
+              }
+              float rel_z = abs(tpm.z - lin_z) / max(lin_z, 0.05f);
+              float3 tpN = rt_common::oct_to_dir(
+                  rt_common::unpack_oct_snorm16(floatBitsToUint(tpm.w)));
+              float nd = dot(N_geom, tpN);
+              if (rel_z < 0.04f && nd > 0.90f) {
+                float score = rel_z + (1.0f - nd) * 0.25f;
+                if (score < best_score) {
+                  best_score = score;
+                  best_prev = tap;
+                  found_tap = true;
+                }
+              }
+            }
+          }
+          if (found_tap) {
+            float4 pm = texelFetch(srt.prev_res_meta_tx, best_prev, 0);
+            float prev_W = min(pm.x, 40.0f);
+            float prev_M = min(pm.y, m_cap_r);
+            float4 pp = texelFetch(srt.prev_res_pos_tx, best_prev, 0);
+            float4 pr = texelFetch(srt.prev_res_rad_tx, best_prev, 0);
             float3 p_dir = safe_normalize(pp.xyz - P);
             float p_phat = (dot(N_geom, p_dir) > 0.02f) ?
                                rtr_target_pdf(pr.rgb, N_shade, V, p_dir, rough) :
@@ -1016,8 +1063,11 @@ void rtr_trace_comp([[resource_table]] const TraceResources &srt,
               sel_hit_t = pr.a;
               sel_phat = p_phat;
             }
-            sel_W = (sel_phat > 1e-7f) ? (w_tot / sel_phat) : 0.0f;
-            sel_M = min(sel_M + prev_M, 16.0f);
+            sel_W = (sel_phat > 1e-7f) ? min(w_tot / sel_phat, 40.0f) : 0.0f;
+            if (sel_phat > 1e-7f && sel_phat * sel_W > w_phat_cap_r) {
+              sel_W = w_phat_cap_r / sel_phat;
+            }
+            sel_M = min(sel_M + prev_M, m_cap_r);
           }
         }
       }
@@ -1093,9 +1143,11 @@ void rtr_restir_spatial_comp([[resource_table]] const RestirSpatialResources &sr
   const float normal_bias = srt.rtr.params1.y;
   const bool cull_back = (srt.rtr.config.w & RTR_FLAG_CULL_BACKFACES) != 0;
   const uint ray_flags = cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u;
-  const float cam_dist = length(view.position() - P);
+  const float cam_dist = view.is_perspective() ? length(view.position() - P) :
+                                                 (2.0f / max(abs(view.winmat[0][0]), 1e-4f));
+  const float disp_vg_bias = max(texelFetch(srt.prepass_normal_tx, pc, 0).a, 0.0f);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
-  const float3 P_orig = P + N_geom * eff_bias;
+  const float3 P_orig = P + N_geom * (eff_bias + disp_vg_bias);
 
   float4 c_pos = texelFetch(srt.tmp_res_pos_tx, tc, 0);
   float4 c_rad = texelFetch(srt.tmp_res_rad_tx, tc, 0);
@@ -1122,6 +1174,10 @@ void rtr_restir_spatial_comp([[resource_table]] const RestirSpatialResources &sr
   float sa = sin(ang);
   float rad_px = mix(4.0f, 13.0f, clamp(rough * 1.4f, 0.0f, 1.0f)) * mix(0.6f, 1.0f, hu.y);
 
+  const bool is_static_sp = (srt.rtr.config.w & RTR_FLAG_STATIC_CAMERA) != 0;
+  const bool is_dyn_sp = (srt.rtr.config.w & RTR_FLAG_SCENE_DYNAMIC) != 0;
+  const float m_cap_sp = is_dyn_sp ? 6.0f : (is_static_sp ? 16.0f : 10.0f);
+  const float w_phat_cap_sp = max(gi_clamp * 2.0f, 50.0f);
   float4 nb_pos[4];
   float4 nb_rad[4];
   float4 nb_meta[4];
@@ -1154,7 +1210,11 @@ void rtr_restir_spatial_comp([[resource_table]] const RestirSpatialResources &sr
       continue;
     }
     float2 nuv = (float2(npc) + 0.5f) / float2(full_sz);
-    nb_P[K_valid] = view.point_screen_to_world(float3(nuv, nd_std));
+    float3 nP = view.point_screen_to_world(float3(nuv, nd_std));
+    if (abs(dot(nP - P, N_geom)) > max(lin_z * 0.02f, 0.015f)) {
+      continue;
+    }
+    nb_P[K_valid] = nP;
     nb_N[K_valid] = nN;
     nb_rough[K_valid] = nwr.g;
     nb_pos[K_valid] = texelFetch(srt.tmp_res_pos_tx, ntc, 0);
@@ -1184,8 +1244,8 @@ void rtr_restir_spatial_comp([[resource_table]] const RestirSpatialResources &sr
       if (i >= K_valid) {
         break;
       }
-      float n_W = nb_meta[i].x;
-      float n_M = min(nb_meta[i].y, 16.0f);
+      float n_W = min(nb_meta[i].x, 40.0f);
+      float n_M = min(nb_meta[i].y, m_cap_sp);
       float3 nP = nb_P[i];
       float3 nN = nb_N[i];
       float nR = nb_rough[i];
@@ -1283,8 +1343,11 @@ void rtr_restir_spatial_comp([[resource_table]] const RestirSpatialResources &sr
         from_neighbor = false;
       }
     }
-    out_W = (out_phat > 1e-7f) ? (w_sum / out_phat) : 0.0f;
-    out_M = min(m_sum_out, 16.0f);
+    out_W = (out_phat > 1e-7f) ? min(w_sum / out_phat, 40.0f) : 0.0f;
+    if (out_phat > 1e-7f && out_phat * out_W > w_phat_cap_sp) {
+      out_W = w_phat_cap_sp / out_phat;
+    }
+    out_M = min(m_sum_out, m_cap_sp);
   }
 
   /* Visibility validation when winning reflection sample came from a spatial neighbor. */
@@ -1392,12 +1455,19 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
     return;
   }
 
-  /* 3x3 bilateral upsample (when half-res) + scalar luminance spatial variance for SVGF. */
+  /* 3x3 bilateral upsample (when half-res) + YCoCg moments & coplanar firefly clamp for SVGF. */
   float4 sum = float4(0.0f);
   float sum_w = 0.0f;
   float lm1 = 0.0f;
   float lm2 = 0.0f;
   float lmwt = 0.0f;
+  float3 ym1 = float3(0.0f);
+  float3 ym2 = float3(0.0f);
+  float ymwt = 0.0f;
+  float nb_l_sum = 0.0f;
+  float nb_l_max1 = 0.0f;
+  float nb_l_max2 = 0.0f;
+  int nb_plane_cnt = 0;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
       int2 tc = clamp_px(base_tc + int2(dx, dy), trace_sz);
@@ -1409,8 +1479,9 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
           float nz = rt_common::fast_linear_z(view, nd);
           float3 nN = load_geom_normal(srt.prepass_normal_tx, ref_pc, full_sz);
           float sr = texelFetch(srt.raw_weight_tx, tc, 0).g;
+          float n_dot = dot(N0, nN);
           float w = exp(-abs(nz - lin_z) / max(lin_z * 0.05f, 1e-3f)) *
-                    pow(max(dot(N0, nN), 0.0f), 8.0f) * exp(-abs(sr - cur_rough) * 8.0f);
+                    pow(max(n_dot, 0.0f), 8.0f) * exp(-abs(sr - cur_rough) * 8.0f);
           if (w > 1e-4f) {
             sum += sv * w;
             sum_w += w;
@@ -1418,6 +1489,27 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
             lm1 += sl * w;
             lm2 += sl * sl * w;
             lmwt += w;
+            float co = sv.r - sv.b;
+            float t_y = sv.b + co * 0.5f;
+            float cg = sv.g - t_y;
+            float3 ycc = float3(t_y + cg * 0.5f, co, cg);
+            ym1 += ycc * w;
+            ym2 += ycc * ycc * w;
+            ymwt += w;
+          }
+          if (!(dx == 0 && dy == 0) && n_dot >= 0.90f && abs(sr - cur_rough) < 0.15f &&
+              abs(nz - lin_z) < max(lin_z * 0.04f, 0.02f))
+          {
+            float sl = rt_common::svgf_luma(sv.rgb);
+            nb_l_sum += sl;
+            nb_plane_cnt++;
+            if (sl > nb_l_max1) {
+              nb_l_max2 = nb_l_max1;
+              nb_l_max1 = sl;
+            }
+            else if (sl > nb_l_max2) {
+              nb_l_max2 = sl;
+            }
           }
         }
       }
@@ -1427,7 +1519,17 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
     cur = sum / sum_w;
   }
 
-  const float cur_l = rt_common::svgf_luma(cur.rgb);
+  /* Same-plane 3x3 outlier firefly clamp for glossy metal before temporal/SVGF accumulation. */
+  float cur_l = rt_common::svgf_luma(cur.rgb);
+  const int prog_cnt = srt.rtr.extra.z;
+  if (cur_rough > 0.035f && prog_cnt < 16 && nb_plane_cnt >= 3 && cur_l > 1e-4f) {
+    const float nb_mean = nb_l_sum / float(nb_plane_cnt);
+    const float ceil_l = max(nb_l_max2 * 1.4f + 0.08f, nb_mean * 2.4f + 0.12f);
+    if (cur_l > ceil_l) {
+      cur.rgb *= ceil_l / cur_l;
+      cur_l = ceil_l;
+    }
+  }
   const float l_mean = (lmwt > 1e-5f) ? (lm1 / lmwt) : cur_l;
   const float var_spatial = max((lmwt > 1e-5f) ? (lm2 / lmwt - l_mean * l_mean) : 0.0f, 0.0f);
 
@@ -1438,7 +1540,8 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
 
   if (use_temporal) {
     const bool is_static = (flags & RTR_FLAG_STATIC_CAMERA) != 0;
-    const bool is_prog = (flags & RTR_FLAG_PROGRESSIVE) != 0;
+    const bool is_dyn = (flags & RTR_FLAG_SCENE_DYNAMIC) != 0;
+    const bool is_prog = (flags & RTR_FLAG_PROGRESSIVE) != 0 && !is_dyn;
     /* Strict hit-distance disocclusion ONLY for glossy/mirror surfaces; on rough surfaces ray hit
      * distance varies stochastically every frame and must not reject valid temporal history! */
     const float mirror_mask = 1.0f - smoothstep(0.05f, 0.25f, cur_rough);
@@ -1446,7 +1549,7 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
     float4 hist = float4(0.0f);
     float4 hmom = float4(0.0f);
 
-    if (is_static) {
+    if (is_static && !is_dyn) {
       float2 prev_zn = texelFetch(srt.history_depth_tx, pc, 0).rg;
       if (rt_common::svgf_reproj_consistent(prev_zn, lin_z, N0, 0.05f, 0.88f)) {
         hist = texelFetch(srt.history_rtr_tx, pc, 0);
@@ -1455,18 +1558,30 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
       }
     }
     else {
-      const float3 P = view.point_screen_to_world(float3(uv, d_std));
-      const float4 prev_clip = srt.rtr.history_persmat * float4(P, 1.0f);
-      if (prev_clip.w > 1e-5f) {
-        const float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-        if (all(greaterThanEqual(prev_uv, float2(0.0f))) && all(lessThan(prev_uv, float2(1.0f)))) {
-          const int2 prev_pc = clamp_px(int2(prev_uv * float2(full_sz)), full_sz);
-          float2 prev_zn = texelFetch(srt.history_depth_tx, prev_pc, 0).rg;
-          if (rt_common::svgf_reproj_consistent(prev_zn, lin_z, N0, 0.06f, 0.88f)) {
-            hist = textureLod(srt.history_rtr_tx, prev_uv, 0.0f);
-            hmom = textureLod(srt.history_moments_tx, prev_uv, 0.0f);
-            reproj_ok = (hist.w >= 0.0f && hmom.b > 0.5f);
-          }
+      float2 prev_uv = uv;
+      bool have_prev_uv = false;
+      const float4 vel = texelFetch(srt.vector_tx, pc, 0);
+      if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
+        prev_uv = uv + vel.xy * 100.0f;
+        have_prev_uv = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                       all(lessThan(prev_uv, float2(1.0f)));
+      }
+      if (!have_prev_uv) {
+        const float3 P = view.point_screen_to_world(float3(uv, d_std));
+        const float4 prev_clip = srt.rtr.history_persmat * float4(P, 1.0f);
+        if (prev_clip.w > 1e-5f) {
+          prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+          have_prev_uv = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                         all(lessThan(prev_uv, float2(1.0f)));
+        }
+      }
+      if (have_prev_uv) {
+        const int2 prev_pc = clamp_px(int2(prev_uv * float2(full_sz)), full_sz);
+        float2 prev_zn = texelFetch(srt.history_depth_tx, prev_pc, 0).rg;
+        if (rt_common::svgf_reproj_consistent(prev_zn, lin_z, N0, 0.06f, 0.88f)) {
+          hist = textureLod(srt.history_rtr_tx, prev_uv, 0.0f);
+          hmom = textureLod(srt.history_moments_tx, prev_uv, 0.0f);
+          reproj_ok = (hist.w >= 0.0f && hmom.b > 0.5f);
         }
       }
     }
@@ -1489,11 +1604,27 @@ void rtr_temporal_comp([[resource_table]] const TemporalResources &srt,
         float hit_conf = mix(
             1.0f, clamp(1.0f - (hd_diff - 0.1f) * (is_static ? 4.0f : 5.0f), 0.0f, 1.0f), mirror_mask);
         if (hit_conf > 0.15f) {
-          hist_len = min(hmom.b * hit_conf + 1.0f, 32.0f);
+          hist_len = min(hmom.b * hit_conf + 1.0f, is_dyn ? 8.0f : 32.0f);
           float max_blend = clamp(srt.rtr.params1.z, 0.0f, is_static ? 0.94f : 0.90f) * hit_conf;
           float alpha_col = max(1.0f - max_blend, 1.0f / hist_len);
           float alpha_mom = max(0.2f, 1.0f / hist_len);
-          cur.rgb = mix(hist.rgb, cur.rgb, alpha_col);
+          float3 hist_rgb = hist.rgb;
+          if (cur_rough > 0.035f && ymwt > 1e-5f) {
+            float3 ymean = ym1 / ymwt;
+            float3 yvar = max(ym2 / ymwt - ymean * ymean, float3(0.0f));
+            float3 ysig = sqrt(yvar);
+            float h_co = hist.r - hist.b;
+            float h_ty = hist.b + h_co * 0.5f;
+            float h_cg = hist.g - h_ty;
+            float3 hycc = float3(h_ty + h_cg * 0.5f, h_co, h_cg);
+            float gamma = is_static ? 3.0f : 2.0f;
+            hycc = clamp(hycc, ymean - ysig * gamma, ymean + ysig * gamma);
+            float ot = hycc.x - hycc.z * 0.5f;
+            float og = hycc.z + ot;
+            float ob = ot - hycc.y * 0.5f;
+            hist_rgb = max(float3(ob + hycc.y, og, ob), float3(0.0f));
+          }
+          cur.rgb = mix(hist_rgb, cur.rgb, alpha_col);
           cur.w = mix(hist.w, cur.w, clamp(alpha_col * 1.5f, 0.0f, 1.0f));
           out_m1 = mix(max(hmom.x, 0.0f), cur_l, alpha_mom);
           out_m2 = mix(max(hmom.y, 0.0f), cur_l * cur_l, alpha_mom);
@@ -1563,6 +1694,39 @@ void rtr_spatial_comp([[resource_table]] const SpatialResources &srt,
   float3 out_rgb = center.rgb;
   float out_var = do_atrous ? max(texelFetch(srt.src_var_tx, pc, 0).r, 0.0f) : 0.0f;
 
+  if (is_final && !do_atrous && step == 0 && rough > 0.035f) {
+    float nb_sum = 0.0f, nb_max1 = 0.0f, nb_max2 = 0.0f;
+    int nb_cnt = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        int2 sc = clamp_px(pc + int2(dx, dy), full_sz);
+        float4 sv = texelFetch(srt.accum_rtr_tx, sc, 0);
+        if (sv.w >= 0.0f) {
+          float sl = rt_common::svgf_luma(sv.rgb);
+          nb_sum += sl;
+          nb_cnt++;
+          if (sl > nb_max1) {
+            nb_max2 = nb_max1;
+            nb_max1 = sl;
+          }
+          else if (sl > nb_max2) {
+            nb_max2 = sl;
+          }
+        }
+      }
+    }
+    if (nb_cnt >= 3) {
+      float cl = rt_common::svgf_luma(out_rgb);
+      float ceil_l = max(nb_max2 * 1.4f + 0.08f, (nb_sum / float(nb_cnt)) * 2.4f + 0.12f);
+      if (cl > ceil_l && cl > 1e-4f) {
+        out_rgb *= ceil_l / cl;
+      }
+    }
+  }
+
   if (do_atrous && rough > 0.025f) {
     const float lin_z = zn0.x;
 
@@ -1606,8 +1770,11 @@ void rtr_spatial_comp([[resource_table]] const SpatialResources &srt,
                                 0.05f);
         const float hd_relax = mix(0.35f, 6.0f, smoothstep(0.05f, 0.35f, rough));
         const float l0 = rt_common::svgf_luma(center.rgb);
+        const float var_safe = min(
+            var_filt, l0 * l0 * 6.0f + mix(0.15f, 1.5f, smoothstep(0.06f, 0.25f, rough)));
+        const float tm_s = 2.0f;
 
-        float3 sum_c = center.rgb;
+        float3 sum_c = center.rgb / (tm_s + l0);
         float sum_w = 1.0f;
         float sum_w2_var = out_var;
 
@@ -1638,22 +1805,24 @@ void rtr_spatial_comp([[resource_table]] const SpatialResources &srt,
             float s_var = max(texelFetch(srt.src_var_tx, sc, 0).r, 0.0f);
 
             float k_w = ((dx == 0) ? 1.0f : 0.5f) * ((dy == 0) ? 1.0f : 0.5f);
+            float s_l = rt_common::svgf_luma(sv.rgb);
             float w_z = rt_common::svgf_weight_depth(lin_z, s_z, off, grad_z, 1.5f);
             float w_n = rt_common::svgf_weight_normal(N0, sN, 32.0f);
             float w_r = exp(-abs(s_wr.y - rough) * 10.0f);
             float w_hd = exp(-abs(sv.w - center.w) / max(center.w * hd_relax, 0.25f));
-            float w_l = rt_common::svgf_weight_luma(
-                l0, rt_common::svgf_luma(sv.rgb), var_filt, phi_l);
+            float w_l = rt_common::svgf_weight_luma(l0, s_l, var_safe, phi_l);
             float w = k_w * w_z * w_n * w_r * w_hd * w_l;
             if (w > 1e-5f) {
-              sum_c += sv.rgb * w;
+              sum_c += (sv.rgb / (tm_s + s_l)) * w;
               sum_w += w;
               sum_w2_var += w * w * s_var;
             }
           }
         }
 
-        out_rgb = sum_c / sum_w;
+        float3 avg_tm = sum_c / sum_w;
+        float l_tm = rt_common::svgf_luma(avg_tm);
+        out_rgb = avg_tm * (tm_s / max(1.0f - l_tm, 1e-3f));
         out_var = sum_w2_var / max(sum_w * sum_w, 1e-8f);
       }
     }

@@ -26,6 +26,7 @@
 
 #include "DEG_depsgraph_query.hh"
 
+#include "GPU_capabilities.hh"
 #include "GPU_debug.hh"
 #include "GPU_state.hh"
 #include "GPU_texture.hh"
@@ -249,6 +250,7 @@ void VisualEnvironment::init()
   cloud_shadows_enabled_ = false;
   fog_enabled_ = false;
   vol_fog_enabled_ = false;
+  vol_fog_rt_enabled_ = false;
   vol_fog_tag_enabled_ = false;
   if (inst_.is_light_bake || inst_.scene == nullptr || inst_.scene->world == nullptr) {
     return;
@@ -319,11 +321,22 @@ void VisualEnvironment::init()
   const bool fog_on = (ve.override_flags & WO_VE_OV_FOG) != 0 && (ve.flags & WO_VE_EN_FOG) != 0;
   vol_fog_enabled_ = fog_on && (ve.fog_mode == WO_VE_FOG_VOLUMETRIC) && (ve.fog_density > 1e-5f) &&
                      (ve.lfog_opacity > 1e-4f);
+  vol_fog_rt_enabled_ = vol_fog_enabled_ && GPU_ray_query_support() && inst_.rt_scene.enabled();
   const bool fog_ss = fog_on &&
                       (ve.fog_mode == WO_VE_FOG_MIST || ve.fog_mode == WO_VE_FOG_LINEAR) &&
                       (ve.lfog_opacity > 1e-4f);
   fog_enabled_ = fog_ss || vol_fog_enabled_;
-  vol_fog_tag_enabled_ = vol_fog_enabled_;
+  vol_fog_tag_enabled_ = vol_fog_enabled_ && !vol_fog_rt_enabled_;
+  if (!vol_fog_enabled_) {
+    vol_fog_hist_tx_[0].free();
+    vol_fog_hist_tx_[1].free();
+    vol_fog_depth_hist_tx_[0].free();
+    vol_fog_depth_hist_tx_[1].free();
+    vol_fog_hist_extent_ = int2(0);
+    vol_fog_hist_valid_ = false;
+    vol_fog_hash_ = 0;
+    prev_vol_fog_hash_ = 0;
+  }
   world_ibl_scale_ = 1.0f;
   pbs_probe_hash_ = 0;
 
@@ -357,6 +370,14 @@ void VisualEnvironment::init()
     hash_float(ch, ve.pbs_aerosol_anisotropy);
     hash_float(ch, ve.pbs_ozone_density);
   }
+  const float cur_frame = (inst_.scene != nullptr) ?
+                              (float(inst_.scene->r.cfra) + inst_.scene->r.subframe) :
+                              0.0f;
+  const float cur_fps = (inst_.scene != nullptr && inst_.scene->r.frs_sec > 0) ?
+                            (float(inst_.scene->r.frs_sec) /
+                             std::max(inst_.scene->r.frs_sec_base, 1e-4f)) :
+                            24.0f;
+  const float time_sec = cur_frame / cur_fps;
   if (cloud_layer_enabled_) {
     hash_float(ch, ve.cl_coverage);
     hash_float(ch, ve.cl_opacity);
@@ -365,6 +386,9 @@ void VisualEnvironment::init()
     hash_float(ch, ve.cl_altitude);
     hash_float(ch, ve.cl_wind_speed);
     hash_float(ch, ve.cl_wind_dir);
+    if (std::abs(ve.cl_wind_speed) > 1e-4f) {
+      hash_float(ch, time_sec * ve.cl_wind_speed);
+    }
     hash_float(ch, ve.cl_tint[0]);
     hash_float(ch, ve.cl_tint[1]);
     hash_float(ch, ve.cl_tint[2]);
@@ -376,7 +400,7 @@ void VisualEnvironment::init()
     const float sun_arr[3] = {primary_sun_dir_.x, primary_sun_dir_.y, primary_sun_dir_.z};
     const float sun_c[3] = {primary_sun_color_.x, primary_sun_color_.y, primary_sun_color_.z};
     uint64_t wh = BKE_world_expanse_world_clouds_hash(
-        *world, sun_arr, sun_c, primary_sun_energy_, 0.0f, 0.0f);
+        *world, sun_arr, sun_c, primary_sun_energy_, time_sec, 0.0f);
     ch ^= wh + 0x9e3779b97f4a7c15ULL + (ch << 6) + (ch >> 2);
     hash_float(ch, ve.vc_subresolution);
     const uint64_t ngen = BKE_world_expanse_noise_completed_generation();
@@ -839,6 +863,7 @@ void VisualEnvironment::sync()
 
     clouds_pass_.init();
     clouds_pass_.shader_set(inst_.shaders.static_shader_get(VISUAL_ENV_CLOUDS));
+    clouds_pass_.push_constant("band_offset_y", &cloud_band_y_);
     clouds_pass_.bind_ubo("ve", &data_);
     clouds_pass_.bind_texture("cloud_cov_tx", active_cov_tx(), linear_repeat);
     clouds_pass_.bind_texture("cloud_base_tx", active_base_tx(), linear_repeat);
@@ -984,6 +1009,7 @@ void VisualEnvironment::sync()
         gpu_l.trace_pass.init();
         gpu_l.trace_pass.shader_set(
             inst_.shaders.static_shader_get(VISUAL_ENV_CLOUD_LAYER_TRACE));
+        gpu_l.trace_pass.push_constant("band_offset_y", &cloud_band_y_);
         gpu_l.trace_pass.bind_ubo("ve", &data_);
         gpu_l.trace_pass.bind_ubo("cl", &gpu_l.ubo);
         gpu_l.trace_pass.bind_texture("slot_cov_2d", bind_2d(0), linear_repeat);
@@ -1123,23 +1149,60 @@ void VisualEnvironment::sync()
 
   if (fog_enabled_) {
     if (vol_fog_enabled_) {
+      uint64_t fh = 0x7a31e9d5b2048f61ULL;
+      hash_float(fh, ve.fog_color[0]);
+      hash_float(fh, ve.fog_color[1]);
+      hash_float(fh, ve.fog_color[2]);
+      hash_float(fh, ve.fog_density);
+      hash_float(fh, ve.fog_start);
+      hash_float(fh, ve.fog_max_distance);
+      hash_float(fh, ve.fog_anisotropy);
+      hash_float(fh, ve.fog_base_height);
+      hash_float(fh, ve.fog_max_height);
+      hash_float(fh, ve.fog_sun_inscatter);
+      hash_float(fh, ve.lfog_opacity);
+      fh ^= uint64_t(flags) + 0x9e3779b97f4a7c15ULL + (fh << 6) + (fh >> 2);
+      hash_float(fh, primary_sun_dir_.x);
+      hash_float(fh, primary_sun_dir_.y);
+      hash_float(fh, primary_sun_dir_.z);
+      hash_float(fh, primary_sun_energy_);
+      hash_float(fh, eff_sun_col.x);
+      hash_float(fh, eff_sun_col.y);
+      hash_float(fh, eff_sun_col.z);
+      vol_fog_hash_ = fh;
+
       vol_fog_trace_pass_.init();
       vol_fog_trace_pass_.shader_set(inst_.shaders.static_shader_get(VISUAL_ENV_VOL_FOG_TRACE));
+      vol_fog_trace_pass_.push_constant("band_offset_y", &vol_fog_band_y_);
       vol_fog_trace_pass_.bind_ubo("ve", &data_);
       vol_fog_trace_pass_.bind_resources(inst_.lights);
       vol_fog_trace_pass_.bind_resources(inst_.shadows);
       vol_fog_trace_pass_.bind_texture("depth_tx", &inst_.render_buffers.depth_tx, nearest);
       vol_fog_trace_pass_.bind_texture("cloud_shadow_tx", cloud_shadow_tx(), linear_clamp);
       vol_fog_trace_pass_.bind_image("out_vol_fog_img", &vol_fog_tx_);
+      vol_fog_trace_pass_.bind_image("out_vol_fog_depth_img", &vol_fog_depth_write_ptr_);
       vol_fog_trace_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
       vol_fog_trace_pass_.dispatch(&vol_fog_half_dispatch_size_);
+
+      vol_fog_temporal_pass_.init();
+      vol_fog_temporal_pass_.shader_set(
+          inst_.shaders.static_shader_get(VISUAL_ENV_VOL_FOG_TEMPORAL));
+      vol_fog_temporal_pass_.bind_ubo("ve", &data_);
+      vol_fog_temporal_pass_.bind_texture("raw_vol_fog_tx", &vol_fog_tx_, nearest);
+      vol_fog_temporal_pass_.bind_texture("curr_depth_tx", &vol_fog_depth_write_ptr_, nearest);
+      vol_fog_temporal_pass_.bind_texture("prev_vol_fog_tx", &vol_fog_hist_read_ptr_, nearest);
+      vol_fog_temporal_pass_.bind_texture("prev_depth_tx", &vol_fog_depth_read_ptr_, nearest);
+      vol_fog_temporal_pass_.bind_image("out_hist_img", &vol_fog_hist_write_ptr_);
+      vol_fog_temporal_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+      vol_fog_temporal_pass_.dispatch(&vol_fog_half_dispatch_size_);
 
       vol_fog_resolve_pass_.init();
       vol_fog_resolve_pass_.shader_set(
           inst_.shaders.static_shader_get(VISUAL_ENV_VOL_FOG_RESOLVE));
       vol_fog_resolve_pass_.bind_ubo("ve", &data_);
       vol_fog_resolve_pass_.bind_texture("depth_tx", &inst_.render_buffers.depth_tx, nearest);
-      vol_fog_resolve_pass_.bind_texture("vol_fog_tx", &vol_fog_tx_, nearest);
+      vol_fog_resolve_pass_.bind_texture("vol_fog_tx", &vol_fog_hist_write_ptr_, nearest);
+      vol_fog_resolve_pass_.bind_texture("vol_fog_depth_tx", &vol_fog_depth_write_ptr_, nearest);
       vol_fog_resolve_pass_.bind_image("color_img", &inst_.render_buffers.combined_tx);
       vol_fog_resolve_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
       vol_fog_resolve_pass_.dispatch(&dispatch_size_);
@@ -1158,13 +1221,46 @@ void VisualEnvironment::sync()
   }
 }
 
+void VisualEnvironment::end_sync()
+{
+  if (!vol_fog_rt_enabled_) {
+    return;
+  }
+  if (!inst_.rt_scene.enabled() || inst_.rt_scene.tlas() == nullptr) {
+    vol_fog_rt_enabled_ = false;
+    vol_fog_tag_enabled_ = vol_fog_enabled_;
+    return;
+  }
+  const GPUSamplerState nearest = GPUSamplerState::default_sampler();
+  const GPUSamplerState linear_clamp = {GPU_SAMPLER_FILTERING_LINEAR,
+                                        GPU_SAMPLER_EXTEND_MODE_EXTEND,
+                                        GPU_SAMPLER_EXTEND_MODE_EXTEND};
+  vol_fog_trace_rt_pass_.init();
+  vol_fog_trace_rt_pass_.shader_set(inst_.shaders.static_shader_get(VISUAL_ENV_VOL_FOG_TRACE_RT));
+  vol_fog_trace_rt_pass_.push_constant("band_offset_y", &vol_fog_band_y_);
+  vol_fog_trace_rt_pass_.bind_ubo("ve", &data_);
+  vol_fog_trace_rt_pass_.bind_resources(inst_.lights);
+  vol_fog_trace_rt_pass_.bind_texture("depth_tx", &inst_.render_buffers.depth_tx, nearest);
+  vol_fog_trace_rt_pass_.bind_texture("cloud_shadow_tx", cloud_shadow_tx(), linear_clamp);
+  vol_fog_trace_rt_pass_.bind_tlas("scene_tlas", inst_.rt_scene.tlas());
+  vol_fog_trace_rt_pass_.bind_ssbo("rt_instances", &inst_.rt_scene.instances_buf());
+  vol_fog_trace_rt_pass_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
+  vol_fog_trace_rt_pass_.bind_ssbo("rt_materials", &inst_.rt_scene.materials_buf());
+  vol_fog_trace_rt_pass_.bind_ssbo("rt_decals", &inst_.rt_scene.decals_buf());
+  vol_fog_trace_rt_pass_.bind_ssbo("rt_mat_ops", &inst_.rt_scene.mat_ops_buf());
+  vol_fog_trace_rt_pass_.bind_image("out_vol_fog_img", &vol_fog_tx_);
+  vol_fog_trace_rt_pass_.bind_image("out_vol_fog_depth_img", &vol_fog_depth_write_ptr_);
+  vol_fog_trace_rt_pass_.barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  vol_fog_trace_rt_pass_.dispatch(&vol_fog_half_dispatch_size_);
+}
+
 void VisualEnvironment::set_view(View & /*view*/, int2 extent)
 {
   if (!vol_fog_enabled_) {
     vol_fog_tag_enabled_ = false;
   }
   else {
-    vol_fog_tag_enabled_ = true;
+    vol_fog_tag_enabled_ = !vol_fog_rt_enabled_;
     const int2 half_ext = math::max(int2(1, 1), math::divide_ceil(extent, int2(2)));
     const int2 tag_tiles = math::max(
         int2(1, 1), math::divide_ceil(extent, int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE)));
@@ -1198,6 +1294,7 @@ void VisualEnvironment::render_cloud_shadows(View &view)
   GPU_debug_group_begin("VisualEnv Cloud Shadows");
   if (base_cloud_shadows_enabled_) {
     inst_.manager->submit(cloud_shadow_pass_, view);
+    inst_.tdr_split_point();
   }
   else {
     cloud_shadow_tx_.clear(float4(1.0f, 32000.0f, 0.0f, 0.0f));
@@ -1205,6 +1302,7 @@ void VisualEnvironment::render_cloud_shadows(View &view)
   for (int i = 0; i < custom_layer_count_; i++) {
     if (custom_layers_[i].active && custom_layers_[i].casts_shadows) {
       inst_.manager->submit(custom_layers_[i].shadow_pass, view);
+      inst_.tdr_split_point();
     }
   }
   inst_.manager->submit(cloud_shadow_blur_h_pass_, view);
@@ -1225,6 +1323,7 @@ void VisualEnvironment::render_cloud_refl(View &view, bool force)
   GPU_debug_group_begin("VisualEnv Cloud Reflection Map");
   if (base_clouds_enabled_ || cloud_layer_enabled_) {
     inst_.manager->submit(cloud_refl_pass_, view);
+    inst_.tdr_split_point();
   }
   else {
     cloud_refl_tx_.clear(float4(0.0f, 0.0f, 0.0f, 1.0f));
@@ -1233,6 +1332,7 @@ void VisualEnvironment::render_cloud_refl(View &view, bool force)
   for (int i = 0; i < custom_layer_count_; i++) {
     if (custom_layers_[i].active) {
       inst_.manager->submit(custom_layers_[i].refl_pass, view);
+      inst_.tdr_split_point();
     }
   }
   GPU_debug_group_end();
@@ -1360,17 +1460,34 @@ void VisualEnvironment::render_clouds(View &view, int2 extent)
   raw_clouds_tx_.acquire_2d(trace_ext, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
   raw_clouds_depth_tx_.acquire_2d(trace_ext, gpu::TextureFormat::SFLOAT_32, rw_usage);
 
+  const int64_t trace_px = int64_t(trace_ext.x) * int64_t(trace_ext.y);
+  const int cloud_min_bands = (inst_.is_image_render && trace_px >= 2000000) ?
+                                  ((trace_px >= 8000000) ? 4 : 2) :
+                                  1;
   if (base_clouds_enabled_ || cloud_layer_enabled_) {
-    inst_.manager->submit(clouds_pass_, view);
+    inst_.tdr_submit_banded(clouds_pass_,
+                            view,
+                            trace_dispatch_size_,
+                            cloud_band_y_,
+                            trace_ext,
+                            VISUAL_ENV_GROUP_SIZE,
+                            cloud_min_bands);
     inst_.tdr_split_point();
     inst_.manager->submit(clouds_resolve_pass_, view);
   }
   if (custom_layer_count_ > 0) {
     for (int i = 0; i < custom_layer_count_; i++) {
       if (custom_layers_[i].active) {
-        inst_.manager->submit(custom_layers_[i].trace_pass, view);
+        inst_.tdr_submit_banded(custom_layers_[i].trace_pass,
+                                view,
+                                trace_dispatch_size_,
+                                cloud_band_y_,
+                                trace_ext,
+                                VISUAL_ENV_GROUP_SIZE,
+                                cloud_min_bands);
         inst_.tdr_split_point();
         inst_.manager->submit(custom_layers_[i].resolve_pass, view);
+        inst_.tdr_split_point();
       }
     }
     inst_.manager->submit(clouds_composite_pass_, view);
@@ -1400,7 +1517,6 @@ void VisualEnvironment::render_fog(View &view, int2 extent)
   data_.screen_time.x = float(extent.y);
   data_.vol_fog_screen = float4(
       float(half_ext.x), float(half_ext.y), float(tag_tiles.x), float(tag_tiles.y));
-  data_.push_update();
 
   dispatch_size_ = int3(math::divide_ceil(extent, int2(VISUAL_ENV_GROUP_SIZE)), 1);
   vol_fog_half_dispatch_size_ = int3(math::divide_ceil(half_ext, int2(VISUAL_ENV_GROUP_SIZE)), 1);
@@ -1408,15 +1524,81 @@ void VisualEnvironment::render_fog(View &view, int2 extent)
   if (vol_fog_enabled_) {
     constexpr eGPUTextureUsage rw_usage = GPU_TEXTURE_USAGE_SHADER_READ |
                                           GPU_TEXTURE_USAGE_SHADER_WRITE;
+    const bool r0 = vol_fog_hist_tx_[0].ensure_2d(
+        gpu::TextureFormat::SFLOAT_16_16_16_16, half_ext, rw_usage);
+    const bool r1 = vol_fog_hist_tx_[1].ensure_2d(
+        gpu::TextureFormat::SFLOAT_16_16_16_16, half_ext, rw_usage);
+    const bool d0 = vol_fog_depth_hist_tx_[0].ensure_2d(
+        gpu::TextureFormat::SFLOAT_32, half_ext, rw_usage);
+    const bool d1 = vol_fog_depth_hist_tx_[1].ensure_2d(
+        gpu::TextureFormat::SFLOAT_32, half_ext, rw_usage);
+
+    uint64_t dyn_hash = vol_fog_hash_ ^ inst_.lights.state_hash();
+    if (vol_fog_rt_enabled_) {
+      dyn_hash ^= inst_.rt_scene.scene_geom_hash() * 0x9e3779b97f4a7c15ULL;
+    }
+    if (r0 || r1 || d0 || d1 || vol_fog_hist_extent_ != half_ext ||
+        dyn_hash != prev_vol_fog_hash_)
+    {
+      vol_fog_hist_tx_[0].clear(float4(0.0f, 0.0f, 0.0f, 1.0f));
+      vol_fog_hist_tx_[1].clear(float4(0.0f, 0.0f, 0.0f, 1.0f));
+      vol_fog_depth_hist_tx_[0].clear(float4(-1.0f));
+      vol_fog_depth_hist_tx_[1].clear(float4(-1.0f));
+      vol_fog_hist_extent_ = half_ext;
+      vol_fog_hist_valid_ = false;
+      prev_vol_fog_hash_ = dyn_hash;
+    }
+
+    const bool use_hist = !inst_.is_image_render && vol_fog_hist_valid_;
+    if (use_hist) {
+      data_.config.x |= VE_SHADER_FLAG_VOL_FOG_HAS_HIST;
+    }
+    else {
+      data_.config.x &= ~VE_SHADER_FLAG_VOL_FOG_HAS_HIST;
+    }
+    data_.history_persmat = vol_fog_history_persmat_;
+    data_.push_update();
+
+    vol_fog_hist_read_ptr_ = vol_fog_hist_tx_[vol_fog_hist_idx_];
+    vol_fog_hist_write_ptr_ = vol_fog_hist_tx_[vol_fog_hist_idx_ ^ 1];
+    vol_fog_depth_read_ptr_ = vol_fog_depth_hist_tx_[vol_fog_hist_idx_];
+    vol_fog_depth_write_ptr_ = vol_fog_depth_hist_tx_[vol_fog_hist_idx_ ^ 1];
+
     GPU_debug_group_begin("VisualEnv Volumetric Fog");
     vol_fog_tx_.acquire_2d(half_ext, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
-    inst_.manager->submit(vol_fog_trace_pass_, view);
+    const int64_t half_px = int64_t(half_ext.x) * int64_t(half_ext.y);
+    if (vol_fog_rt_enabled_ && inst_.rt_scene.tlas() != nullptr) {
+      const int rt_fog_min_bands = (half_px >= 4000000) ? 8 : ((half_px >= 900000) ? 4 : 2);
+      inst_.tdr_submit_banded(vol_fog_trace_rt_pass_,
+                              view,
+                              vol_fog_half_dispatch_size_,
+                              vol_fog_band_y_,
+                              half_ext,
+                              VISUAL_ENV_GROUP_SIZE,
+                              rt_fog_min_bands);
+    }
+    else {
+      const int vsm_fog_min_bands = (half_px >= 2000000) ? 4 : ((half_px >= 900000) ? 2 : 1);
+      inst_.tdr_submit_banded(vol_fog_trace_pass_,
+                              view,
+                              vol_fog_half_dispatch_size_,
+                              vol_fog_band_y_,
+                              half_ext,
+                              VISUAL_ENV_GROUP_SIZE,
+                              vsm_fog_min_bands);
+    }
     inst_.tdr_split_point();
+    inst_.manager->submit(vol_fog_temporal_pass_, view);
     inst_.manager->submit(vol_fog_resolve_pass_, view);
     vol_fog_tx_.release();
     GPU_debug_group_end();
+
+    vol_fog_hist_idx_ ^= 1;
+    vol_fog_history_persmat_ = view.persmat();
+    vol_fog_hist_valid_ = !inst_.is_image_render;
   }
   else {
+    data_.push_update();
     GPU_debug_group_begin("VisualEnv Fog");
     inst_.manager->submit(fog_pass_, view);
     GPU_debug_group_end();

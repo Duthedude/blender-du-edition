@@ -151,7 +151,7 @@ class EEVEE_MATERIAL_PT_context_material(MaterialButtonsPanel, Panel):
         elif mat:
             row.template_ID(space, "pin_id")
 
-        if mat and context.engine in {'BLENDER_EEVEE', 'CYCLES'} and (not mat.grease_pencil) and (not mat.is_decal):
+        if _ENABLE_HDRP_LIT_UI and mat and context.engine in {'BLENDER_EEVEE', 'CYCLES'} and (not mat.grease_pencil) and (not mat.is_decal):
             if hasattr(mat, "hdrp_ui_mode"):
                 mode_row = layout.row(align=True)
                 mode_row.prop(mat, "hdrp_ui_mode", expand=True)
@@ -170,7 +170,13 @@ def panel_node_draw(layout, ntree, _output_type, input_name):
         layout.label(text="No output node")
 
 
+# HDRP Lit Material UI disabled & hidden in Du's Edition (RNA/operators kept intact for compatibility).
+_ENABLE_HDRP_LIT_UI = False
+
+
 def _is_hdrp_lit_mat(context):
+    if not _ENABLE_HDRP_LIT_UI:
+        return False
     mat = context.material
     return (
         mat is not None
@@ -189,7 +195,7 @@ def _is_classic_eevee_mat(context):
         and context.engine == 'BLENDER_EEVEE'
         and (not mat.grease_pencil)
         and (not mat.is_decal)
-        and (not hasattr(mat, "hdrp_ui_mode") or mat.hdrp_ui_mode != 'HDRP')
+        and ((not _ENABLE_HDRP_LIT_UI) or (not hasattr(mat, "hdrp_ui_mode")) or mat.hdrp_ui_mode != 'HDRP')
     )
 
 

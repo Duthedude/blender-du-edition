@@ -6,8 +6,12 @@
  * \ingroup eevee
  */
 
+#include <cstring>
+#include <memory>
+
 #include "BLI_time.hh"
 #include "DNA_material_types.h"
+#include "DNA_texture_types.h"
 
 #include "BKE_image.hh"
 #include "BKE_lib_id.hh"
@@ -15,7 +19,9 @@
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_tree_update.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_scene.hh"
+#include "DNA_node_types.h"
 
 #include "eevee_instance.hh"
 #include "eevee_material.hh"
@@ -105,6 +111,8 @@ MaterialModule::MaterialModule(Instance &inst) : inst_(inst)
 
 MaterialModule::~MaterialModule()
 {
+  decal_baked_alpha_map_.clear();
+  pending_decal_alpha_bakes_.clear();
   BKE_decal_clear_active_context();
   BKE_id_free(nullptr, metallic_mat);
   BKE_id_free(nullptr, diffuse_mat);
@@ -138,6 +146,67 @@ void MaterialModule::begin_sync()
                                      inst_.uniform_data.decal_collections,
                                      inst_.uniform_data.decal_topology_hash);
   inst_.uniform_data.decal_cutout_projectors.clear();
+  pending_decal_alpha_bakes_.clear();
+  ++decal_bake_epoch_;
+  auto hash_decal_ntree = [](const bNodeTree *nt) -> uint64_t {
+    uint64_t h = 1469598103934665603ULL;
+    auto mix_u64 = [&](uint64_t v) { h = (h ^ v) * 1099511628211ULL; };
+    if (nt == nullptr) {
+      return h;
+    }
+    mix_u64(uint64_t(nt->runtime ? nt->runtime->changed_flag : 0u));
+    nt->ensure_topology_cache();
+    mix_u64(uint64_t(nt->all_nodes().size()));
+    mix_u64(uint64_t(nt->all_links().size()));
+    for (const bNode *node : nt->all_nodes()) {
+      mix_u64(uint64_t(node->type_legacy));
+      mix_u64(uint64_t(node->custom1));
+      mix_u64(uint64_t(node->custom2));
+      mix_u64(uintptr_t(node->id));
+      for (const bNodeSocket *sock : node->input_sockets()) {
+        if (sock->default_value == nullptr) {
+          continue;
+        }
+        if (sock->type == SOCK_FLOAT) {
+          float v = static_cast<const bNodeSocketValueFloat *>(sock->default_value)->value;
+          uint32_t bits = 0;
+          std::memcpy(&bits, &v, sizeof(bits));
+          mix_u64(bits);
+        }
+        else if (sock->type == SOCK_RGBA) {
+          const float *v = static_cast<const bNodeSocketValueRGBA *>(sock->default_value)->value;
+          for (int k = 0; k < 4; k++) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v[k], sizeof(bits));
+            mix_u64(bits);
+          }
+        }
+        else if (sock->type == SOCK_VECTOR) {
+          const float *v = static_cast<const bNodeSocketValueVector *>(sock->default_value)->value;
+          for (int k = 0; k < 3; k++) {
+            uint32_t bits = 0;
+            std::memcpy(&bits, &v[k], sizeof(bits));
+            mix_u64(bits);
+          }
+        }
+      }
+      if (node->type_legacy == SH_NODE_VALTORGB && node->storage != nullptr) {
+        const ColorBand *cb = static_cast<const ColorBand *>(node->storage);
+        mix_u64(uint64_t(cb->tot));
+        mix_u64(uint64_t(cb->ipotype));
+        for (int k = 0; k < cb->tot && k < int(sizeof(cb->data) / sizeof(cb->data[0])); k++) {
+          uint32_t bits = 0;
+          std::memcpy(&bits, &cb->data[k].pos, sizeof(bits));
+          mix_u64(bits);
+          std::memcpy(&bits, &cb->data[k].r, sizeof(bits));
+          mix_u64(bits);
+          std::memcpy(&bits, &cb->data[k].a, sizeof(bits));
+          mix_u64(bits);
+        }
+      }
+    }
+    return h;
+  };
   const int decal_count = inst_.uniform_data.decal_projectors.size();
   int cutout_head = -1;
   int prev_cutout_idx = -1;
@@ -146,47 +215,108 @@ void MaterialModule::begin_sync()
     DecalProjectorEntry &entry = inst_.uniform_data.decal_projectors[i];
     DecalPackedParams packed = entry.params;
     uint32_t tex_slot = 0xFFFFu;
+    entry.baked_alpha_gpu_tx = nullptr;
     const bool is_cutout = (packed.flags0 & DECAL_FLAG0_ALPHA_CLIP) != 0 &&
                            packed.size_opacity[3] > 1e-4f;
     if (is_cutout) {
-      const bool use_custom = (packed.flags0 & DECAL_FLAG0_CUSTOM_ALPHA) != 0 &&
-                              (packed.tex_flags & DECAL_TEX_CUSTOM_ALPHA) != 0u &&
-                              entry.custom_alpha_map != nullptr;
-      blender::Image *cut_img = use_custom ? entry.custom_alpha_map :
-                                ((packed.tex_flags & DECAL_TEX_BASE) != 0u ? entry.base_color_map :
-                                                                             nullptr);
-      if (cut_img != nullptr) {
-        const ImageGPUTextures gpu_tex = BKE_image_acquire_gpu_material_texture(
-            cut_img, nullptr, false, false);
-        if (gpu_tex.texture != nullptr) {
-          inst_.manager->hold_texture(gpu_tex.texture);
-          const int reg_slot = GPU_bindless_texture_register(gpu_tex.texture, true, true);
-          if (reg_slot >= 0 && reg_slot < 0xFFFF) {
-            tex_slot = uint32_t(reg_slot);
+      if (entry.uses_nodetree && entry.alpha_needs_gpu_bake && entry.decal_mat != nullptr &&
+          entry.decal_mat->nodetree != nullptr)
+      {
+        const uint64_t nt_hash = hash_decal_ntree(entry.decal_mat->nodetree);
+        std::unique_ptr<DecalBakedAlphaEntry> &bake_ptr =
+            decal_baked_alpha_map_.lookup_or_add_default(entry.decal_mat);
+        if (!bake_ptr) {
+          bake_ptr = std::make_unique<DecalBakedAlphaEntry>();
+        }
+        bake_ptr->last_seen_epoch = decal_bake_epoch_;
+        constexpr int kDecalAlphaBakeRes = 256;
+        const eGPUTextureUsage bake_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                            GPU_TEXTURE_USAGE_ATTACHMENT;
+        const bool created = bake_ptr->albedo_alpha_tx.ensure_2d(
+            gpu::TextureFormat::UNORM_8_8_8_8, int2(kDecalAlphaBakeRes), bake_usage);
+        bake_ptr->normal_rm_tx.ensure_2d(
+            gpu::TextureFormat::UNORM_8_8_8_8, int2(kDecalAlphaBakeRes), bake_usage);
+        bake_ptr->emission_tx.ensure_2d(
+            gpu::TextureFormat::UNORM_8_8_8_8, int2(kDecalAlphaBakeRes), bake_usage);
+        bool queued_bake = false;
+        if (created || !bake_ptr->valid || bake_ptr->ntree_hash != nt_hash) {
+          GPUMaterial *bake_gpumat = inst_.shaders.material_shader_get(
+              const_cast<blender::Material *>(entry.decal_mat),
+              entry.decal_mat->nodetree,
+              MAT_PIPE_RT_BAKE,
+              MAT_GEOM_WORLD,
+              false,
+              nullptr);
+          if (bake_gpumat != nullptr && GPU_material_status(bake_gpumat) == GPU_MAT_SUCCESS) {
+            pending_decal_alpha_bakes_.append({entry.decal_mat, nt_hash, bake_gpumat});
+            /* Leave bake_ptr->valid false until render_pending_decal_alpha_bakes() actually
+             * submits the GPU bake, so a second render_sync() cannot silently drop it. */
+            bake_ptr->valid = false;
+            queued_bake = true;
           }
         }
-        if (gpu_tex.tile_mapping != nullptr) {
-          inst_.manager->hold_texture(gpu_tex.tile_mapping);
+        if (bake_ptr->valid || queued_bake) {
+          entry.baked_alpha_gpu_tx = bake_ptr->albedo_alpha_tx;
+          const int reg_slot = GPU_bindless_texture_register(
+              bake_ptr->albedo_alpha_tx, true, true);
+          if (reg_slot >= 0 && reg_slot < 0xFFFF) {
+            tex_slot = uint32_t(reg_slot);
+            packed.flags0 |= DECAL_FLAG0_CUSTOM_ALPHA;
+            packed.tex_flags |= DECAL_TEX_CUSTOM_ALPHA;
+            packed.custom_alpha_channel = 3;
+          }
         }
       }
-      packed._pad_end = int32_t(tex_slot | (0xFFFFu << 16));
-      if (cutout_head < 0) {
-        cutout_head = i;
+      if (tex_slot == 0xFFFFu) {
+        const bool use_custom = (packed.flags0 & DECAL_FLAG0_CUSTOM_ALPHA) != 0 &&
+                                (packed.tex_flags & DECAL_TEX_CUSTOM_ALPHA) != 0u &&
+                                entry.custom_alpha_map != nullptr;
+        blender::Image *cut_img = use_custom ?
+                                      entry.custom_alpha_map :
+                                      ((packed.tex_flags & DECAL_TEX_BASE) != 0u ?
+                                           entry.base_color_map :
+                                           nullptr);
+        if (cut_img != nullptr) {
+          const ImageGPUTextures gpu_tex = BKE_image_acquire_gpu_material_texture(
+              cut_img, nullptr, false, false);
+          if (gpu_tex.texture != nullptr) {
+            inst_.manager->hold_texture(gpu_tex.texture);
+            const int reg_slot = GPU_bindless_texture_register(gpu_tex.texture, true, true);
+            if (reg_slot >= 0 && reg_slot < 0xFFFF) {
+              tex_slot = uint32_t(reg_slot);
+            }
+          }
+          if (gpu_tex.tile_mapping != nullptr) {
+            inst_.manager->hold_texture(gpu_tex.tile_mapping);
+          }
+        }
+      }
+      /* Never flash a solid box hole while a procedural Shader Editor alpha bake is pending. */
+      const bool missing_required_bake = entry.uses_nodetree && entry.alpha_needs_gpu_bake &&
+                                         tex_slot == 0xFFFFu;
+      if (missing_required_bake) {
+        packed._pad_end = int32_t(0xFFFFFFFFu);
       }
       else {
-        uint32_t prev_packed = uint32_t(inst_.uniform_data.decal_buf[prev_cutout_idx]._pad_end);
-        prev_packed = (prev_packed & 0xFFFFu) | (uint32_t(i) << 16);
-        inst_.uniform_data.decal_buf[prev_cutout_idx]._pad_end = int32_t(prev_packed);
-      }
-      prev_cutout_idx = i;
-      if (cutout_state_hash == 0) {
-        cutout_state_hash = 1469598103934665603ULL;
-      }
-      const uint8_t *raw = reinterpret_cast<const uint8_t *>(&packed);
-      for (size_t b = 0; b < sizeof(DecalPackedParams); b += 8) {
-        uint64_t word = 0;
-        std::memcpy(&word, raw + b, std::min<size_t>(8, sizeof(DecalPackedParams) - b));
-        cutout_state_hash = (cutout_state_hash ^ word) * 1099511628211ULL;
+        packed._pad_end = int32_t(tex_slot | (0xFFFFu << 16));
+        if (cutout_head < 0) {
+          cutout_head = i;
+        }
+        else {
+          uint32_t prev_packed = uint32_t(inst_.uniform_data.decal_buf[prev_cutout_idx]._pad_end);
+          prev_packed = (prev_packed & 0xFFFFu) | (uint32_t(i) << 16);
+          inst_.uniform_data.decal_buf[prev_cutout_idx]._pad_end = int32_t(prev_packed);
+        }
+        prev_cutout_idx = i;
+        if (cutout_state_hash == 0) {
+          cutout_state_hash = 1469598103934665603ULL;
+        }
+        const uint8_t *raw = reinterpret_cast<const uint8_t *>(&packed);
+        for (size_t b = 0; b < sizeof(DecalPackedParams); b += 8) {
+          uint64_t word = 0;
+          std::memcpy(&word, raw + b, std::min<size_t>(8, sizeof(DecalPackedParams) - b));
+          cutout_state_hash = (cutout_state_hash ^ word) * 1099511628211ULL;
+        }
       }
     }
     else {
@@ -200,6 +330,8 @@ void MaterialModule::begin_sync()
   }
   inst_.uniform_data.decal_buf.push_update();
   inst_.uniform_data.pipeline.decal_cutout_head = cutout_head;
+  inst_.uniform_data.pipeline.rt_disp_blas_active =
+      (inst_.rt_scene.enabled() && inst_.rt_scene.shader_displacement_enabled()) ? 1 : 0;
   inst_.uniform_data.decal_cutout_topology_hash = 0;
   BKE_decal_set_active_collections(inst_.uniform_data.decal_collections);
   BKE_decal_set_active_compile_context({});
@@ -220,6 +352,49 @@ void MaterialModule::begin_sync()
 
   material_map_.clear();
   shader_map_.clear();
+}
+
+void MaterialModule::render_pending_decal_alpha_bakes()
+{
+  if (pending_decal_alpha_bakes_.is_empty()) {
+    return;
+  }
+  float4x4 viewmat = math::from_location<float4x4>(float3(0.0f, 0.0f, -2.0f));
+  float4x4 winmat = float4x4::identity();
+  winmat[2][2] = -0.2f;
+  winmat[3][2] = -1.0f;
+  decal_bake_view_.sync(viewmat, winmat);
+
+  for (const PendingDecalAlphaBake &task : pending_decal_alpha_bakes_) {
+    if (task.mat == nullptr || task.gpumat == nullptr ||
+        GPU_material_status(task.gpumat) != GPU_MAT_SUCCESS)
+    {
+      continue;
+    }
+    auto *entry_ptr = decal_baked_alpha_map_.lookup_ptr(task.mat);
+    if (entry_ptr == nullptr || !(*entry_ptr)) {
+      continue;
+    }
+    DecalBakedAlphaEntry &entry = **entry_ptr;
+    decal_bake_fb_.ensure(GPU_ATTACHMENT_NONE,
+                          GPU_ATTACHMENT_TEXTURE(entry.albedo_alpha_tx),
+                          GPU_ATTACHMENT_TEXTURE(entry.normal_rm_tx),
+                          GPU_ATTACHMENT_TEXTURE(entry.emission_tx));
+    decal_bake_ps_.init();
+    decal_bake_ps_.framebuffer_set(&decal_bake_fb_);
+    decal_bake_ps_.state_set(DRW_STATE_WRITE_COLOR);
+    decal_bake_ps_.material_set(*inst_.manager, task.gpumat, false, inst_.anisotropic_filtering);
+    decal_bake_ps_.push_constant("rt_bake_proc_scale", 1.0f);
+    decal_bake_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+    decal_bake_ps_.bind_resources(inst_.uniform_data);
+    decal_bake_ps_.bind_resources(inst_.sampling);
+    decal_bake_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+    decal_bake_ps_.barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+    inst_.manager->submit(decal_bake_ps_, decal_bake_view_);
+    entry.ntree_hash = task.ntree_hash;
+    entry.valid = true;
+  }
+  pending_decal_alpha_bakes_.clear();
 }
 
 MaterialPass MaterialModule::material_pass_get(Object *ob,

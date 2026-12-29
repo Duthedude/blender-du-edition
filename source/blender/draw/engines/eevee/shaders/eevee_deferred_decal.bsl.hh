@@ -91,6 +91,8 @@ struct DecalGPUData {
 #define DECAL_FLAG0_NORMAL_ALPHA_ROUGHNESS (1 << 13)
 #define DECAL_FLAG0_INVERT_ROUGHNESS (1 << 14)
 #define DECAL_FLAG0_ANGLE_FADE (1 << 15)
+#define DECAL_FLAG0_SCALE_INVARIANT (1 << 16)
+#define DECAL_FLAG0_ALPHA_CLIP (1 << 17)
 
 struct DecalPass {
   [[storage(DECAL_BUF_SLOT, read)]] const DecalGPUData (&decal_buf)[];
@@ -703,6 +705,11 @@ float3 decal_tangent_plane_step(const ViewMatrices &view,
   if (opacity <= 1e-4f) {
     return;
   }
+  /* Alpha Clip decals are pure cutout projectors handled in Prepass/Shadow/RT; never paint
+   * unclipped fringes onto surviving geometry or onto background surfaces inside the box. */
+  if ((d.flags0 & DECAL_FLAG0_ALPHA_CLIP) != 0) {
+    return;
+  }
 
   int2 texel = int2(frag_co.xy);
   int2 viewport_size = imageSize(srt.combined_img);
@@ -821,7 +828,7 @@ float3 decal_tangent_plane_step(const ViewMatrices &view,
   }
 
   float draw_dist = d.fade_params.z;
-  if (draw_dist > 1e-3f) {
+  if (draw_dist > 1e-3f && view.is_perspective()) {
     float dist_cam = length(P - view.position());
     float start_dist = draw_dist * d.fade_params.w;
     fade *= decal_distance_fade(start_dist, draw_dist, dist_cam);
@@ -1165,7 +1172,11 @@ float3 decal_tangent_plane_step(const ViewMatrices &view,
 
   ClosureUndetermined closures[3];
   int diff_bin = -1;
+  int diff_bin2 = -1;
   int refl_bin = -1;
+  int coat_bin = -1;
+  int refract_bin = -1;
+  const bool is_unlit = (old_closure_count == 0u || hdr.bin_type(0u) == gbuffer::GBUF_UNLIT);
 
   for (uchar b = 0u; b < 3u; b++) {
     gbuffer::GBufferMode mode = hdr.bin_type(b);
@@ -1194,16 +1205,52 @@ float3 decal_tangent_plane_step(const ViewMatrices &view,
     if (closures[b].type == CLOSURE_BSDF_DIFFUSE_ID ||
         closures[b].type == CLOSURE_BSSRDF_BURLEY_ID)
     {
-      diff_bin = int(b);
+      if (diff_bin < 0) {
+        diff_bin = int(b);
+      }
+      else {
+        diff_bin2 = int(b);
+      }
     }
     else if (closures[b].type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
-      /* Prefer the last reflection bin (Principled base specular rather than Coat). */
-      refl_bin = int(b);
+      if (refl_bin < 0) {
+        refl_bin = int(b);
+      }
+      else {
+        coat_bin = int(b);
+      }
+    }
+    else if (closures[b].type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+             closures[b].type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+    {
+      refract_bin = int(b);
     }
   }
 
   /* Patch Albedo, Metallic, Roughness, AO into Diffuse / Reflection closures. */
-  if (affects_albedo || affects_mask) {
+  if (is_unlit) {
+    /* Unlit / Emission / Shader-to-RGB surface: tint combined buffer directly and keep GBUF_UNLIT
+     * so scene lights do not bleed onto unlit receivers. */
+    if (affects_albedo && color_w > 1e-5f) {
+      float4 prev_c = imageLoad(srt.combined_img, texel);
+      float3 blended = decal_blend_color(
+          prev_c.rgb, decal_rgb, d.color_blend_mode, d.alpha_params.w);
+      prev_c.rgb = mix(prev_c.rgb, blended, color_w);
+      imageStore(srt.combined_img, texel, prev_c);
+    }
+  }
+  else if (affects_albedo || affects_mask) {
+    if (diff_bin2 >= 0 && affects_albedo && color_w > 1e-5f) {
+      closures[diff_bin2].color *= (1.0f - color_w);
+    }
+    if (refract_bin >= 0 && affects_albedo && color_w > 1e-5f) {
+      closures[refract_bin].color *= (1.0f - color_w);
+    }
+    if (coat_bin >= 0) {
+      float coat_atten = 1.0f - max(affects_albedo ? color_w : 0.0f, affects_mask ? mask_w : 0.0f);
+      closures[coat_bin].color *= coat_atten;
+    }
+
     float base_rough = (refl_bin >= 0) ? clamp(closures[refl_bin].data.x, 0.0f, 1.0f) : 0.5f;
     float3 surf_N = (diff_bin >= 0) ? closures[diff_bin].N :
                     ((refl_bin >= 0) ? closures[refl_bin].N : gbuf_base_N);
@@ -1228,6 +1275,10 @@ float3 decal_tangent_plane_step(const ViewMatrices &view,
     else if (diff_bin >= 0) {
       base_metal = 0.0f;
       base_albedo = closures[diff_bin].color / k_spec_base;
+    }
+    else if (refract_bin >= 0) {
+      base_metal = 0.0f;
+      base_albedo = closures[refract_bin].color;
     }
     else if (refl_bin >= 0) {
       base_metal = 1.0f;

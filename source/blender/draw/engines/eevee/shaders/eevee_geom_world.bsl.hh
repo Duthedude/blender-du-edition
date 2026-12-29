@@ -25,6 +25,7 @@ namespace eevee {
 {
   /* (W)Intel drivers require all varying iface to be written to inside the Vertex shader. */
   interp.resource_id_raw = 0u;
+  interp.disp_inward = 0.0f;
 
   /* Full-screen triangle. */
   int v = vert_id % 3;

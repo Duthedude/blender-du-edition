@@ -623,7 +623,7 @@ static bool read_pp_settings(const DuSceneHandle *scene, bool use_eval, PPSettin
   }
 
   s.use_pd = g_host->idp_bool(pp, "use_pass_debug", false);
-  s.pd_mode = clampi(g_host->idp_int(pp, "pd_mode", 0), 0, 11);
+  s.pd_mode = clampi(g_host->idp_int(pp, "pd_mode", 0), 0, 12);
   s.pd_exposure = clampf(g_host->idp_float(pp, "pd_exposure", 1.0f), 0.01f, 100.0f);
   s.pd_depth_far = maxf(g_host->idp_float(pp, "pd_depth_far", 50.0f), 0.1f);
   s.pd_split = clampf(g_host->idp_float(pp, "pd_split", 0.0f), 0.0f, 1.0f);
@@ -2528,6 +2528,18 @@ vec3 pd_hash_id(uint id) {
               0.18 + 0.82 * float(b) / 255.0);
 }
 
+vec3 pd_oct_to_dir(vec2 e) {
+  vec3 n = vec3(e.x, e.y, 1.0 - abs(e.x) - abs(e.y));
+  if (n.z < 0.0) {
+    float tx = (1.0 - abs(n.y)) * (n.x >= 0.0 ? 1.0 : -1.0);
+    float ty = (1.0 - abs(n.x)) * (n.y >= 0.0 ? 1.0 : -1.0);
+    n.x = tx;
+    n.y = ty;
+  }
+  float lsq = dot(n, n);
+  return (lsq > 1e-10) ? (n * inversesqrt(lsq)) : vec3(0.0, 0.0, 1.0);
+}
+
 void main() {
   ivec2 pc = ivec2(gl_GlobalInvocationID.xy);
   if (pc.x >= du_pass.screen.x || pc.y >= du_pass.screen.y) return;
@@ -2601,6 +2613,11 @@ void main() {
   } else if (mode == 8) { /* OBJECT_ID */
     uint oid = texelFetch(du_object_id_tx, pc, 0).r;
     out_rgb = is_sky ? sky_col : pd_hash_id(oid);
+  } else if (mode == 12) { /* BENT_NORMAL */
+    if (!is_sky && !is_cycles) {
+      vec3 nb = pd_oct_to_dir(texelFetch(du_bent_normal_tx, pc, 0).rg);
+      out_rgb = nb * 0.5 + 0.5;
+    }
   }
   imageStore(du_out_color_img, pc, vec4(out_rgb, 1.0));
 }
@@ -2699,7 +2716,7 @@ static DuGpuShader *ensure_pd_shader_locked(bool is_capture)
   if (slot) {
     return slot;
   }
-  const DuPySamplerBinding samplers[10] = {
+  const DuPySamplerBinding samplers[11] = {
       {0, DU_SAMP_FLOAT_2D, "du_in_color_tx"},
       {1, DU_SAMP_DEPTH_2D, "du_depth_tx"},
       {2, DU_SAMP_FLOAT_2D, "du_prepass_normal_tx"},
@@ -2710,6 +2727,7 @@ static DuGpuShader *ensure_pd_shader_locked(bool is_capture)
       {7, DU_SAMP_FLOAT_2D_ARRAY, "du_opq_normal_tx"},
       {8, DU_SAMP_FLOAT_2D, "du_velocity_tx"},
       {9, DU_SAMP_UINT_2D, "du_object_id_tx"},
+      {10, DU_SAMP_FLOAT_2D, "du_bent_normal_tx"},
   };
   const DuPySamplerBinding comp_samplers[5] = {
       {0, DU_SAMP_FLOAT_2D, "du_in_color_tx"},
@@ -2733,7 +2751,7 @@ static DuGpuShader *ensure_pd_shader_locked(bool is_capture)
   desc.ubo_name = "du_pass";
   desc.ubo_slot = 0;
   desc.samplers = is_capture ? samplers : comp_samplers;
-  desc.sampler_count = is_capture ? 10 : 5;
+  desc.sampler_count = is_capture ? 11 : 5;
   desc.out_image_slot = 0;
   desc.out_image_name = "du_out_color_img";
   desc.local_size_x = 8;
@@ -2825,6 +2843,10 @@ static void run_pass_debug_capture(const DuSceneHandle *scene,
                       DU_SAMPLER_NEAREST,
                       DU_SAMPLER_CLAMP,
                       9);
+  g_host->tex_bind_ex(aux->bent_normal_tx ? aux->bent_normal_tx : g_dummy_black_2d,
+                      DU_SAMPLER_NEAREST,
+                      DU_SAMPLER_CLAMP,
+                      10);
   g_host->tex_image_bind(out_aov_tx, 0);
   g_host->memory_barrier(DU_BARRIER_SHADER_IMAGE_ACCESS | DU_BARRIER_TEXTURE_FETCH);
   g_host->compute_dispatch(sh, div_ceil(w, 8), div_ceil(h, 8), 1);

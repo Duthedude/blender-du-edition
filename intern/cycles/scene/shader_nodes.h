@@ -1859,6 +1859,8 @@ class TriplanarNode : public ShaderNode {
   NODE_SOCKET_API(float, height_contrast)
   NODE_SOCKET_API(float, anti_tile_scale)
   NODE_SOCKET_API(float, anti_tile_jitter)
+
+  static const TriplanarNode *resolve_source(const ShaderInput *in);
 };
 
 class TangentNode : public ShaderNode {

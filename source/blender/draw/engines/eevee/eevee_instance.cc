@@ -60,6 +60,132 @@ void *Instance::debug_scope_render_sample = nullptr;
 void *Instance::debug_scope_irradiance_setup = nullptr;
 void *Instance::debug_scope_irradiance_sample = nullptr;
 
+namespace {
+
+struct EEVEEAnimationHistoryCache {
+  bool valid = false;
+  uint32_t scene_uid = 0;
+  const Object *camera = nullptr;
+  int last_cfra = 0;
+  int2 extent = int2(0);
+  bool is_persp = true;
+  float proj_scale = 0.0f;
+  float3 cam_pos = float3(0.0f);
+  float3 cam_fwd = float3(0.0f, 0.0f, -1.0f);
+  float3 cam_up = float3(0.0f, 1.0f, 0.0f);
+  float4x4 cam_persmat = float4x4::identity();
+  RTSceneManager::AnimHistory rt_scene;
+  DLSSRayReconstruction::AnimHistory dlss_rr;
+  RayTracedDirectIllum::AnimHistory rtdi;
+  RayTracedGI::AnimHistory rtgi;
+  RayTracedReflections::AnimHistory rtr;
+
+  void free_all()
+  {
+    rt_scene.free();
+    dlss_rr.reset();
+    rtdi.free();
+    rtgi.free();
+    rtr.free();
+    valid = false;
+    scene_uid = 0;
+    camera = nullptr;
+    last_cfra = 0;
+    extent = int2(0);
+  }
+};
+
+static EEVEEAnimationHistoryCache &anim_history_cache()
+{
+  static EEVEEAnimationHistoryCache *cache = new EEVEEAnimationHistoryCache();
+  return *cache;
+}
+
+static bool extract_camera_pose(const Object *cam_ob,
+                                bool &r_is_persp,
+                                float &r_proj_scale,
+                                float3 &r_pos,
+                                float3 &r_fwd,
+                                float3 &r_up)
+{
+  if (cam_ob == nullptr || cam_ob->type != OB_CAMERA || cam_ob->data == nullptr) {
+    r_is_persp = true;
+    r_proj_scale = 50.0f;
+    r_pos = float3(0.0f);
+    r_fwd = float3(0.0f, 0.0f, -1.0f);
+    r_up = float3(0.0f, 1.0f, 0.0f);
+    return false;
+  }
+  const float4x4 obmat = cam_ob->object_to_world();
+  r_pos = obmat.location();
+  r_fwd = math::normalize(-obmat.z_axis());
+  r_up = math::normalize(obmat.y_axis());
+  const blender::Camera *cam = reinterpret_cast<const blender::Camera *>(cam_ob->data);
+  r_is_persp = (cam->type == CAM_PERSP);
+  r_proj_scale = r_is_persp ? cam->lens : cam->ortho_scale;
+  return true;
+}
+
+static bool is_animation_cut_or_start(const EEVEEAnimationHistoryCache &cache,
+                                      const Scene *scene,
+                                      const Object *cam_orig_ob,
+                                      const Object *cam_eval_ob,
+                                      int2 extent)
+{
+  if (!cache.valid || scene == nullptr || cache.scene_uid != scene->id.session_uid) {
+    return true;
+  }
+  const int cfra = scene->r.cfra;
+  const int sfra = scene->r.sfra;
+  const int step = std::max(scene->r.frame_step, 1);
+  if (cfra == sfra || cfra != cache.last_cfra + step) {
+    return true;
+  }
+  if (cache.camera != cam_orig_ob || cache.extent != extent) {
+    return true;
+  }
+  bool is_persp = true;
+  float proj_scale = 0.0f;
+  float3 pos, fwd, up;
+  if (!extract_camera_pose(cam_eval_ob, is_persp, proj_scale, pos, fwd, up)) {
+    return true;
+  }
+  if (is_persp != cache.is_persp) {
+    return true;
+  }
+  const float scale_rel = std::abs(proj_scale - cache.proj_scale) /
+                          std::max(std::abs(cache.proj_scale), 1e-4f);
+  if (scale_rel > 0.15f) {
+    return true;
+  }
+  if (math::dot(fwd, cache.cam_fwd) < 0.88f || math::dot(up, cache.cam_up) < 0.82f) {
+    return true;
+  }
+  const float pos_jump = math::distance(pos, cache.cam_pos);
+  if (pos_jump > 1.5f) {
+    const float3 p_ref = cache.cam_pos + cache.cam_fwd * 5.0f;
+    const float3 rel = p_ref - pos;
+    const float ref_z = math::dot(rel, fwd);
+    if (ref_z <= 0.1f) {
+      return true;
+    }
+    const float3 right = math::normalize(math::cross(fwd, up));
+    const float sx = std::abs(math::dot(rel, right)) / ref_z;
+    const float sy = std::abs(math::dot(rel, up)) / ref_z;
+    if (std::max(sx, sy) > 0.65f) {
+      return true;
+    }
+  }
+  return false;
+}
+
+}  // namespace
+
+void Instance::free_animation_history_cache()
+{
+  anim_history_cache().free_all();
+}
+
 /* -------------------------------------------------------------------- */
 /** \name Initialization
  *
@@ -241,11 +367,19 @@ void Instance::init(const int2 &output_res,
 
   sampling.init(scene);
   camera.init();
+  /* Evaluate Local/Global Post-Processing Volumes before RT/DLSS/FX modules run init() so F12
+   * renders pick up Volume-only overrides (e.g. RTDI/RTGI/RTR/DLSS-RR enabled via Volume). */
+  if (is_image_render && !is_viewport_image_render) {
+    float3 pp_cam_pos(0.0f);
+    if (camera_eval_object != nullptr) {
+      pp_cam_pos = camera_eval_object->object_to_world().location();
+    }
+    DRW_post_process_begin_view(depsgraph, scene, &pp_cam_pos.x, true);
+  }
   dlss_rr.init();
   film.init(output_res, output_rect);
   render_buffers.init();
   ambient_occlusion.init();
-  velocity.init();
   raytracing.init();
   depth_of_field.init();
   edge_detection.init();
@@ -258,6 +392,34 @@ void Instance::init(const int2 &output_res,
   rtr.init();
   ssr.init();
   rtgi.init();
+  is_f12_animation = (render != nullptr && (render->flag & RE_ENGINE_ANIMATION) != 0);
+  anim_cut_or_start_flag = false;
+  anim_history_swapped_in = false;
+  if (is_f12_animation_with_temporal()) {
+    EEVEEAnimationHistoryCache &cache = anim_history_cache();
+    const int2 anim_ext = film.render_extent_get();
+    anim_cut_or_start_flag = is_animation_cut_or_start(
+        cache, scene, camera_orig_object, camera_eval_object, anim_ext);
+    if (anim_cut_or_start_flag) {
+      cache.free_all();
+    }
+    rt_scene.swap_anim_history(cache.rt_scene);
+    dlss_rr.swap_anim_history(cache.dlss_rr);
+    rtdi.swap_anim_history(cache.rtdi);
+    rtgi.swap_anim_history(cache.rtgi);
+    rtr.swap_anim_history(cache.rtr);
+    anim_history_swapped_in = true;
+    if (anim_cut_or_start_flag) {
+      dlss_rr.reset_history();
+      rtdi.reset_for_camera_cut();
+      rtgi.reset_for_camera_cut();
+      rtr.reset_for_camera_cut();
+    }
+  }
+  else if (render != nullptr && !is_viewport_image_render && !is_baking()) {
+    anim_history_cache().free_all();
+  }
+  velocity.init();
   visual_env.init();
   perf_volumetric.init();
   vg.init();
@@ -289,6 +451,7 @@ void Instance::init(const int2 &output_res,
   SET_FLAG_FROM_TEST(shader_request, dlss_rr.enabled(), DLSS_RR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, edge_fusion.enabled(), EDGE_FUSION_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, visual_env.enabled(), VISUAL_ENV_SHADERS);
+  SET_FLAG_FROM_TEST(shader_request, visual_env.vol_fog_rt_enabled(), VISUAL_ENV_RT_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, perf_volumetric.enabled(), PERF_VOLUMETRIC_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, needs_planar_probe_passes(), DEFERRED_PLANAR_SHADERS);
   SET_FLAG_FROM_TEST(shader_request, needs_lightprobe_sphere_passes(), DEFERRED_CAPTURE_SHADERS);
@@ -585,6 +748,7 @@ void Instance::end_sync()
   rtgi.sync();
   rt_shadows.sync();
   rtr.sync();
+  visual_env.end_sync();
   dlss_rr.sync();
   ssr.sync();
   subsurface.end_sync();
@@ -668,6 +832,13 @@ void Instance::render_sample()
       /* TODO(@pragma37): There seems to be an issue where multiple `step_object_sync` calls on the
        * same step can cause mismatching `has_motion` values between sync. */
       render_sync();
+    }
+    /* Isolate cold BLAS/TLAS builds and SSBO uploads from Sample #1 shading to prevent TDR. */
+    if (tdr.enabled && !tdr.viewport_light_tdr) {
+      GPU_flush();
+      if (tdr.gpu_wait) {
+        GPU_finish();
+      }
     }
   }
 
@@ -772,16 +943,30 @@ void Instance::render_read_result(RenderLayer *render_layer, const char *view_na
 void Instance::tdr_settings_update()
 {
   tdr = TDRSettings();
-  if (render == nullptr || is_baking() || scene == nullptr) {
+  if (scene == nullptr) {
     return;
   }
   const SceneEEVEE &ee = scene->eevee;
   const int packed = ee.tdr_packed;
   const int flag = packed & 0x3F;
-  tdr.enabled = (flag & SCE_EEVEE_TDR_DISABLE) == 0;
-  if (!tdr.enabled) {
+  if ((flag & SCE_EEVEE_TDR_DISABLE) != 0) {
     return;
   }
+  if (render == nullptr || is_baking()) {
+    /* Lightweight zero-sleep TDR shield for 3D Viewport, Viewport Render, and Light Baking:
+     * keeps Vulkan command buffers split (GPU_flush) and bands heavy 4K/8K RT/Fog/Cloud passes
+     * without adding any synchronous GPU_finish() stalls or OS sleeps. */
+    tdr.enabled = true;
+    tdr.viewport_light_tdr = true;
+    tdr.split_passes = true;
+    tdr.gpu_wait = false;
+    tdr.live_preview = false;
+    tdr.keep_partial = false;
+    tdr.pacing_mode = SCE_EEVEE_TDR_PACING_OFF;
+    tdr.rt_bands = 0;
+    return;
+  }
+  tdr.enabled = true;
   tdr.split_passes = (flag & SCE_EEVEE_TDR_NO_SPLIT_PASSES) == 0;
   tdr.gpu_wait = (flag & SCE_EEVEE_TDR_NO_GPU_WAIT) == 0;
   /* Readback + merge is useless without an interface to display it. */
@@ -827,7 +1012,12 @@ void Instance::tdr_split_point()
     const double since_ms = (tdr.last_sync_time > 0.0) ? ((now - tdr.last_sync_time) * 1000.0) :
                                                          0.0;
     const double budget_ms = (tdr.pacing_mode == SCE_EEVEE_TDR_PACING_FIXED) ? 150.0 : 60.0;
-    const bool heavy_samples = (tdr.smooth_gpu_ms >= 100.0);
+    const int2 render_ext = film.render_extent_get();
+    const int64_t render_px = int64_t(math::max(render_ext.x, 1)) *
+                              int64_t(math::max(render_ext.y, 1));
+    const bool cold_heavy = (!tdr.viewport_light_tdr && tdr.completed_samples == 0 &&
+                             (render_px >= 3500000 || rt_scene.enabled()));
+    const bool heavy_samples = (tdr.smooth_gpu_ms >= 100.0) || cold_heavy;
     if ((heavy_samples && tdr.submits_since_sync >= 4) || since_ms >= budget_ms) {
       GPU_finish();
       tdr.submits_since_sync = 0;
@@ -874,11 +1064,18 @@ int Instance::tdr_rt_band_count(int2 trace_extent) const
   return 8; /* 6K / 8K (16 bands available manually). */
 }
 
-void Instance::tdr_submit_banded(
-    PassSimple &ps, View &view, int3 &dispatch, int &band_y, int2 extent, int group_size)
+void Instance::tdr_submit_banded(PassSimple &ps,
+                                 View &view,
+                                 int3 &dispatch,
+                                 int &band_y,
+                                 int2 extent,
+                                 int group_size,
+                                 int min_bands)
 {
   const int3 full_dispatch = int3(math::divide_ceil(extent, int2(group_size)), 1);
-  const int band_count = math::min(tdr_rt_band_count(extent), math::max(full_dispatch.y, 1));
+  const int base_bands = tdr_rt_band_count(extent);
+  const int target_bands = tdr.enabled ? math::max(base_bands, math::max(min_bands, 1)) : 1;
+  const int band_count = math::min(target_bands, math::max(full_dispatch.y, 1));
   band_y = 0;
   dispatch = full_dispatch;
   if (tdr.aborted) {
@@ -945,6 +1142,7 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       RE_engine_set_error_message(engine, info_.c_str());
       info_ = "";
     }
+    DRW_post_process_end_view();
     return;
   }
 
@@ -954,6 +1152,7 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   tdr.engine = engine;
   tdr.aborted = false;
   tdr.smooth_gpu_ms = 0.0;
+  tdr.completed_samples = 0;
 
 #ifdef _WIN32
   /* Lower render worker thread priority during interactive TDR renders so Windows UI, mouse,
@@ -1022,8 +1221,14 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
     }
     GPU_render_step();
     if (use_tdr && tdr.gpu_wait) {
-      /* Strict queue depth of one sample: the GPU never accumulates several heavy frames. */
-      GPU_finish();
+      /* Pipeline fast samples (<45 ms) by skipping synchronous GPU_finish() on odd samples
+       * while keeping GPU_flush() inside GPU_render_step() so command buffers stay bounded. */
+      const bool skip_sync = (completed_samples >= 2 && tdr.smooth_gpu_ms > 0.0 &&
+                              tdr.smooth_gpu_ms < 45.0 && !sampling.finished() &&
+                              (completed_samples & 1) == 1);
+      if (!skip_sync) {
+        GPU_finish();
+      }
     }
     sampling.update_time();
 
@@ -1032,6 +1237,7 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
       break;
     }
     completed_samples++;
+    tdr.completed_samples = completed_samples;
 
     if (use_tdr) {
       const double total_sample_ms = (BLI_time_now_seconds() - sample_start) * 1000.0;
@@ -1131,11 +1337,42 @@ void Instance::render_frame(RenderEngine *engine, RenderLayer *render_layer, con
   tdr.engine = nullptr;
 
   /* Release persistent RT temporal/ReSTIR history buffers before cryptomatte sort, final
-   * readback, and Compositor so GPU VRAM is immediately available for post-processing & saving. */
+   * readback, and Compositor. During F12 animations with temporal RT/DLSS-RR, swap them back
+   * into the cross-frame cache so frame N+1 reuses history without wiping between frames. */
   rtao.free_history();
-  rtgi.free_history();
-  rtr.free_history();
-  rtdi.free_history();
+  rt_shadows.free_history();
+  if (!cancelled && anim_history_swapped_in && is_f12_animation_with_temporal()) {
+    EEVEEAnimationHistoryCache &cache = anim_history_cache();
+    rt_scene.swap_anim_history(cache.rt_scene);
+    dlss_rr.swap_anim_history(cache.dlss_rr);
+    rtdi.swap_anim_history(cache.rtdi);
+    rtgi.swap_anim_history(cache.rtgi);
+    rtr.swap_anim_history(cache.rtr);
+    cache.valid = true;
+    cache.scene_uid = scene->id.session_uid;
+    cache.camera = camera_orig_object;
+    cache.last_cfra = scene->r.cfra;
+    cache.extent = film.render_extent_get();
+    extract_camera_pose(camera_eval_object,
+                        cache.is_persp,
+                        cache.proj_scale,
+                        cache.cam_pos,
+                        cache.cam_fwd,
+                        cache.cam_up);
+    cache.cam_persmat = camera.data_get().persmat;
+    anim_history_swapped_in = false;
+  }
+  else {
+    if (anim_history_swapped_in) {
+      anim_history_cache().free_all();
+      anim_history_swapped_in = false;
+    }
+    rtgi.free_history();
+    rtr.free_history();
+    rtdi.free_history();
+    rt_scene.free_render_buffers();
+    dlss_rr.release_f12_feature();
+  }
   GPU_render_step(true);
 
   this->film.cryptomatte_sort();

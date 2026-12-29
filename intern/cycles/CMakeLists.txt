@@ -157,7 +157,8 @@ if(WIN32 AND MSVC AND NOT CMAKE_CXX_COMPILER_ID MATCHES "Clang")
   # https://learn.microsoft.com/en-us/cpp/build/reference/jump-table-rdata
   # This is an x64 specific optimization.
   if(CMAKE_CXX_COMPILER_VERSION VERSION_GREATER_EQUAL 19.37.32820
-     AND CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64")
+     AND CMAKE_SYSTEM_PROCESSOR STREQUAL "AMD64"
+     AND NOT (CMAKE_LINKER MATCHES "lld-link" OR CMAKE_LINKER_TYPE STREQUAL "LLD"))
     string(APPEND CMAKE_CXX_FLAGS " /jumptablerdata")
   endif()
 elseif((CMAKE_C_COMPILER_ID STREQUAL "GNU") OR (CMAKE_CXX_COMPILER_ID MATCHES "Clang"))

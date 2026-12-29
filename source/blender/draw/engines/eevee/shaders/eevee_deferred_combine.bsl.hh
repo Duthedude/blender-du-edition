@@ -46,6 +46,7 @@ struct Combine {
   [[sampler(9)]] sampler2D rtgi_tx;
   [[sampler(10)]] sampler2D rtdi_diff_tx;
   [[sampler(11)]] sampler2D rtdi_spec_tx;
+  [[sampler(12)]] sampler2D bent_normal_tx;
 
   [[image(5, read_write, SFLOAT_16_16_16_16)]] image2D radiance_feedback_img;
 
@@ -107,16 +108,6 @@ float3 rtao_oct_to_dir(float2 e)
   }
   float len = length(n);
   return (len > 1e-6f) ? (n / len) : float3(0.0f, 0.0f, 1.0f);
-}
-
-void rtao_unpack_bent_and_microshadow(float2 packed_ba, float3 &r_bent, float &r_direct_ms)
-{
-  float q_hi = clamp(floor(packed_ba.x), 0.0f, 7.0f);
-  float q_lo = clamp(floor(packed_ba.y), 0.0f, 7.0f);
-  r_direct_ms = clamp((q_hi * 8.0f + q_lo) * (1.0f / 63.0f), 0.0f, 1.0f);
-  float2 oct01 = clamp(
-      float2(packed_ba.x - q_hi, packed_ba.y - q_lo) * (1.0f / 0.875f), float2(0.0f), float2(1.0f));
-  r_bent = rtao_oct_to_dir(oct01 * 2.0f - 1.0f);
 }
 
 /* Jiménez 2016 (GTAO) Soft Spherical-Cap Cone-Cone Specular Occlusion blended with Lagarde. */
@@ -197,13 +188,16 @@ void combine_frag([[resource_table]] Combine &srt,
   const bool rtao_active = srt.use_rtao && (uni.uniform_buf.ao._pad0 > 0.5f);
   float rtao_macro_vis = 1.0f;
   float rtao_micro_vis = 1.0f;
+  float rtao_cone_vis = 1.0f;
   float rtao_direct_ms = 1.0f;
   float3 rtao_N_bent = float3(0.0f, 0.0f, 1.0f);
   if (rtao_active) {
     float4 rtao_s = texelFetch(srt.rtao_tx, texel, 0);
     rtao_macro_vis = clamp(rtao_s.r, 0.0f, 1.0f);
     rtao_micro_vis = clamp(rtao_s.g, 0.0f, 1.0f);
-    rtao_unpack_bent_and_microshadow(rtao_s.ba, rtao_N_bent, rtao_direct_ms);
+    rtao_cone_vis = clamp(rtao_s.b, 0.0f, 1.0f);
+    rtao_direct_ms = clamp(rtao_s.a, 0.0f, 1.0f);
+    rtao_N_bent = rtao_oct_to_dir(texelFetch(srt.bent_normal_tx, texel, 0).rg);
   }
   const float rtao_direct_str = uni.uniform_buf.ao._pad1;
   const float rtao_spec_str = uni.uniform_buf.ao._pad2;
@@ -278,7 +272,9 @@ void combine_frag([[resource_table]] Combine &srt,
           case CLOSURE_BSDF_TRANSLUCENT_ID:
           case CLOSURE_BSSRDF_BURLEY_ID:
           case CLOSURE_BSDF_DIFFUSE_ID: {
-            if (srt.use_rtdi && cl.type != CLOSURE_BSDF_TRANSLUCENT_ID) {
+            /* BSSRDF_BURLEY already received RTDI/RTGI prior to Subsurface::render() diffusion;
+             * do not overwrite blurred skin irradiance with unblurred raw RTDI/RTGI buffers. */
+            if (srt.use_rtdi && cl.type == CLOSURE_BSDF_DIFFUSE_ID) {
               float4 rtdi_d = texelFetch(srt.rtdi_diff_tx, texel, 0);
               closure_direct_light = mix(
                   closure_direct_light, rtdi_d.rgb, clamp(rtdi_d.a, 0.0f, 1.0f));
@@ -287,9 +283,11 @@ void combine_frag([[resource_table]] Combine &srt,
             if (srt.use_rtgi) {
               float4 rtgi_sample = texelFetch(srt.rtgi_tx, texel, 0);
               rtgi_w = clamp(rtgi_sample.a, 0.0f, 1.0f);
-              closure_indirect_light = (rtgi_w >= 0.999f) ?
-                                           rtgi_sample.rgb :
-                                           mix(closure_indirect_light, rtgi_sample.rgb, rtgi_w);
+              if (cl.type != CLOSURE_BSSRDF_BURLEY_ID) {
+                closure_indirect_light = (rtgi_w >= 0.999f) ?
+                                             rtgi_sample.rgb :
+                                             mix(closure_indirect_light, rtgi_sample.rgb, rtgi_w);
+              }
             }
             if (rtao_active) {
               float3 alb_clamped = clamp(cl.color, float3(0.0f), float3(1.0f));
@@ -339,7 +337,8 @@ void combine_frag([[resource_table]] Combine &srt,
             if (rtao_active && cl.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
               if (rtao_spec_str > 1e-4f) {
                 float rough = clamp(closure_apparent_roughness_get(cl), 0.0f, 1.0f);
-                float eff_spec_vis = mix(rtao_macro_vis, rtao_micro_vis, rtr_used_w);
+                float cone_micro_vis = min(rtao_micro_vis, mix(1.0f, rtao_cone_vis, 0.35f));
+                float eff_spec_vis = mix(rtao_cone_vis, cone_micro_vis, rtr_used_w);
                 float spec_ao = rtao_cone_specular_occlusion(
                     cl.N, rtao_V_ws, eff_spec_vis, rtao_N_bent, rough);
                 /* Sharp HW-traced RTR rays already resolve exact geometric occlusion; only apply
@@ -512,6 +511,12 @@ void combine_frag([[resource_table]] Combine &srt,
       case 10: /* RTDI: Specular Direct Radiance */
         dbg_rgb = srt.use_rtdi ? max(texelFetch(srt.rtdi_spec_tx, texel, 0).rgb, float3(0.0f)) :
                                  float3(0.0f);
+        break;
+      case 11: /* SSBN: Cone Aperture Visibility */
+        dbg_rgb = float3(rtao_cone_vis);
+        break;
+      case 12: /* SSBN: Directional Bent-Normal Micro-Shadows */
+        dbg_rgb = float3(rtao_direct_ms);
         break;
     }
     dbg_rgb = any(isnan(dbg_rgb)) ? float3(0.0f) : dbg_rgb;

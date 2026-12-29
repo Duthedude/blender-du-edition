@@ -361,6 +361,10 @@ def enable(module_name, *, default_set=False, persistent=False, refresh_handled=
     import importlib
     from _bpy_restrict_state import RestrictBlend
 
+    # Skip legacy external add-ons that have been integrated directly into core bl_operators.
+    if module_name in {"bonemerge"}:
+        return None
+
     if handle_error is None:
         def handle_error(ex):
             if isinstance(ex, ImportError):

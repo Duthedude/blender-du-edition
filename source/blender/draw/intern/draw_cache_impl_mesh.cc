@@ -28,6 +28,7 @@
 #include "BKE_editmesh.hh"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
 #include "BKE_object.hh"
 #include "BKE_object_deform.h"
 #include "BKE_paint.hh"
@@ -619,8 +620,10 @@ static void mesh_batch_cache_clear(MeshBatchCache &cache, bool preserve_blas)
   FOREACH_MESH_BUFFER_CACHE (cache, mbc) {
     mesh_buffer_cache_clear(mbc);
   }
+  mesh_buffer_cache_clear(&cache.subdiv_blas_mbc);
 
   cache.tris_per_mat = {};
+  cache.subdiv_blas_tris_per_mat = {};
 
   for (int i = 0; i < sizeof(cache.batch) / sizeof(void *); i++) {
     gpu::Batch **batch = reinterpret_cast<gpu::Batch **>(&cache.batch);
@@ -629,10 +632,16 @@ static void mesh_batch_cache_clear(MeshBatchCache &cache, bool preserve_blas)
   for (const int i : cache.surface_per_mat.index_range()) {
     GPU_BATCH_DISCARD_SAFE(cache.surface_per_mat[i]);
   }
+  for (const int i : cache.subdiv_blas_surface_per_mat.index_range()) {
+    GPU_BATCH_DISCARD_SAFE(cache.subdiv_blas_surface_per_mat[i]);
+  }
 
   mesh_batch_cache_discard_shaded_tri(cache, preserve_blas);
   mesh_batch_cache_discard_uvedit(cache);
   cache.surface_per_mat = {};
+  cache.subdiv_blas_surface_per_mat = {};
+  cache.surface_blas_disp_requested = false;
+  cache.surface_blas_disp_ready = false;
   cache.mat_len = 0;
 
   cache.batch_ready = DRWBatchFlag(0);
@@ -722,6 +731,46 @@ gpu::BottomLevelAS *DRW_mesh_batch_cache_get_surface_blas(Mesh &mesh)
   mesh_batch_cache_request_surface_blas(cache);
 
   return cache.surface_blas;
+}
+
+void DRW_mesh_batch_cache_request_surface_blas_disp(Mesh &mesh)
+{
+  MeshBatchCache &cache = *mesh_batch_cache_get(mesh);
+  cache.surface_blas_disp_requested = true;
+  mesh_batch_cache_request_surface_blas(cache);
+}
+
+bool DRW_mesh_batch_cache_get_surface_blas_disp_data(Mesh &mesh,
+                                                     gpu::IndexBuf *&r_ibo,
+                                                     gpu::VertBuf *&r_pos_vbo,
+                                                     Span<gpu::Batch *> &r_per_mat_batches)
+{
+  r_ibo = nullptr;
+  r_pos_vbo = nullptr;
+  r_per_mat_batches = {};
+  MeshBatchCache *cache = mesh_batch_cache_get(mesh);
+  if (cache == nullptr) {
+    return false;
+  }
+  if (cache->surface_blas_disp_ready && !cache->subdiv_blas_surface_per_mat.is_empty()) {
+    if (const auto *ibo_ptr = cache->subdiv_blas_mbc.buff.ibos.lookup_ptr(IBOType::Tris)) {
+      if (const auto *vbo_ptr = cache->subdiv_blas_mbc.buff.vbos.lookup_ptr(VBOType::Position)) {
+        r_ibo = ibo_ptr->get();
+        r_pos_vbo = vbo_ptr->get();
+        r_per_mat_batches = cache->subdiv_blas_surface_per_mat;
+        return r_ibo != nullptr && r_pos_vbo != nullptr;
+      }
+    }
+  }
+  const auto *ibo_ptr = cache->final.buff.ibos.lookup_ptr(IBOType::Tris);
+  const auto *vbo_ptr = cache->final.buff.vbos.lookup_ptr(VBOType::Position);
+  if (ibo_ptr != nullptr && vbo_ptr != nullptr && !cache->surface_per_mat.is_empty()) {
+    r_ibo = ibo_ptr->get();
+    r_pos_vbo = vbo_ptr->get();
+    r_per_mat_batches = cache->surface_per_mat;
+    return r_ibo != nullptr && r_pos_vbo != nullptr;
+  }
+  return false;
 }
 
 gpu::Batch *DRW_mesh_batch_cache_get_paint_overlay_surface(Mesh &mesh)
@@ -1797,10 +1846,102 @@ void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
 
   cache.batch_ready |= batch_requested;
 
-  if (cache.surface_blas_requested && !cache.surface_blas_ready && cache.surface_blas != nullptr) {
-    gpu::IndexBuf *ibo = cache.final.buff.ibos.lookup(IBOType::Tris).get();
-    gpu::VertBuf *vbo = cache.final.buff.vbos.lookup(VBOType::Position).get();
-    if (ibo != nullptr && vbo != nullptr) {
+  const bool need_blas = (cache.surface_blas_requested && !cache.surface_blas_ready &&
+                          cache.surface_blas != nullptr);
+  const bool need_subdiv_disp = (do_subdivision && cache.surface_blas_disp_requested &&
+                                 !cache.surface_blas_disp_ready);
+  if (need_blas || need_subdiv_disp) {
+    gpu::IndexBuf *ibo = nullptr;
+    gpu::VertBuf *vbo = nullptr;
+    if (do_subdivision) {
+      /* Build BLAS from the CPU-evaluated subdivided Mesh so BLAS triangle indices match
+       * RTSceneManager::append_mesh_triangles() 1:1 (fixing GPU-subdiv patch-order mismatch).
+       * When GPU shader-displacement in RT is requested, also extract normals/UVs/attrs and
+       * per-material batches on subdiv_blas_mbc so MAT_PIPE_RT_DISP evaluates identically. */
+      Mesh *subdiv_mesh = BKE_mesh_wrapper_ensure_subdivision(&mesh);
+      if (subdiv_mesh != nullptr && subdiv_mesh->faces_num > 0 && subdiv_mesh->verts_num > 0) {
+        for (const int i : cache.subdiv_blas_surface_per_mat.index_range()) {
+          GPU_BATCH_DISCARD_SAFE(cache.subdiv_blas_surface_per_mat[i]);
+        }
+        cache.subdiv_blas_surface_per_mat = {};
+        cache.subdiv_blas_tris_per_mat = {};
+        mesh_buffer_cache_clear(&cache.subdiv_blas_mbc);
+        VectorSet<IBOType> blas_ibos{IBOType::Tris};
+        VectorSet<VBOType> blas_vbos{VBOType::Position};
+        if (cache.surface_blas_disp_requested) {
+          blas_vbos.add(VBOType::CornerNormal);
+          if (!cache.cd_used.uv.is_empty()) {
+            blas_vbos.add(VBOType::UVs);
+          }
+          if (!cache.cd_used.tan.is_empty() || cache.cd_used.tan_orco) {
+            blas_vbos.add(VBOType::Tangents);
+          }
+          if (cache.cd_used.orco &&
+              CustomData_get_layer(&subdiv_mesh->vert_data, CD_ORCO) != nullptr)
+          {
+            blas_vbos.add(VBOType::Orco);
+          }
+          for (const int i : cache.attr_used.index_range()) {
+            blas_vbos.add(VBOType(int8_t(VBOType::Attr0) + i));
+          }
+        }
+        mesh_buffer_cache_create_requested(task_graph,
+                                           scene,
+                                           cache,
+                                           cache.subdiv_blas_mbc,
+                                           blas_ibos,
+                                           blas_vbos,
+                                           ob,
+                                           *subdiv_mesh,
+                                           false,
+                                           false,
+                                           true,
+                                           false,
+                                           false);
+        ibo = cache.subdiv_blas_mbc.buff.ibos.lookup(IBOType::Tris).get();
+        vbo = cache.subdiv_blas_mbc.buff.vbos.lookup(VBOType::Position).get();
+        if (cache.surface_blas_disp_requested && ibo != nullptr && vbo != nullptr) {
+          MeshBufferList &sb = cache.subdiv_blas_mbc.buff;
+          cache.subdiv_blas_tris_per_mat.reinitialize(cache.mat_len);
+          create_material_subranges(
+              cache.subdiv_blas_mbc.face_sorted, *ibo, cache.subdiv_blas_tris_per_mat);
+          cache.subdiv_blas_surface_per_mat = Array<gpu::Batch *>(cache.mat_len, nullptr);
+          for (const int m : IndexRange(cache.mat_len)) {
+            gpu::IndexBuf *sub_ibo = cache.subdiv_blas_tris_per_mat[m].get();
+            if (sub_ibo == nullptr) {
+              continue;
+            }
+            gpu::Batch *mb = GPU_batch_calloc();
+            GPU_batch_init(mb, GPU_PRIM_TRIS, nullptr, sub_ibo);
+            if (const auto *n_vbo = sb.vbos.lookup_ptr(VBOType::CornerNormal)) {
+              GPU_batch_vertbuf_add(mb, n_vbo->get(), false);
+            }
+            GPU_batch_vertbuf_add(mb, vbo, false);
+            if (const auto *uv_vbo = sb.vbos.lookup_ptr(VBOType::UVs)) {
+              GPU_batch_vertbuf_add(mb, uv_vbo->get(), false);
+            }
+            if (const auto *t_vbo = sb.vbos.lookup_ptr(VBOType::Tangents)) {
+              GPU_batch_vertbuf_add(mb, t_vbo->get(), false);
+            }
+            if (const auto *o_vbo = sb.vbos.lookup_ptr(VBOType::Orco)) {
+              GPU_batch_vertbuf_add(mb, o_vbo->get(), false);
+            }
+            for (const int ai : cache.attr_used.index_range()) {
+              if (const auto *a_vbo = sb.vbos.lookup_ptr(VBOType(int8_t(VBOType::Attr0) + ai))) {
+                GPU_batch_vertbuf_add(mb, a_vbo->get(), false);
+              }
+            }
+            cache.subdiv_blas_surface_per_mat[m] = mb;
+          }
+          cache.surface_blas_disp_ready = true;
+        }
+      }
+    }
+    if (ibo == nullptr || vbo == nullptr) {
+      ibo = cache.final.buff.ibos.lookup(IBOType::Tris).get();
+      vbo = cache.final.buff.vbos.lookup(VBOType::Position).get();
+    }
+    if (need_blas && ibo != nullptr && vbo != nullptr) {
       if (!cache.surface_blas->try_refit(*ibo, *vbo)) {
         cache.surface_blas->add_geometry(*ibo, *vbo);
         cache.surface_blas->build();
@@ -1809,6 +1950,7 @@ void DRW_mesh_batch_cache_create_requested(TaskGraph &task_graph,
     }
   }
   cache.surface_blas_requested = false;
+  cache.surface_blas_disp_requested = false;
 }
 
 /** \} */

@@ -3475,6 +3475,10 @@ class VIEW3D_MT_object_parent(Menu):
 
         layout.operator_enum("object.parent_clear", "type")
 
+        layout.separator()
+
+        layout.operator("bonemerge.merge_skeletons", text="Merge Skeletons (Bonemerge)", icon='CONSTRAINT_BONE')
+
 
 class VIEW3D_MT_object_track(Menu):
     bl_label = "Track"

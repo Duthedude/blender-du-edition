@@ -22,9 +22,9 @@ namespace blender::eevee {
 
 namespace {
 
-static const IDProperty *dlss_rr_get_pp_group(const Scene *scene)
+static const IDProperty *dlss_rr_get_pp_group(const Instance &inst)
 {
-  return DRW_post_process_get_effective_group(scene, false);
+  return DRW_post_process_get_effective_group(inst.scene, inst.is_image_render || inst.is_playback);
 }
 
 static bool dlss_rr_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -153,7 +153,7 @@ void DLSSRayReconstruction::init()
     return;
   }
 
-  const IDProperty *pp = dlss_rr_get_pp_group(inst_.scene);
+  const IDProperty *pp = dlss_rr_get_pp_group(inst_);
   if (pp == nullptr) {
     return;
   }
@@ -283,6 +283,9 @@ void DLSSRayReconstruction::pack_guides(View &view, int2 render_extent)
     hit_dist_out_ptr_ = dummy_r16_rw_tx_;
   }
 
+  const bool use_interframe_mv = inst_.is_viewport() || inst_.is_playback ||
+                                 (inst_.is_f12_animation_with_temporal() &&
+                                  inst_.sampling.sample_index() <= 1);
   int flags = 0;
   if (has_rtr && rtr_hit_ptr_ != nullptr) {
     flags |= DLSS_RR_FLAG_HAS_RTR_HIT_DIST;
@@ -290,7 +293,11 @@ void DLSSRayReconstruction::pack_guides(View &view, int2 render_extent)
   if (valid_history_ && last_render_extent_ == render_extent) {
     flags |= DLSS_RR_FLAG_HAS_PREV_PERSMAT;
   }
+  if (use_interframe_mv) {
+    flags |= DLSS_RR_FLAG_USE_INTERFRAME_MV;
+  }
   guide_data_.prev_persmat = prev_persmat_;
+  guide_data_.curr_persmat = inst_.camera.data_get().persmat;
   guide_data_.config = int4(render_extent.x, render_extent.y, flags, 0);
   guide_data_.out_extent = int4(render_extent.x, render_extent.y, 0, 0);
   guide_data_.push_update();
@@ -331,10 +338,12 @@ gpu::Texture *DLSSRayReconstruction::evaluate_upscale(View &view,
   }
   last_time_sec_ = now_sec;
 
+  const bool is_f12_anim = inst_.is_f12_animation_with_temporal();
   const bool reset_history = !valid_history_ || (render_extent != last_render_extent_) ||
                              (output_extent != last_output_extent_) ||
-                             (inst_.sampling.sample_index() == 0 && !inst_.is_playback &&
-                              !inst_.is_viewport());
+                             inst_.anim_cut_or_start() ||
+                             (!is_f12_anim && !inst_.is_playback && !inst_.is_viewport() &&
+                              inst_.sampling.sample_index() <= 1);
 
   const bool has_rtr = use_hit_dist_ && inst_.rtr.enabled();
 
@@ -423,6 +432,33 @@ void DLSSRayReconstruction::release_frame()
     rr_composed_tx_.release();
   }
   guides_packed_ = false;
+}
+
+void DLSSRayReconstruction::swap_anim_history(AnimHistory &h)
+{
+  std::swap(valid_history_, h.valid_history);
+  std::swap(last_reset_counter_, h.last_reset_counter);
+  std::swap(last_render_extent_, h.last_render_extent);
+  std::swap(last_output_extent_, h.last_output_extent);
+  std::swap(prev_persmat_, h.prev_persmat);
+  std::swap(last_time_sec_, h.last_time_sec);
+}
+
+void DLSSRayReconstruction::reset_history()
+{
+  valid_history_ = false;
+  last_render_extent_ = int2(0);
+  last_output_extent_ = int2(0);
+}
+
+void DLSSRayReconstruction::release_f12_feature()
+{
+  if (enabled_ && !inst_.is_viewport()) {
+    gpu::GPU_dlss_rr_release_feature();
+    valid_history_ = false;
+    last_render_extent_ = int2(0);
+    last_output_extent_ = int2(0);
+  }
 }
 
 }  // namespace blender::eevee

@@ -89,6 +89,15 @@ static int resolve_active_rt_debug_mode(const Instance &inst)
       return m;
     }
   }
+  if (inst.rtao.enabled() || inst.ssao.enabled()) {
+    static const char *const kBnNames[4] = {
+        "BENT_NORMAL", "CONE_APERTURE", "MICRO_SHADOW", "RAW"};
+    static const int kBnCodes[4] = {3, 11, 12, 3};
+    const int m = read_pp_debug_enum(pp, "ssbn_debug", kBnNames, kBnCodes, 4);
+    if (m > 0) {
+      return m;
+    }
+  }
   if (inst.rtgi.enabled()) {
     static const char *const kNames[2] = {"INDIRECT", "ALBEDO_GI"};
     static const int kCodes[2] = {4, 5};
@@ -463,17 +472,21 @@ void Prepass::end_sync()
           const bool write_raycast = (has_raycast || has_decals || has_edge_fx) &&
                                      !hide_from_raycast;
           const bool read_raycast = has_raycast && hide_from_raycast;
+          /* Unselectable (OB_HIDE_RAYCAST) objects still need object_id_tx for Decal Layer &
+           * Receiver Collection filtering when raycast-hidden pass isn't reading it back. */
+          const bool write_id_always = !read_raycast && (has_decals || has_edge_fx) && write_id;
           const bool write_motion = supports_motion_vectors_ && moving;
           DRWState state = common_state_;
           SET_FLAG_FROM_TEST(state, !double_sided, DRW_STATE_CULL_BACK);
-          SET_FLAG_FROM_TEST(state, write_raycast || write_motion, DRW_STATE_WRITE_COLOR);
+          SET_FLAG_FROM_TEST(
+              state, write_raycast || write_id_always || write_motion, DRW_STATE_WRITE_COLOR);
           sub->state_set(state);
           sub->subpass_transition(
               GPU_ATTACHMENT_WRITE,
               {write_raycast ?
                    GPU_ATTACHMENT_WRITE :
                    (read_raycast ? GPU_ATTACHMENT_READ : GPU_ATTACHMENT_IGNORE), /* normal */
-               (write_raycast && write_id) ?
+               ((write_raycast && write_id) || write_id_always) ?
                    GPU_ATTACHMENT_WRITE :
                    (read_raycast ? GPU_ATTACHMENT_READ : GPU_ATTACHMENT_IGNORE),
                write_motion ? GPU_ATTACHMENT_WRITE : GPU_ATTACHMENT_IGNORE});
@@ -963,10 +976,15 @@ void DeferredLayer::end_sync(bool is_first_pass,
     inst_.vg.accumulate_closures(closure_bits_, closure_count_);
   }
   if (closure_count_ > 0 && !inst_.uniform_data.decal_projectors.is_empty()) {
-    /* Ensure GBuffer, radiance buffers, raytracing, and lighting passes support up to 2 closures
-     * (diffuse + reflection) so deferred decals can patch metallic, roughness, and normal. */
+    /* Ensure GBuffer, radiance buffers, raytracing, and lighting passes support up to 3 closures
+     * when receivers already use 2 non-diffuse layers (ClearCoat metal, Glass, SSS+Diffuse) so
+     * inserting a decal closure never produces black pixels from missing DEFERRED_LIGHT_TRIPLE. */
+    const bool needs_triple_for_decal =
+        (closure_count_ >= 2) ||
+        (closure_bits_ &
+         (CLOSURE_CLEARCOAT | CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT | CLOSURE_SSS)) != 0;
     closure_bits_ |= (CLOSURE_DIFFUSE | CLOSURE_REFLECTION);
-    closure_count_ = max_ii(closure_count_, 2);
+    closure_count_ = max_ii(closure_count_, needs_triple_for_decal ? 3 : 2);
   }
 
   const bool has_any_closure = closure_bits_ != 0;
@@ -1016,7 +1034,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
       Span<DecalProjectorEntry> decals = inst_.uniform_data.decal_projectors;
       bool has_visible_decal = false;
       for (const DecalProjectorEntry &entry : decals) {
-        if (entry.params.size_opacity[3] > 1e-4f) {
+        if (entry.params.size_opacity[3] > 1e-4f &&
+            (entry.params.flags0 & DECAL_FLAG0_ALPHA_CLIP) == 0)
+        {
           has_visible_decal = true;
           break;
         }
@@ -1047,7 +1067,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
 
         for (const int decal_idx : decals.index_range()) {
           const DecalProjectorEntry &entry = decals[decal_idx];
-          if (entry.params.size_opacity[3] <= 1e-4f) {
+          if (entry.params.size_opacity[3] <= 1e-4f ||
+              (entry.params.flags0 & DECAL_FLAG0_ALPHA_CLIP) != 0)
+          {
             continue;
           }
           /* Ensure previous GBuffer pass or prior overlapping decal writes are visible. */
@@ -1221,6 +1243,14 @@ void DeferredLayer::end_sync(bool is_first_pass,
         const bool use_rts_layer = is_main_opq_eval && inst_.rt_shadows.enabled() &&
                                    !inst_.rtdi.enabled();
         const int rts_affect_mask = use_rts_layer ? inst_.rt_shadows.affect_mask() : 0;
+        const bool use_rtdi_sss_eval = is_main_opq_eval && inst_.rtdi.enabled();
+        const bool use_rtgi_sss_eval = is_main_opq_eval && inst_.rtgi.enabled();
+        const bool has_ao_bent_eval = is_main_opq_eval &&
+                                      (inst_.rtao.enabled() || inst_.ssao.enabled());
+        const bool use_bent_eval =
+            has_ao_bent_eval &&
+            (inst_.uniform_data.data.clamp.bent_diffuse_amount > 1e-4f ||
+             inst_.uniform_data.data.clamp.bent_specular_amount > 1e-4f);
         auto set_specialization_constants =
             [&](PassSimple::Sub &sub, gpu::Shader *sh, bool use_transmission) {
               sub.specialize_constant(sh, "render_pass_shadow_id", rbuf_data.shadow_id);
@@ -1232,6 +1262,9 @@ void DeferredLayer::end_sync(bool is_first_pass,
                   "use_rtdi_override",
                   use_rtdi_eval && (!use_transmission || rtdi_overrides_sss_only) &&
                       (rbuf_data.shadow_id == -1));
+              sub.specialize_constant(sh, "use_rtdi_sss", use_rtdi_sss_eval);
+              sub.specialize_constant(sh, "use_rtgi_sss", use_rtgi_sss_eval);
+              sub.specialize_constant(sh, "use_bent_normals", use_bent_eval);
               sub.specialize_constant(sh, "shadow_ray_count", &shadow_scene.ray_count);
               sub.specialize_constant(sh, "shadow_ray_step_count", &shadow_scene.step_count);
               sub.specialize_constant(sh, "rts_affect_mask", rts_affect_mask);
@@ -1272,6 +1305,17 @@ void DeferredLayer::end_sync(bool is_first_pass,
                            GPUSamplerState{GPU_SAMPLER_FILTERING_LINEAR,
                                            GPU_SAMPLER_EXTEND_MODE_EXTEND,
                                            GPU_SAMPLER_EXTEND_MODE_EXTEND});
+          sub.bind_texture("rtdi_diff_tx",
+                           use_rtdi_sss_eval ? inst_.rtdi.resolved_diff_tx() :
+                                               inst_.rtdi.dummy_zero_tx());
+          sub.bind_texture("rtgi_tx",
+                           use_rtgi_sss_eval ? inst_.rtgi.resolved_tx() :
+                                               inst_.rtgi.dummy_zero_tx());
+          sub.bind_texture("bent_normal_tx",
+                           has_ao_bent_eval ? (inst_.rtao.enabled() ?
+                                                   inst_.rtao.resolved_bent_tx() :
+                                                   inst_.ssao.resolved_bent_tx()) :
+                                              inst_.rtao.dummy_bent_tx());
           sub.bind_ssbo("rts_primary_light_buf", &inst_.rt_shadows.primary_light_buf());
           uint8_t compare_mask = uint8_t(StencilBits::CLOSURE_COUNT_0) |
                                  uint8_t(StencilBits::CLOSURE_COUNT_1) |
@@ -1350,9 +1394,13 @@ void DeferredLayer::end_sync(bool is_first_pass,
       if (use_rtao_layer) {
         pass.bind_texture(
             "rtao_tx", inst_.rtao.enabled() ? inst_.rtao.resolved_tx() : inst_.ssao.resolved_tx());
+        pass.bind_texture("bent_normal_tx",
+                          inst_.rtao.enabled() ? inst_.rtao.resolved_bent_tx() :
+                                                 inst_.ssao.resolved_bent_tx());
       }
       else {
         pass.bind_texture("rtao_tx", inst_.rtao.dummy_white_tx());
+        pass.bind_texture("bent_normal_tx", inst_.rtao.dummy_bent_tx());
       }
       if (use_rtr_layer) {
         pass.bind_texture(
@@ -1447,6 +1495,8 @@ gpu::Texture *DeferredLayer::render(View &render_view,
     inst_.hiz_buffer.update();
   }
 
+  inst_.materials.render_pending_decal_alpha_bakes();
+
   GPU_framebuffer_bind(prepass_fb);
   /* Clear stencil buffer so that prepass can tag it. Then draw a full-screen triangle that will
    * clear AOVs for all the pixels touched by this layer. */
@@ -1476,8 +1526,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
    * alpha-clip/hash only, so test refraction/translucent/clearcoat explicitly. */
   const bool skip_vsm_under_rtdi =
       is_main_opaque && inst_.rtdi.enabled() && (inst_.render_buffers.data.shadow_id == -1) &&
-      (closure_bits_ & (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT | CLOSURE_CLEARCOAT)) == 0 &&
-      !inst_.visual_env.vol_fog_enabled() && !inst_.perf_volumetric.enabled() &&
+      inst_.pipelines.forward.is_empty() &&
+      (closure_bits_ &
+       (CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT | CLOSURE_CLEARCOAT | CLOSURE_SSS)) == 0 &&
+      !inst_.visual_env.vol_fog_uses_vsm() && !inst_.perf_volumetric.enabled() &&
       !inst_.edge_detection.needs_ao_shadow() && (inst_.debug_mode == eDebugMode::DEBUG_NONE);
   if (!skip_vsm_under_rtdi) {
     inst_.shadows.render(render_view, extent);
@@ -1601,10 +1653,10 @@ gpu::Texture *DeferredLayer::render(View &render_view,
   inst_.manager->submit(combine_ps_, render_view);
 
   if (is_main_opaque && inst_.rtao.enabled()) {
-    inst_.rtao.release_frame();
+    inst_.rtao.release_ao_frame();
   }
   else if (is_main_opaque && inst_.ssao.enabled()) {
-    inst_.ssao.release_frame();
+    inst_.ssao.release_ao_frame();
   }
   if (is_main_opaque && inst_.rtr.enabled()) {
     inst_.rtr.release_frame();
@@ -2158,6 +2210,8 @@ void PlanarProbePipeline::render(View &view,
 
   inst_.pipelines.data.ray_type = RAY_TYPE_GLOSSY;
   inst_.uniform_data.pipeline.push_update();
+
+  inst_.materials.render_pending_decal_alpha_bakes();
 
   GPU_framebuffer_bind(prepass_fb);
   GPU_framebuffer_clear_depth(prepass_fb, inst_.film.depth.clear_value);

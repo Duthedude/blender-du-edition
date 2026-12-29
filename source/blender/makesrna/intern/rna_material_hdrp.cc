@@ -1684,7 +1684,7 @@ static void reconcile_mask_map(Material *ma, HDRPGraphInfo &info, Image *ima)
 
 static int rna_Material_hdrp_ui_mode_get(PointerRNA *ptr)
 {
-  return hdrp_idp_get_int(static_cast<const Material *>(ptr->data), IDP_UI_MODE, HDRP_UI_HDRP);
+  return hdrp_idp_get_int(static_cast<const Material *>(ptr->data), IDP_UI_MODE, HDRP_UI_CLASSIC);
 }
 
 static void rna_Material_hdrp_ui_mode_set(PointerRNA *ptr, int val)

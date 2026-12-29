@@ -56,6 +56,15 @@ enum eMaterialPipeline {
 
   /* Screen-space Visibility Buffer deferred G-Buffer shading for Virtual Geometry (Nanite). */
   MAT_PIPE_DEFERRED_VG,
+
+  /* GPU vertex-displacement capture pass for Hardware Ray Tracing BLAS. */
+  MAT_PIPE_RT_DISP,
+
+  /* GPU Shader Editor node-graph bake pass for Hardware Ray Tracing hit shading. */
+  MAT_PIPE_RT_BAKE,
+
+  /* GPU vertex-displacement auxiliary prepass (depth/normal/object ID) for Cycles viewport. */
+  MAT_PIPE_EXTERNAL_AUX,
 };
 
 /**

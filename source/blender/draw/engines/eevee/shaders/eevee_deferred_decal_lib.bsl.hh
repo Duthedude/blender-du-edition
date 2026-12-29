@@ -43,6 +43,8 @@
 #define DECAL_FLAG0_NORMAL_ALPHA_ROUGHNESS (1 << 13)
 #define DECAL_FLAG0_INVERT_ROUGHNESS (1 << 14)
 #define DECAL_FLAG0_ANGLE_FADE (1 << 15)
+#define DECAL_FLAG0_SCALE_INVARIANT (1 << 16)
+#define DECAL_FLAG0_ALPHA_CLIP (1 << 17)
 
 namespace eevee::deferred::decal {
 

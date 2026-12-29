@@ -21,6 +21,7 @@
 #include "RNA_prototypes.hh"
 
 #include "BKE_context.hh"
+#include "BKE_idprop.hh"
 #include "BKE_layer.hh"
 #include "BKE_object.hh"
 
@@ -345,7 +346,29 @@ bool outliner_tree_traverse(const SpaceOutliner *space_outliner,
   return true;
 }
 
-float outliner_right_columns_width(const SpaceOutliner *space_outliner)
+bool outliner_scene_vg_enabled(const Scene *scene)
+{
+  if (scene == nullptr) {
+    return false;
+  }
+  const IDProperty *sys_root = IDP_ID_system_properties_get(const_cast<ID *>(&scene->id));
+  const IDProperty *pp = sys_root ? IDP_GetPropertyFromGroup_null(sys_root, "post_processing") :
+                                    nullptr;
+  if (pp == nullptr || pp->type != IDP_GROUP) {
+    return false;
+  }
+  if (const IDProperty *p_en = IDP_GetPropertyFromGroup_null(pp, "use_virtual_geometry")) {
+    if (p_en->type == IDP_BOOLEAN) {
+      return IDP_bool_get(p_en) != 0;
+    }
+    if (p_en->type == IDP_INT) {
+      return IDP_int_get(p_en) != 0;
+    }
+  }
+  return false;
+}
+
+float outliner_right_columns_width(const SpaceOutliner *space_outliner, const Scene *scene)
 {
   int num_columns = 0;
 
@@ -397,7 +420,7 @@ float outliner_right_columns_width(const SpaceOutliner *space_outliner)
       if (space_outliner->show_restrict_flags &
           (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER))
       {
-        num_columns += 2; /* Sync visibility + Virtual Geometry Static */
+        num_columns += outliner_scene_vg_enabled(scene) ? 2 : 1; /* Sync vis (+ optional VG Static) */
       }
       break;
   }

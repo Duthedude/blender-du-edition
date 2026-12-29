@@ -288,13 +288,15 @@ struct MeshBufferCache {
                  ((mbc == &batch_cache.cage) ? &batch_cache.uv_cage : nullptr))
 
 struct MeshBatchCache {
-  MeshBufferCache final, cage, uv_cage;
+  MeshBufferCache final, cage, uv_cage, subdiv_blas_mbc;
 
   MeshBatchList batch;
 
   /* Index buffer per material. These are sub-ranges of `ibo.tris`. */
   Array<gpu::IndexBufPtr> tris_per_mat;
   Array<gpu::Batch *> surface_per_mat;
+  Array<gpu::IndexBufPtr> subdiv_blas_tris_per_mat;
+  Array<gpu::Batch *> subdiv_blas_surface_per_mat;
   gpu::BottomLevelAS *surface_blas;
 
   DRWSubdivCache *subdiv_cache;
@@ -304,6 +306,8 @@ struct MeshBatchCache {
 
   bool surface_blas_requested;
   bool surface_blas_ready;
+  bool surface_blas_disp_requested;
+  bool surface_blas_disp_ready;
 
   /* Settings to determine if cache is invalid. */
   int edge_len;

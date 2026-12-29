@@ -153,6 +153,8 @@ void ShadingView::render()
     rbufs.prepass_normal_tx.clear(float4(0.0f));
   }
 
+  inst_.materials.render_pending_decal_alpha_bakes();
+
   GPU_framebuffer_bind(combined_fb_);
   /* Alpha stores transmittance. So start at 1. */
   GPU_framebuffer_clear_color_depth(
@@ -165,6 +167,8 @@ void ShadingView::render()
   inst_.hiz_buffer.set_source(&inst_.render_buffers.depth_tx);
 
   inst_.volume.draw_prepass(main_view_);
+
+  inst_.rt_scene.prepare_gpu_frame(render_view_);
 
   inst_.pipelines.deferred.render(main_view_,
                                   render_view_,
@@ -279,8 +283,15 @@ void ShadingView::render()
         inst_.custom_passes.opaque_header_ptr());
     dbg_aux.opq_normal_tx = reinterpret_cast<DuGpuTexture *>(
         inst_.custom_passes.opaque_normal_ptr());
+    gpu::Texture *bent_dbg_tx = inst_.rtao.enabled() ?
+                                    *inst_.rtao.resolved_bent_tx() :
+                                    (inst_.ssao.enabled() ? *inst_.ssao.resolved_bent_tx() :
+                                                            nullptr);
+    dbg_aux.bent_normal_tx = reinterpret_cast<DuGpuTexture *>(bent_dbg_tx);
     du_core_host::capture_eevee_debug_aov(inst_.scene, &dbg_aux, extent_.x, extent_.y);
   }
+  inst_.rtao.release_frame();
+  inst_.ssao.release_frame();
 
   inst_.custom_passes.render(CustomPassStage::AFTER_FOG, render_view_, extent_);
 
@@ -477,7 +488,9 @@ void CaptureView::render_world()
         combined_fb_.ensure(
             GPU_ATTACHMENT_NONE,
             GPU_ATTACHMENT_TEXTURE_CUBEFACE(inst_.sphere_probes.cubemap_tx_, face));
-        GPU_framebuffer_bind(combined_fb_);
+        inst_.materials.render_pending_decal_alpha_bakes();
+
+  GPU_framebuffer_bind(combined_fb_);
         if (inst_.visual_env.pbr_sky_enabled()) {
           /* Bake World Probe directly from exact Unity HDRP Physically Based Sky shader so
            * indirect diffuse, reflections and crevices match the visible sky 1-to-1 and update
@@ -594,7 +607,9 @@ void CaptureView::render_probes()
                          GPU_ATTACHMENT_TEXTURE_LAYER(inst_.gbuffer.closure_tx.layer_view(1), 0));
 
       /* TODO: Clear from gbuffer.bind ? */
-      GPU_framebuffer_bind(combined_fb_);
+      inst_.materials.render_pending_decal_alpha_bakes();
+
+  GPU_framebuffer_bind(combined_fb_);
       /* Alpha stores transmittance. So start at 1. */
       GPU_framebuffer_clear_color(combined_fb_, {0.0, 0.0, 0.0, 1.0});
       inst_.pipelines.probe.render(view, prepass_fb, combined_fb_, gbuffer_fb_, extent);

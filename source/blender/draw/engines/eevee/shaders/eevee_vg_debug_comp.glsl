@@ -33,6 +33,27 @@ float3 vg_heatmap(float t)
       1.0);
 }
 
+float3 vg_debug_load_pos(VGClusterGPU ch, uint vidx)
+{
+  uint w0 = data_buf[ch.offsets.x + vidx * 2u + 0u];
+  uint w1 = data_buf[ch.offsets.x + vidx * 2u + 1u];
+  float px = float(w0 & 0xFFFFu) / 65535.0;
+  float py = float((w0 >> 16) & 0xFFFFu) / 65535.0;
+  float pz = float(w1 & 0xFFFFu) / 65535.0;
+  return ch.origin_counts.xyz + float3(px, py, pz) * ch.lod_and_cone.w;
+}
+
+float vg_point_seg_dist(float2 p, float2 a, float2 b)
+{
+  float2 ab = b - a;
+  float len2 = dot(ab, ab);
+  if (len2 <= 1e-8) {
+    return length(p - a);
+  }
+  float t = clamp(dot(p - a, ab) / len2, 0.0, 1.0);
+  return length(p - (a + ab * t));
+}
+
 void main()
 {
   int2 px = int2(gl_GlobalInvocationID.xy);
@@ -103,5 +124,38 @@ void main()
     /* Cyan = Native GPUMaterial (100% node parity), Orange = Bindless Fallback (compiling). */
     col = (mid != 0u) ? float3(0.15, 0.78, 1.0) : float3(1.0, 0.55, 0.1);
   }
-  imageStore(out_combined_img, px, float4(col, 0.0));
+  else if (mode == VG_DEBUG_WIREFRAME) {
+    float4 src = imageLoad(out_combined_img, px);
+    uint data_len = vg_u.pool_params.x;
+    float edge_factor = 0.0;
+    if (ch.offsets.z + tri_idx < data_len) {
+      uint idx_word = data_buf[ch.offsets.z + tri_idx];
+      uint i0 = idx_word & 0xFFu;
+      uint i1 = (idx_word >> 8) & 0xFFu;
+      uint i2 = (idx_word >> 16) & 0xFFu;
+      uint max_v = max(max(i0, i1), i2);
+      if (max_v < 64u && ch.offsets.x + max_v * 2u + 1u < data_len) {
+        VGInstanceData inst = instances_buf[vc.instance_idx];
+        float4x4 mvp = vg_u.persmat * inst.obmat;
+        float4 c0 = mvp * float4(vg_debug_load_pos(ch, i0), 1.0);
+        float4 c1 = mvp * float4(vg_debug_load_pos(ch, i1), 1.0);
+        float4 c2 = mvp * float4(vg_debug_load_pos(ch, i2), 1.0);
+        if (c0.w > 1e-5 && c1.w > 1e-5 && c2.w > 1e-5) {
+          float2 s0 = ((c0.xy / c0.w) * 0.5 + 0.5) * vg_u.screen_params.xy;
+          float2 s1 = ((c1.xy / c1.w) * 0.5 + 0.5) * vg_u.screen_params.xy;
+          float2 s2 = ((c2.xy / c2.w) * 0.5 + 0.5) * vg_u.screen_params.xy;
+          float2 p = float2(px) + 0.5;
+          float d_edge = min(min(vg_point_seg_dist(p, s0, s1), vg_point_seg_dist(p, s1, s2)),
+                             vg_point_seg_dist(p, s2, s0));
+          edge_factor = 1.0 - smoothstep(0.45, 1.35, d_edge);
+        }
+      }
+    }
+    float3 shaded_base = src.rgb * 0.45;
+    float3 wire_col = float3(0.08, 0.95, 0.45);
+    imageStore(out_combined_img, px, float4(mix(shaded_base, wire_col, edge_factor), src.a));
+    return;
+  }
+  float orig_a = imageLoad(out_combined_img, px).a;
+  imageStore(out_combined_img, px, float4(col, orig_a));
 }

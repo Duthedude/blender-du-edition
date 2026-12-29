@@ -23,6 +23,9 @@ namespace blender::eevee {
 
 #define VG_INST_FLAG_NEG_SCALE (1u << 0)
 #define VG_INST_FLAG_VISIBLE (1u << 1)
+#define VG_INST_FLAG_HAS_MOTION (1u << 2)
+
+#define VG_UNIFORM_FLAG_CAM_MOTION (1u << 0)
 
 #define VG_DEBUG_OFF 0
 #define VG_DEBUG_CLUSTERS 1
@@ -31,6 +34,7 @@ namespace blender::eevee {
 #define VG_DEBUG_RASTER_SW_HW 4
 #define VG_DEBUG_OVERDRAW 5
 #define VG_DEBUG_MATERIAL_PATH 6
+#define VG_DEBUG_WIREFRAME 7
 
 #define VG_MAX_VISIBLE_CLUSTERS 131072u
 #define VG_MAX_SW_CLUSTERS 131072u
@@ -55,6 +59,7 @@ struct [[host_shared]] VGClusterGPU {
 struct [[host_shared]] VGInstanceData {
   float4x4 obmat;
   float4x4 prev_obmat;
+  float4x4 next_obmat;
   /* x = cluster_base, y = cluster_count, z = object_id, w = flags */
   uint4 cluster_info;
   /* x = rt_mat_base, y = rt_mat_count, z = select_id, w = floatBitsToUint(max_scale) */
@@ -88,6 +93,7 @@ struct [[host_shared]] VGRTMat {
   float4 triplanar_params0;
   float4 triplanar_params1;
   float4 triplanar_params2;
+  uint4 color_ops;
 };
 
 struct [[host_shared]] VGCullUniforms {
@@ -96,6 +102,10 @@ struct [[host_shared]] VGCullUniforms {
   float4x4 winmat;
   float4x4 prev_persmat;
   float4x4 next_persmat;
+  /* Unjittered camera step matrices from VelocityModule for exact jitter-free motion vectors. */
+  float4x4 vel_cam_prev_persmat;
+  float4x4 vel_cam_curr_persmat;
+  float4x4 vel_cam_next_persmat;
   /* xyz = cam_pos (world), w = proj_scale (0.5 * H * P11) */
   float4 cam_pos_proj;
   /* xy = extent, zw = inv_extent */
@@ -114,7 +124,7 @@ struct [[host_shared]] VGCullUniforms {
 
 #ifndef GPU_SHADER
 static_assert(sizeof(VGClusterGPU) == 96);
-static_assert(sizeof(VGInstanceData) == 160);
+static_assert(sizeof(VGInstanceData) == 224);
 static_assert(sizeof(VGVisibleCluster) == 8);
 static_assert(sizeof(VGDrawIndirectCmd) == 16);
 }  // namespace blender::eevee

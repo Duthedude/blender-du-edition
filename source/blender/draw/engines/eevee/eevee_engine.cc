@@ -35,6 +35,7 @@ DrawEngine *Engine::create_instance()
 
 void Engine::free_static()
 {
+  Instance::free_animation_history_cache();
   CustomPassManager::free_static();
   draw::vg::vg_paged_pool_get().free_buffers();
   ShaderModule::module_free();

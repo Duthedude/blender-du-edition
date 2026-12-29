@@ -2427,6 +2427,11 @@ static void rna_DecalProjector_layers_set(PointerRNA *ptr, const bool *values)
   dp->object_layer_mask = mask;
 }
 
+static std::optional<std::string> rna_DecalProjector_path(const PointerRNA * /*ptr*/)
+{
+  return "decal_projector";
+}
+
 static void rna_DecalProjector_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
 {
   Object *ob = id_cast<Object *>(ptr->owner_id);
@@ -4093,7 +4098,9 @@ static void rna_def_object_decal_projector(BlenderRNA *brna)
   srna = RNA_def_struct(brna, "DecalProjectorSettings", nullptr);
   RNA_def_struct_sdna(srna, "DecalProjectorData");
   RNA_def_struct_nested(brna, srna, "Object");
+  RNA_def_struct_path_func(srna, "rna_DecalProjector_path");
   RNA_def_struct_ui_text(srna, "Decal Projector Settings", "Projection settings for a decal");
+  RNA_define_lib_overridable(true);
 
   prop = RNA_def_property(srna, "size", PROP_FLOAT, PROP_XYZ_LENGTH);
   RNA_def_property_float_sdna(prop, nullptr, "size");
@@ -4199,6 +4206,8 @@ static void rna_def_object_decal_projector(BlenderRNA *brna)
   RNA_def_property_flag(prop, PROP_EDITABLE | PROP_ID_REFCOUNT);
   RNA_def_property_ui_text(prop, "Decal Material", "Material used by this decal projector");
   RNA_def_property_update(prop, NC_OBJECT | ND_DRAW, "rna_DecalProjector_relation_update");
+
+  RNA_define_lib_overridable(false);
 }
 
 void RNA_def_object(BlenderRNA *brna)
@@ -4211,8 +4220,9 @@ void RNA_def_object(BlenderRNA *brna)
   rna_def_object_display(brna);
   rna_def_object_lineart(brna);
   rna_def_object_light_linking(brna);
-  rna_def_object_decal_projector(brna);
   RNA_define_animate_sdna(true);
+
+  rna_def_object_decal_projector(brna);
 }
 
 }  // namespace blender

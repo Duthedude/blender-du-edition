@@ -14,7 +14,7 @@
 #include <cstddef>
 #include <cstdint>
 
-constexpr uint32_t DU_CORE_FX_ABI_VERSION = 2u;
+constexpr uint32_t DU_CORE_FX_ABI_VERSION = 3u;
 
 /* Opaque host handles. */
 struct DuGpuTexture;
@@ -183,6 +183,7 @@ struct DuFrameAuxContext {
   DuGpuTexture *debug_aov_tx;     /* optional pre-captured EEVEE Pass Debug AOV */
   DuGpuTexture *decal_albedo_tx;  /* optional pre-rendered unlit decal albedo (premultiplied RGBA) */
   DuGpuTexture *ed_ao_shadow_tx;  /* optional Edge Detection (AO, shade, cast_vis, lin_z) */
+  DuGpuTexture *bent_normal_tx;   /* optional EEVEE RG16F world-space octahedral Bent Normal */
 };
 
 /* Host-provided function table implemented inside blender.exe. */

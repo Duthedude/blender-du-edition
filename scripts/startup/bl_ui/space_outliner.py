@@ -301,6 +301,9 @@ class OUTLINER_MT_collection(Menu):
 
         layout.menu("OUTLINER_MT_id_data")
 
+        from bl_operators import bonemerge
+        bonemerge.draw_outliner_collection_menu(layout, context)
+
         layout.separator()
 
         OUTLINER_MT_context_menu.draw_common_operators(space, layout)

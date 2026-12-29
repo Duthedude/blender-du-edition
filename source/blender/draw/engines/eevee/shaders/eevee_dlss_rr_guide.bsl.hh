@@ -57,6 +57,7 @@ void dlss_rr_guide_pack_comp([[resource_table]] const GuidePackResources &srt,
   const int flags = srt.guide.config.z;
   const bool has_rtr = (flags & DLSS_RR_FLAG_HAS_RTR_HIT_DIST) != 0;
   const bool has_prev = (flags & DLSS_RR_FLAG_HAS_PREV_PERSMAT) != 0;
+  const bool use_mv = (flags & DLSS_RR_FLAG_USE_INTERFRAME_MV) != 0;
 
   const float d_std = reverse_z::read(texelFetch(srt.depth_tx, pc, 0).r);
   const bool is_sky = (d_std >= 0.999999f);
@@ -115,16 +116,21 @@ void dlss_rr_guide_pack_comp([[resource_table]] const GuidePackResources &srt,
       }
     }
 
-    const float4 vel = texelFetch(srt.vector_tx, pc, 0);
-    if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
-      mv_px = vel.xy * float2(full_sz);
-    }
-    else if (has_prev) {
-      const float3 P_world = view.point_view_to_world(P_view);
-      const float4 prev_clip = srt.guide.prev_persmat * float4(P_world, 1.0f);
-      if (prev_clip.w > 1e-5f) {
-        const float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-        mv_px = (prev_uv - uv) * float2(full_sz);
+    if (use_mv) {
+      const float4 vel = texelFetch(srt.vector_tx, pc, 0);
+      if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
+        /* vector_tx stores UV delta packed by velocity::pack() (* 0.01f); unpack by * 100.0f. */
+        mv_px = (vel.xy * 100.0f) * float2(full_sz);
+      }
+      else if (has_prev) {
+        const float3 P_world = view.point_view_to_world(P_view);
+        const float4 prev_clip = srt.guide.prev_persmat * float4(P_world, 1.0f);
+        const float4 curr_clip = srt.guide.curr_persmat * float4(P_world, 1.0f);
+        if (prev_clip.w > 1e-5f && curr_clip.w > 1e-5f) {
+          const float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+          const float2 curr_uv = (curr_clip.xy / curr_clip.w) * 0.5f + 0.5f;
+          mv_px = (prev_uv - curr_uv) * float2(full_sz);
+        }
       }
     }
 
@@ -132,13 +138,15 @@ void dlss_rr_guide_pack_comp([[resource_table]] const GuidePackResources &srt,
       hit_dist = max(textureLod(srt.rtr_hit_tx, uv, 0.0f).w, 0.0f);
     }
   }
-  else if (has_prev) {
+  else if (use_mv && has_prev && view.is_perspective()) {
     const float3 dir_view = view.point_screen_to_view(float3(uv, 0.5f));
     const float3 dir_world = safe_normalize((view.viewinv * float4(dir_view, 0.0f)).xyz());
     const float4 prev_clip = srt.guide.prev_persmat * float4(dir_world, 0.0f);
-    if (prev_clip.w > 1e-5f) {
+    const float4 curr_clip = srt.guide.curr_persmat * float4(dir_world, 0.0f);
+    if (prev_clip.w > 1e-5f && curr_clip.w > 1e-5f) {
       const float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-      mv_px = (prev_uv - uv) * float2(full_sz);
+      const float2 curr_uv = (curr_clip.xy / curr_clip.w) * 0.5f + 0.5f;
+      mv_px = (prev_uv - curr_uv) * float2(full_sz);
     }
   }
 

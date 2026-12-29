@@ -158,6 +158,27 @@ gpu::BottomLevelAS *DRW_cache_object_surface_blas_get(Object *ob)
   }
 }
 
+void DRW_cache_object_surface_blas_disp_request(Object *ob)
+{
+  if (ob == nullptr || ob->type != OB_MESH) {
+    return;
+  }
+  DRW_cache_mesh_surface_get(ob);
+  DRW_mesh_batch_cache_request_surface_blas_disp(DRW_object_get_data_for_drawing<Mesh>(*ob));
+}
+
+bool DRW_cache_object_surface_blas_disp_data_get(Object *ob,
+                                                 gpu::IndexBuf *&r_ibo,
+                                                 gpu::VertBuf *&r_pos_vbo,
+                                                 Span<gpu::Batch *> &r_per_mat_batches)
+{
+  if (ob == nullptr || ob->type != OB_MESH) {
+    return false;
+  }
+  return DRW_mesh_batch_cache_get_surface_blas_disp_data(
+      DRW_object_get_data_for_drawing<Mesh>(*ob), r_ibo, r_pos_vbo, r_per_mat_batches);
+}
+
 Span<gpu::Batch *> DRW_cache_object_surface_material_get(Object *ob,
                                                          const Span<const GPUMaterial *> materials)
 {

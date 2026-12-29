@@ -53,7 +53,7 @@ struct [[host_shared]] SSRData {
   float4 params0;
   /* x: denoiser_radius, y: normal_bias, z: edge_fade, w: clamp_value */
   float4 params1;
-  /* x: ambient_probe_dimmer, y: history_blend, z: _pad0, w: _pad1 */
+  /* x: ambient_probe_dimmer, y: history_blend, z: spec_probe_bend, w: _pad1 */
   float4 params2;
   /* x: trace_w, y: trace_h, z: full_w, w: full_h */
   int4 screen;

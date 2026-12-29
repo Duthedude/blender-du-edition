@@ -263,7 +263,8 @@ ccl_device_inline float decal_svm_active_alpha(KernelGlobals kg,
                                                const ccl_global KernelDecal &d,
                                                const float2 uv)
 {
-  const float a = saturatef(decal_svm_blurred_alpha(kg, sd, d, uv) * d.alpha_params.x);
+  const float a = saturatef(decal_svm_blurred_alpha(kg, sd, d, uv) * d.base_color.w *
+                            d.alpha_params.x);
   return decal_svm_alpha_sharpness(a, d.alpha_params.y);
 }
 
@@ -656,8 +657,10 @@ ccl_device_noinline void svm_node_decal_evaluate(KernelGlobals kg,
         const float clip_thresh = d.emission_color.w;
         if (base_da >= clip_thresh) {
           alpha_out = 0.0f;
-          continue;
         }
+        /* Alpha Clip decals are pure cutout projectors; never paint unclipped fringes below
+         * threshold onto surviving or background surfaces. */
+        continue;
       }
 
       if (fabsf(d.color_params.x - 1.0f) > 1e-4f) {
@@ -707,7 +710,7 @@ ccl_device_noinline void svm_node_decal_evaluate(KernelGlobals kg,
         if (has_mask || use_na) {
           d_rough = mix(d.remap0.x, d.remap0.y, d_rough);
         }
-        const float mw = saturatef(base_da * d.height_params.w);
+        const float mw = saturatef(mask_blend * d.height_params.w);
         metal_out = mix(metal_out, d_metal, mw);
         rough_out = mix(rough_out, d_rough, mw);
         base_out *= mix(1.0f, d_ao, mw);

@@ -35,6 +35,7 @@ namespace blender::eevee {
 #define RTR_FLAG_FINAL_PASS (1 << 12)
 #define RTR_FLAG_USE_RTDI (1 << 13)
 #define RTR_FLAG_USE_RTDI_EMISSIVE (1 << 14)
+#define RTR_FLAG_SCENE_DYNAMIC (1 << 15)
 
 struct [[host_shared]] RTRData {
   float4x4 history_persmat;

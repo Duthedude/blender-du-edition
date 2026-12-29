@@ -553,6 +553,9 @@ static void outliner_object_vg_static_fn(bContext *C, void *poin, void * /*poin2
   bool auto_static = true;
   int min_tris = 4000;
   outliner_scene_vg_settings_get(scene, vg_enabled, auto_static, min_tris);
+  if (!vg_enabled) {
+    return;
+  }
 
   const bool extend = (win && win->runtime->eventstate &&
                        (win->runtime->eventstate->modifier & KM_SHIFT));
@@ -633,6 +636,9 @@ static void outliner_collection_vg_static_fn(bContext *C, void * /*poin*/, void 
   bool auto_static = true;
   int min_tris = 4000;
   outliner_scene_vg_settings_get(scene, vg_enabled, auto_static, min_tris);
+  if (!vg_enabled) {
+    return;
+  }
 
   const bool any_on = outliner_collection_has_vg_static_mesh(collection, auto_static, min_tris);
   bool drag_target_on = false;
@@ -1686,7 +1692,9 @@ static void outliner_draw_restrictbuts(ui::Block *block,
   if (space_outliner->show_restrict_flags &
       (SO_RESTRICT_HIDE | SO_RESTRICT_VIEWPORT | SO_RESTRICT_RENDER))
   {
-    restrict_offsets.vg_static = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
+    if (vg_enabled) {
+      restrict_offsets.vg_static = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
+    }
     restrict_offsets.sync_vis = (++restrict_column_offset) * UI_UNIT_X + V2D_SCROLL_WIDTH;
   }
   if (space_outliner->show_restrict_flags & SO_RESTRICT_RENDER) {
@@ -1708,7 +1716,7 @@ static void outliner_draw_restrictbuts(ui::Block *block,
   }
 
   BLI_assert((restrict_column_offset * UI_UNIT_X + V2D_SCROLL_WIDTH) ==
-             outliner_right_columns_width(space_outliner));
+             outliner_right_columns_width(space_outliner, scene));
 
   /* Create buttons. */
   ui::Button *bt;
@@ -1873,10 +1881,9 @@ static void outliner_draw_restrictbuts(ui::Block *block,
             button_flag_enable(bt, ui::BUT_INACTIVE);
           }
 
-          if (ob->type == OB_MESH) {
-            const bool vg_on = vg_enabled &&
-                               outliner_object_is_vg_static_effective(
-                                   ob, vg_auto_static, vg_min_tris);
+          if (vg_enabled && ob->type == OB_MESH) {
+            const bool vg_on = outliner_object_is_vg_static_effective(
+                ob, vg_auto_static, vg_min_tris);
             bt = uiDefIconBut(block,
                               ui::ButtonType::But,
                               ICON_MESH_ICOSPHERE,
@@ -2393,25 +2400,26 @@ static void outliner_draw_restrictbuts(ui::Block *block,
               button_flag_enable(bt, ui::BUT_INACTIVE);
             }
 
-            const bool coll_vg_on = vg_enabled &&
-                                    outliner_collection_has_vg_static_mesh(
-                                        collection, vg_auto_static, vg_min_tris);
-            bt = uiDefIconBut(block,
-                              ui::ButtonType::But,
-                              ICON_MESH_ICOSPHERE,
-                              int(region->v2d.cur.xmax - restrict_offsets.vg_static),
-                              te.ys,
-                              UI_UNIT_X,
-                              UI_UNIT_Y,
-                              nullptr,
-                              0.0f,
-                              0.0f,
-                              TIP_("Virtual Geometry (Static)\n"
-                                   " \u2022 Toggle virtualization for all meshes in collection"));
-            button_func_set(bt, outliner_collection_vg_static_fn, layer_collection, collection);
-            button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
-            if (!coll_vg_on) {
-              button_flag_enable(bt, ui::BUT_INACTIVE);
+            if (vg_enabled) {
+              const bool coll_vg_on = outliner_collection_has_vg_static_mesh(
+                  collection, vg_auto_static, vg_min_tris);
+              bt = uiDefIconBut(block,
+                                ui::ButtonType::But,
+                                ICON_MESH_ICOSPHERE,
+                                int(region->v2d.cur.xmax - restrict_offsets.vg_static),
+                                te.ys,
+                                UI_UNIT_X,
+                                UI_UNIT_Y,
+                                nullptr,
+                                0.0f,
+                                0.0f,
+                                TIP_("Virtual Geometry (Static)\n"
+                                     " \u2022 Toggle virtualization for all meshes in collection"));
+              button_func_set(bt, outliner_collection_vg_static_fn, layer_collection, collection);
+              button_flag_enable(bt, ui::BUT_DRAG_LOCK_X);
+              if (!coll_vg_on) {
+                button_flag_enable(bt, ui::BUT_INACTIVE);
+              }
             }
           }
 
@@ -4471,7 +4479,7 @@ void draw_outliner(const bContext *C, bool do_rebuild)
   const bool use_warning_column = outliner_has_element_warnings(*space_outliner);
 
   /* Draw outliner stuff (background, hierarchy lines and names). */
-  const float right_column_width = outliner_right_columns_width(space_outliner);
+  const float right_column_width = outliner_right_columns_width(space_outliner, tvc.scene);
   outliner_back(region);
   block = block_begin(C, region, __func__, ui::EmbossType::Emboss);
   outliner_draw_tree(block,

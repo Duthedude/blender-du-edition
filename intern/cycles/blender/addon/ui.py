@@ -1370,7 +1370,7 @@ class CYCLES_PT_context_material(CyclesButtonsPanel, Panel):
             layout.template_ID(space, "pin_id")
             layout.separator()
 
-        if mat and (not mat.grease_pencil) and (not mat.is_decal) and hasattr(mat, "hdrp_ui_mode"):
+        if _ENABLE_HDRP_LIT_UI and mat and (not mat.grease_pencil) and (not mat.is_decal) and hasattr(mat, "hdrp_ui_mode"):
             mode_row = layout.row(align=True)
             mode_row.prop(mat, "hdrp_ui_mode", expand=True)
 
@@ -1997,6 +1997,9 @@ class CYCLES_MATERIAL_PT_preview(CyclesButtonsPanel, Panel):
         self.layout.template_preview(context.material)
 
 
+_ENABLE_HDRP_LIT_UI = False
+
+
 class CYCLES_MATERIAL_PT_surface(CyclesButtonsPanel, Panel):
     bl_label = "Surface"
     bl_context = "material"
@@ -2004,7 +2007,7 @@ class CYCLES_MATERIAL_PT_surface(CyclesButtonsPanel, Panel):
     @classmethod
     def poll(cls, context):
         mat = context.material
-        is_classic = (not hasattr(mat, "hdrp_ui_mode") or mat.hdrp_ui_mode != 'HDRP') if mat else False
+        is_classic = ((not _ENABLE_HDRP_LIT_UI) or (not hasattr(mat, "hdrp_ui_mode")) or mat.hdrp_ui_mode != 'HDRP') if mat else False
         return mat and (not mat.grease_pencil) and (not mat.is_decal) and is_classic and CyclesButtonsPanel.poll(context)
 
     def draw(self, context):
@@ -2046,7 +2049,7 @@ class CYCLES_MATERIAL_PT_displacement(CyclesButtonsPanel, Panel):
     @classmethod
     def poll(cls, context):
         mat = context.material
-        is_classic = (not hasattr(mat, "hdrp_ui_mode") or mat.hdrp_ui_mode != 'HDRP') if mat else False
+        is_classic = ((not _ENABLE_HDRP_LIT_UI) or (not hasattr(mat, "hdrp_ui_mode")) or mat.hdrp_ui_mode != 'HDRP') if mat else False
         return mat and (not mat.grease_pencil) and (not mat.is_decal) and is_classic and mat.node_tree and CyclesButtonsPanel.poll(context)
 
     def draw(self, context):
@@ -2066,7 +2069,7 @@ class CYCLES_MATERIAL_PT_settings(CyclesButtonsPanel, Panel):
     @classmethod
     def poll(cls, context):
         mat = context.material
-        is_classic = (not hasattr(mat, "hdrp_ui_mode") or mat.hdrp_ui_mode != 'HDRP') if mat else False
+        is_classic = ((not _ENABLE_HDRP_LIT_UI) or (not hasattr(mat, "hdrp_ui_mode")) or mat.hdrp_ui_mode != 'HDRP') if mat else False
         return mat and (not mat.grease_pencil) and (not mat.is_decal) and is_classic and CyclesButtonsPanel.poll(context)
 
     @staticmethod

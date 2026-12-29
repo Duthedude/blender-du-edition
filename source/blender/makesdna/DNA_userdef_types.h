@@ -35,7 +35,7 @@ enum eUserPref_Flag : int {
   USER_FLAG_NUMINPUT_ADVANCED = (1 << 1),
   USER_FLAG_RECENT_SEARCHES_DISABLE = (1 << 2),
   USER_MENU_CLOSE_LEAVE = (1 << 3),
-  USER_FLAG_UNUSED_4 = (1 << 4), /* cleared */
+  USER_DEFAULT_MESH_MATERIAL = (1 << 4),
   USER_TRACKBALL = (1 << 5),
   USER_FLAG_UNUSED_6 = (1 << 6), /* cleared */
   USER_FLAG_UNUSED_7 = (1 << 7), /* cleared */
@@ -970,7 +970,7 @@ struct UserDef {
 
   eUserPref_Flag flag = USER_AUTOSAVE | USER_TOOLTIPS | USER_RELPATHS | USER_RELEASECONFIRM |
                         USER_SCRIPT_AUTOEXEC_DISABLE | USER_NONEGFRAMES | USER_FILECOMPRESS |
-                        USER_HIDE_DOT_DATABLOCK;
+                        USER_HIDE_DOT_DATABLOCK | USER_DEFAULT_MESH_MATERIAL;
   /** #eDupli_ID_Flags. */
   unsigned int dupflag = USER_DUP_MESH | USER_DUP_CURVE | USER_DUP_SURF | USER_DUP_LATTICE |
                          USER_DUP_FONT | USER_DUP_MBALL | USER_DUP_LAMP | USER_DUP_ARM |
@@ -1284,6 +1284,7 @@ struct UserDef {
 
   char font_path_ui[/*FILE_MAX*/ 1024] = "";
   char font_path_ui_mono[/*FILE_MAX*/ 1024] = "";
+  char default_mesh_material_image[/*FILE_MAX*/ 1024] = "";
 
   /** Legacy, for backwards compatibility only. */
   int compute_device_type = 0;

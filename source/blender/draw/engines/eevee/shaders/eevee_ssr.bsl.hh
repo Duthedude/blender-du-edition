@@ -70,6 +70,7 @@ struct TraceResources {
   [[sampler(14)]] sampler2D prev_res_pos_tx;
   [[sampler(15)]] sampler2D prev_res_rad_tx;
   [[sampler(16)]] sampler2D prev_res_meta_tx;
+  [[sampler(20)]] sampler2D bent_normal_tx;
   /* RGBA16F: rgb = reflected radiance, a = hit distance (meters, -1 = skip/sky) */
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_ssr_img;
   /* RGBA16F: r = rough_w, g = perceptual_roughness, b = hit_conf, a = sample_pdf */
@@ -802,6 +803,14 @@ void ssr_trace_comp([[resource_table]] const TraceResources &srt,
   const float edge_fade = clamp(srt.ssr.params1.z, 0.01f, 0.45f);
   const float gi_clamp = max(srt.ssr.params1.w, 0.5f);
   const float amb_dimmer = max(srt.ssr.params2.x, 0.0f);
+  const float spec_probe_bend = clamp(srt.ssr.params2.z, 0.0f, 1.0f);
+  float3 N_bent_ws = N_shade;
+  if (spec_probe_bend > 1e-4f && rough > 0.04f) {
+    N_bent_ws = rt_common::oct_to_dir(texelFetch(srt.bent_normal_tx, pc, 0).rg);
+    if (dot(N_bent_ws, N_geom) < 0.0f) {
+      N_bent_ws = safe_normalize(N_bent_ws - N_geom * dot(N_bent_ws, N_geom));
+    }
+  }
   const int sample_count = (mode == SSR_MODE_PERFORMANCE) ? 1 : clamp(srt.ssr.config.y, 1, 8);
   const int max_steps = clamp(srt.ssr.config.z, 16, 128);
   const int2 hiz_mip0_sz = srt.ssr.hiz_info.xy;
@@ -901,7 +910,12 @@ void ssr_trace_comp([[resource_table]] const TraceResources &srt,
                                             hit_dist,
                                             hit_conf);
 
-    float3 probe_rad = rt_common::rt_sample_probe_env(spheres, vol_sh, P_orig, R, rough) *
+    const float env_bend = spec_probe_bend * (rough * rough);
+    float3 R_env = (env_bend > 1e-4f) ? safe_normalize(mix(R, N_bent_ws, env_bend)) : R;
+    if (dot(R_env, N_geom) <= 0.01f) {
+      R_env = R;
+    }
+    float3 probe_rad = rt_common::rt_sample_probe_env(spheres, vol_sh, P_orig, R_env, rough) *
                        amb_dimmer;
     float3 sample_rad = probe_rad;
     float sample_conf = 0.0f;
@@ -965,7 +979,7 @@ void ssr_trace_comp([[resource_table]] const TraceResources &srt,
       float3 world_sky = (world_probe.atlas_coord.layer != -1.0f) ?
                              ssr_sanitize(
                                  spheres
-                                     .sample_probe(safe_normalize(R),
+                                     .sample_probe(safe_normalize(R_env),
                                                    lightprobe::sphere::roughness_to_lod(
                                                        clamp(rough, 0.0f, 0.7f)),
                                                    world_probe.atlas_coord)

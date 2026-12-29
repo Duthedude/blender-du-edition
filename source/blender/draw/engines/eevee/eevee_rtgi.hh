@@ -35,6 +35,10 @@ class RayTracedGI {
   int2 restir_extent_ = int2(0);
   uint32_t frame_counter_ = 0;
   int progressive_count_ = 0;
+  uint64_t last_emissive_hash_ = 0;
+  uint64_t last_scene_geom_hash_ = 0;
+  uint64_t last_lights_hash_ = 0;
+  bool has_scene_hashes_ = false;
   float4x4 history_persmat_ = float4x4::identity();
   float4x4 history_unjittered_persmat_ = float4x4::identity();
 
@@ -104,6 +108,44 @@ class RayTracedGI {
   int band_y_ = 0;
 
  public:
+  struct AnimHistory {
+    bool valid_history = false;
+    bool restir_valid_history = false;
+    int hist_idx = 0;
+    int restir_hist_idx = 0;
+    int2 history_extent = int2(0);
+    int2 restir_extent = int2(0);
+    uint32_t frame_counter = 0;
+    int progressive_count = 0;
+    bool has_scene_hashes = false;
+    uint64_t last_emissive_hash = 0;
+    uint64_t last_scene_geom_hash = 0;
+    uint64_t last_lights_hash = 0;
+    float4x4 history_persmat = float4x4::identity();
+    float4x4 history_unjittered_persmat = float4x4::identity();
+    Texture history_tx[2] = {{"rtgi_ah_hist_0"}, {"rtgi_ah_hist_1"}};
+    Texture moments_tx[2] = {{"rtgi_ah_mom_0"}, {"rtgi_ah_mom_1"}};
+    Texture restir_pos_hist[2] = {{"rtgi_ah_rpos_0"}, {"rtgi_ah_rpos_1"}};
+    Texture restir_rad_hist[2] = {{"rtgi_ah_rrad_0"}, {"rtgi_ah_rrad_1"}};
+    Texture restir_meta_hist[2] = {{"rtgi_ah_rmeta_0"}, {"rtgi_ah_rmeta_1"}};
+    void free()
+    {
+      for (int i = 0; i < 2; i++) {
+        history_tx[i].free();
+        moments_tx[i].free();
+        restir_pos_hist[i].free();
+        restir_rad_hist[i].free();
+        restir_meta_hist[i].free();
+      }
+      valid_history = false;
+      restir_valid_history = false;
+      has_scene_hashes = false;
+      progressive_count = 0;
+      history_extent = int2(0);
+      restir_extent = int2(0);
+    }
+  };
+
   RayTracedGI(Instance &inst) : inst_(inst) {}
 
   void init();
@@ -111,6 +153,8 @@ class RayTracedGI {
   void render(View &view, int2 extent, gpu::Texture *prev_radiance_tx = nullptr);
   void release_frame();
   void free_history();
+  void swap_anim_history(AnimHistory &h);
+  void reset_for_camera_cut();
 
   void set_bypass_denoise(bool bypass)
   {

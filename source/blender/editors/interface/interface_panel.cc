@@ -1836,18 +1836,28 @@ static bool compare_panel(const PanelSort &a, const PanelSort &b)
 
 static void align_sub_panels(Panel *panel)
 {
-  /* Position sub panels. */
-  int ofsy = panel->ofsy + panel->sizey - panel->blocksizey;
-
+  /* Position sub panels, respecting #Panel.sortorder when active children are sorted. */
+  Vector<PanelSort> child_sort;
   for (Panel &pachild : panel->children) {
     if (pachild.runtime_flag & PANEL_ACTIVE) {
-      pachild.ofsx = panel->ofsx;
-      pachild.ofsy = ofsy - get_panel_size_y(&pachild);
-      ofsy -= get_panel_real_size_y(&pachild);
+      child_sort.append({&pachild, 0, 0});
+    }
+  }
+  if (child_sort.is_empty()) {
+    return;
+  }
+  std::stable_sort(child_sort.begin(), child_sort.end(), compare_panel);
 
-      if (pachild.children.first_) {
-        align_sub_panels(&pachild);
-      }
+  int ofsy = panel->ofsy + panel->sizey - panel->blocksizey;
+
+  for (PanelSort &ps : child_sort) {
+    Panel &pachild = *ps.panel;
+    pachild.ofsx = panel->ofsx;
+    pachild.ofsy = ofsy - get_panel_size_y(&pachild);
+    ofsy -= get_panel_real_size_y(&pachild);
+
+    if (pachild.children.first_) {
+      align_sub_panels(&pachild);
     }
   }
 }
@@ -2024,7 +2034,8 @@ void panels_begin(const bContext * /*C*/, ARegion *region)
   panels_layout_begin_clear_flags(&region->panels);
 }
 
-void panels_end(const bContext *C, ARegion *region, int *r_x, int *r_y)
+void panels_end(
+    const bContext *C, ARegion *region, int *r_x, int *r_y, const bool force_realign)
 {
   ScrArea *area = CTX_wm_area(C);
 
@@ -2064,7 +2075,10 @@ void panels_end(const bContext *C, ARegion *region, int *r_x, int *r_y)
 
   /* Re-align, possibly with animation. */
   Panel *panel;
-  if (panels_need_realign(area, region, &panel)) {
+  if (force_realign) {
+    uiAlignPanelStep(region, 1.0, false);
+  }
+  else if (panels_need_realign(area, region, &panel)) {
     if (panel) {
       panel_activate_state(C, panel, PANEL_STATE_ANIMATION);
     }

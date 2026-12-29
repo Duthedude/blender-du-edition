@@ -8,7 +8,12 @@
  * Converts the different renderable object types to draw-calls.
  */
 
+#include "BKE_anim_data.hh"
 #include "BKE_decal_projector.hh"
+#include "BKE_mesh_wrapper.hh"
+#include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_paint.hh"
 #include "BKE_paint_bvh.hh"
 #include "BKE_virtual_geometry.hh"
@@ -16,6 +21,7 @@
 #include "DNA_customdata_types.h"
 #include "DNA_key_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_node_types.h"
 #include "DNA_particle_types.h"
 #include "DNA_pointcloud_types.h"
 #include "DNA_volume_types.h"
@@ -182,7 +188,37 @@ void SyncModule::sync_common(const ObjectHandle &ob_handle,
                                                     has_displacement || mat_has_shadow_offset);
 
     if (has_displacement || mat_has_shadow_offset) {
-      inflate_bounds = math::max(inflate_bounds, bl_material->inflate_bounds);
+      float mat_inflate = bl_material->inflate_bounds;
+      /* Auto-estimate conservative bounds inflation when material uses vertex displacement
+       * without an explicit Max Displacement override so VSM/frustum culling never clips it. */
+      if (has_displacement && mat_inflate <= 0.0f && bl_material->nodetree != nullptr) {
+        float est_scale = 0.25f;
+        const bNodeTree &ntree = *bl_material->nodetree;
+        ntree.ensure_topology_cache();
+        for (const bNode *node : ntree.all_nodes()) {
+          if (node->type_legacy == SH_NODE_OUTPUT_MATERIAL && (node->flag & NODE_DO_OUTPUT)) {
+            const bNodeSocket *disp_sock = bke::node_find_socket(
+                *const_cast<bNode *>(node), SOCK_IN, "Displacement"_ustr);
+            if (disp_sock && disp_sock->link && disp_sock->link->fromnode) {
+              const bNode *dn = disp_sock->link->fromnode;
+              if (ELEM(dn->type_legacy, SH_NODE_DISPLACEMENT, SH_NODE_VECTOR_DISPLACEMENT)) {
+                const bNodeSocket *scale_sock = bke::node_find_socket(
+                    *const_cast<bNode *>(dn), SOCK_IN, "Scale"_ustr);
+                if (scale_sock && !scale_sock->link && scale_sock->type == SOCK_FLOAT &&
+                    scale_sock->default_value)
+                {
+                  est_scale = std::abs(
+                      static_cast<const bNodeSocketValueFloat *>(scale_sock->default_value)
+                          ->value);
+                }
+              }
+            }
+            break;
+          }
+        }
+        mat_inflate = math::clamp(est_scale, 0.05f, 5.0f);
+      }
+      inflate_bounds = math::max(inflate_bounds, mat_inflate);
     }
 
     inst_.cryptomatte.sync_material(bl_material);
@@ -238,7 +274,7 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
     return;
   }
 
-  inst_.rt_scene.sync_mesh(ob_ref, material_array);
+  inst_.rt_scene.sync_mesh(ob_ref, material_array, ob_handle.res_handle);
 
   bool is_vg_handled = false;
   const bool vg_force_off = (ob_handle.object->visibility_flag & OB_VG_STATIC_OFF) != 0;
@@ -248,98 +284,118 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
       (ob_handle.object->visibility_flag & OB_HIDE_CAMERA) == 0)
   {
     Mesh *mesh = id_cast<Mesh *>(ob_handle.object->data);
+    const bool has_gpu_subdiv = (mesh->runtime->wrapper_type == ME_WRAPPER_TYPE_SUBD);
     const bool is_explicit_vg = BKE_mesh_vg_is_enabled(mesh);
 
-    bool allow_auto = false;
-    bool force_vg = false;
-    if (!is_explicit_vg && (vg_force_on || inst_.vg.auto_static_enabled()) &&
-        ob_handle.object != inst_.draw_ctx->object_edit &&
-        ob_handle.object->mode == OB_MODE_OBJECT && mesh->key == nullptr)
-    {
-      bool has_dynamic_deform = false;
-      for (const ModifierData &md : ob_handle.object->modifiers) {
-        if ((md.mode & eModifierMode_Realtime) == 0) {
-          continue;
-        }
-        if (ELEM(md.type,
-                 eModifierType_Armature,
-                 eModifierType_Cloth,
-                 eModifierType_Softbody,
-                 eModifierType_Fluid,
-                 eModifierType_DynamicPaint,
-                 eModifierType_Ocean,
-                 eModifierType_Wave,
-                 eModifierType_MeshCache,
-                 eModifierType_MeshSequenceCache,
-                 eModifierType_Lattice,
-                 eModifierType_Curve,
-                 eModifierType_Hook,
-                 eModifierType_LaplacianDeform,
-                 eModifierType_MeshDeform,
-                 eModifierType_SurfaceDeform))
-        {
-          has_dynamic_deform = true;
-          break;
-        }
+    bool has_dynamic_deform = false;
+    bool has_active_mods = false;
+    const bool obj_animated = (BKE_animdata_from_id(&ob_handle.object->id) != nullptr);
+    for (const ModifierData &md : ob_handle.object->modifiers) {
+      if ((md.mode & eModifierMode_Realtime) == 0) {
+        continue;
       }
-      if (!has_dynamic_deform) {
-        const StringRefNull active_uv = mesh->active_uv_map_name();
-        bool mats_opaque_compatible = !material_array.materials.is_empty();
-        for (auto i : material_array.gpu_materials.index_range()) {
-          const Material &mat = material_array.materials[i];
-          GPUMaterial *gpumat = material_array.gpu_materials[i];
-          if (mat.has_volume || mat.is_alpha_blend_transparent || !mat.has_surface ||
-              gpumat == nullptr)
-          {
-            mats_opaque_compatible = false;
-            break;
-          }
-          const eClosureBits cbits = shader_closure_bits_from_flag(gpumat);
-          if ((cbits & (CLOSURE_TRANSPARENCY | CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT)) != 0) {
-            mats_opaque_compatible = false;
-            break;
-          }
-          if (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_TO_RGBA | GPU_MATFLAG_LIGHTING)) {
-            mats_opaque_compatible = false;
-            break;
-          }
-          blender::Material *bl_mat = GPU_material_get_material(gpumat);
-          if (bl_mat != nullptr && GPU_material_has_displacement_output(gpumat) &&
-              bl_mat->displacement_method != MA_DISPLACEMENT_BUMP)
-          {
-            mats_opaque_compatible = false;
-            break;
-          }
-          /* Keep vertex-painted or secondary-UV meshes on native raster so attributes stay exact. */
-          ListBaseT<GPUMaterialAttribute> attrs = GPU_material_attributes(gpumat);
-          for (GPUMaterialAttribute &attr : attrs) {
-            if (ELEM(attr.type, CD_PROP_COLOR, CD_PROP_BYTE_COLOR)) {
-              mats_opaque_compatible = false;
-              break;
-            }
-            if (attr.type == CD_AUTO_FROM_NAME && attr.name[0] != '\0' &&
-                StringRef(attr.name) != active_uv)
-            {
-              mats_opaque_compatible = false;
-              break;
-            }
-            if (attr.type == CD_PROP_FLOAT2 && attr.name[0] != '\0' && !active_uv.is_empty() &&
-                StringRef(attr.name) != active_uv)
-            {
-              mats_opaque_compatible = false;
-              break;
-            }
-          }
-          if (!mats_opaque_compatible) {
-            break;
-          }
-        }
-        allow_auto = mats_opaque_compatible && inst_.vg.auto_static_enabled();
-        force_vg = mats_opaque_compatible && vg_force_on;
+      has_active_mods = true;
+      if (ELEM(md.type,
+               eModifierType_Armature,
+               eModifierType_Cloth,
+               eModifierType_Softbody,
+               eModifierType_Fluid,
+               eModifierType_DynamicPaint,
+               eModifierType_Ocean,
+               eModifierType_Wave,
+               eModifierType_MeshCache,
+               eModifierType_MeshSequenceCache,
+               eModifierType_Lattice,
+               eModifierType_Curve,
+               eModifierType_Hook,
+               eModifierType_LaplacianDeform,
+               eModifierType_MeshDeform,
+               eModifierType_SurfaceDeform) ||
+          (obj_animated && ELEM(md.type, eModifierType_Displace, eModifierType_Nodes)))
+      {
+        has_dynamic_deform = true;
+        break;
       }
     }
 
-    if (is_explicit_vg || allow_auto || force_vg) {
+    bool mats_has_vertex_disp = false;
+    for (auto i : material_array.gpu_materials.index_range()) {
+      GPUMaterial *gpumat = material_array.gpu_materials[i];
+      if (gpumat == nullptr) {
+        continue;
+      }
+      blender::Material *bl_mat = GPU_material_get_material(gpumat);
+      if (bl_mat != nullptr && GPU_material_has_displacement_output(gpumat) &&
+          bl_mat->displacement_method != MA_DISPLACEMENT_BUMP)
+      {
+        mats_has_vertex_disp = true;
+        break;
+      }
+    }
+
+    /* Keep meshes with vertex shader Displacement or active modifiers (e.g. Displace/Subsurf)
+     * off static .vgbin proxy so modifiers and Displacement are never silently ignored. */
+    const bool valid_explicit_vg = is_explicit_vg && !mats_has_vertex_disp && !has_active_mods;
+
+    bool allow_auto = false;
+    bool force_vg = false;
+    if (!valid_explicit_vg && (vg_force_on || inst_.vg.auto_static_enabled()) &&
+        ob_handle.object != inst_.draw_ctx->object_edit &&
+        ob_handle.object->mode == OB_MODE_OBJECT && mesh->key == nullptr && !has_dynamic_deform &&
+        !mats_has_vertex_disp && !(has_gpu_subdiv && !vg_force_on))
+    {
+      if (has_gpu_subdiv && vg_force_on) {
+        mesh = BKE_mesh_wrapper_ensure_subdivision(mesh);
+      }
+      const StringRefNull active_uv = mesh->active_uv_map_name();
+      bool mats_opaque_compatible = !material_array.materials.is_empty();
+      for (auto i : material_array.gpu_materials.index_range()) {
+        const Material &mat = material_array.materials[i];
+        GPUMaterial *gpumat = material_array.gpu_materials[i];
+        if (mat.has_volume || mat.is_alpha_blend_transparent || !mat.has_surface ||
+            gpumat == nullptr)
+        {
+          mats_opaque_compatible = false;
+          break;
+        }
+        const eClosureBits cbits = shader_closure_bits_from_flag(gpumat);
+        if ((cbits & (CLOSURE_TRANSPARENCY | CLOSURE_REFRACTION | CLOSURE_TRANSLUCENT)) != 0) {
+          mats_opaque_compatible = false;
+          break;
+        }
+        if (GPU_material_flag_get(gpumat, GPU_MATFLAG_SHADER_TO_RGBA | GPU_MATFLAG_LIGHTING)) {
+          mats_opaque_compatible = false;
+          break;
+        }
+        /* Keep vertex-painted or secondary-UV meshes on native raster so attributes stay exact. */
+        ListBaseT<GPUMaterialAttribute> attrs = GPU_material_attributes(gpumat);
+        for (GPUMaterialAttribute &attr : attrs) {
+          if (ELEM(attr.type, CD_PROP_COLOR, CD_PROP_BYTE_COLOR)) {
+            mats_opaque_compatible = false;
+            break;
+          }
+          if (attr.type == CD_AUTO_FROM_NAME && attr.name[0] != '\0' &&
+              StringRef(attr.name) != active_uv)
+          {
+            mats_opaque_compatible = false;
+            break;
+          }
+          if (attr.type == CD_PROP_FLOAT2 && attr.name[0] != '\0' && !active_uv.is_empty() &&
+              StringRef(attr.name) != active_uv)
+          {
+            mats_opaque_compatible = false;
+            break;
+          }
+        }
+        if (!mats_opaque_compatible) {
+          break;
+        }
+      }
+      allow_auto = mats_opaque_compatible && inst_.vg.auto_static_enabled() && !has_gpu_subdiv;
+      force_vg = mats_opaque_compatible && vg_force_on;
+    }
+
+    if (valid_explicit_vg || allow_auto || force_vg) {
       /* If any active alpha-clip (cutout) decal projector overlaps this mesh's world bounds,
        * keep it on native EEVEE prepass+GBuffer so cutout holes punch cleanly through depth,
        * shadows, and GBuffer. All standard decals (albedo/normal/mask/emission/Shader Editor)
@@ -399,13 +455,7 @@ void SyncModule::sync_mesh(const ObjectRef &ob_ref)
       if (!overlapped_by_cutout_decal) {
         bool all_synced = true;
         for (int inst_i : IndexRange(ob_handle.instances_count())) {
-          if (!inst_.vg.sync_object(ob_handle.object,
-                                    mesh,
-                                    ob_handle.res_handle.sub_handle(inst_i).index(),
-                                    ob_handle.object_to_world(inst_i),
-                                    allow_auto,
-                                    force_vg))
-          {
+          if (!inst_.vg.sync_object(ob_handle, inst_i, mesh, allow_auto, force_vg)) {
             all_synced = false;
             break;
           }

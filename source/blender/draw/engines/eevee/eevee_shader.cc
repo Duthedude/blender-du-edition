@@ -240,6 +240,7 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        VISUAL_ENV_CLOUDS_RESOLVE,
                                        VISUAL_ENV_FOG,
                                        VISUAL_ENV_VOL_FOG_TRACE,
+                                       VISUAL_ENV_VOL_FOG_TEMPORAL,
                                        VISUAL_ENV_VOL_FOG_RESOLVE,
                                        VISUAL_ENV_VOL_FOG_TAG,
                                        VISUAL_ENV_CLOUD_SHADOW,
@@ -252,6 +253,10 @@ ShaderGroups ShaderModule::static_shaders_load(const ShaderGroups request_bits,
                                        VISUAL_ENV_CLOUD_LAYER_SHADOW,
                                        VISUAL_ENV_CLOUD_LAYER_REFL};
     request(VISUAL_ENV_SHADERS, AS_SPAN(shader_list));
+  }
+  {
+    const eShaderType shader_list[] = {VISUAL_ENV_VOL_FOG_TRACE_RT};
+    request(VISUAL_ENV_RT_SHADERS, AS_SPAN(shader_list));
   }
   {
     const eShaderType shader_list[] = {PERF_VOLUMETRIC_RESOLVE,
@@ -542,6 +547,10 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_visual_env_fog";
     case VISUAL_ENV_VOL_FOG_TRACE:
       return "eevee_visual_env_vol_fog_trace";
+    case VISUAL_ENV_VOL_FOG_TRACE_RT:
+      return "eevee_visual_env_vol_fog_trace_rt";
+    case VISUAL_ENV_VOL_FOG_TEMPORAL:
+      return "eevee_visual_env_vol_fog_temporal";
     case VISUAL_ENV_VOL_FOG_RESOLVE:
       return "eevee_visual_env_vol_fog_resolve";
     case VISUAL_ENV_VOL_FOG_TAG:
@@ -564,6 +573,8 @@ const char *ShaderModule::static_shader_create_info_name_get(eShaderType shader_
       return "eevee_visual_env_cloud_layer_shadow";
     case VISUAL_ENV_CLOUD_LAYER_REFL:
       return "eevee_visual_env_cloud_layer_refl";
+    case RT_DISP_NORMALS:
+      return "eevee_rt_disp_normals";
     case PERF_VOLUMETRIC_RESOLVE:
       return "eevee_perf_volumetric_resolve";
     case PERF_VOLUMETRIC_COMPOSITE:
@@ -941,7 +952,10 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
   info.compilation_constant(Type::bool_t,
                             "is_world",
                             geometry_type == MAT_GEOM_WORLD &&
-                                !ELEM(pipeline_type, MAT_PIPE_DECAL, MAT_PIPE_DEFERRED_VG));
+                                !ELEM(pipeline_type,
+                                      MAT_PIPE_DECAL,
+                                      MAT_PIPE_DEFERRED_VG,
+                                      MAT_PIPE_RT_BAKE));
 
   info.compilation_constant(Type::bool_t, "is_volume_object", geometry_type == MAT_GEOM_VOLUME);
 
@@ -986,6 +1000,16 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
         info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
         info.fragment_source("eevee_surf_vg_deferred.bsl.hh");
         info.fragment_function("eevee_surf_vg_deferred");
+        break;
+      }
+      if (pipeline_type == MAT_PIPE_RT_BAKE) {
+        pipeline_info_name = "eevee_surf_rt_bake_infos_";
+        info.name_ += "_rt_bake";
+        info.define("closure_to_rgba", "closure_to_rgba_rt_bake");
+        info.compilation_constant(Type::bool_t, "use_velocity", false);
+        info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+        info.fragment_source("eevee_surf_rt_bake.bsl.hh");
+        info.fragment_function("eevee_surf_rt_bake");
         break;
       }
       switch (pipeline_type) {
@@ -1127,6 +1151,22 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
           info.fragment_source("eevee_surf_forward.bsl.hh");
           info.fragment_function("eevee_surf_forward");
           break;
+        case MAT_PIPE_RT_DISP:
+          pipeline_info_name = "eevee_surf_rt_disp_infos_";
+          info.compilation_constant(Type::bool_t, "use_velocity", false);
+          info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+          info.name_ += "_rt_disp";
+          info.fragment_source("eevee_surf_rt_disp.bsl.hh");
+          info.fragment_function("eevee_surf_rt_disp");
+          break;
+        case MAT_PIPE_EXTERNAL_AUX:
+          pipeline_info_name = "eevee_surf_external_aux_infos_";
+          info.compilation_constant(Type::bool_t, "use_velocity", false);
+          info.compilation_constant(Type::bool_t, "use_lighting_nodes", false);
+          info.name_ += "_external_aux";
+          info.fragment_source("eevee_surf_external_aux.bsl.hh");
+          info.fragment_function("eevee_surf_external_aux");
+          break;
         default:
           BLI_assert_unreachable();
           break;
@@ -1150,6 +1190,13 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
         info.name_ += "_geom_vg";
         info.vertex_source("eevee_geom_vg.bsl.hh");
         info.vertex_function("eevee_geom_vg");
+        break;
+      }
+      if (pipeline_type == MAT_PIPE_RT_BAKE) {
+        geometry_info_name = "eevee_geom_rt_bake_infos_";
+        info.name_ += "_geom_rt_bake";
+        info.vertex_source("eevee_geom_rt_bake.bsl.hh");
+        info.vertex_function("eevee_geom_rt_bake");
         break;
       }
       geometry_info_name = "eevee_geom_world_infos_";
@@ -1176,6 +1223,13 @@ static SlotAllocator add_pipeline_create_info(gpu::shader::ShaderCreateInfo &inf
       info.vertex_function("eevee_geom_gsplat");
       break;
     case MAT_GEOM_MESH:
+      if (pipeline_type == MAT_PIPE_RT_DISP) {
+        geometry_info_name = "eevee_geom_rt_disp_infos_";
+        info.name_ += "_geom_rt_disp";
+        info.vertex_source("eevee_geom_rt_disp.bsl.hh");
+        info.vertex_function("eevee_geom_rt_disp");
+        break;
+      }
       geometry_info_name = "eevee_geom_mesh_infos_";
       info.name_ += "_mesh";
       /* Until every vertex shader are ported, we need to bridge the gap here by defining the
@@ -1274,6 +1328,8 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
            MAT_PIPE_PREPASS_FORWARD,
            MAT_PIPE_PREPASS_FORWARD_VELOCITY,
            MAT_PIPE_PREPASS_PLANAR,
+           MAT_PIPE_FORWARD,
+           MAT_PIPE_EXTERNAL_AUX,
            MAT_PIPE_SHADOW))
   {
     if (no_decal) {
@@ -1587,6 +1643,11 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
         domain_type_vert = "VGPoint";
         break;
       }
+      if (pipeline_type == MAT_PIPE_RT_BAKE) {
+        domain_type_frag = "RTBakePoint";
+        domain_type_vert = "RTBakePoint";
+        break;
+      }
       domain_type_frag = (pipeline_type == MAT_PIPE_VOLUME_MATERIAL) ? "VolumePoint" :
                                                                        "WorldPoint";
       domain_type_vert = "WorldPoint";
@@ -1652,6 +1713,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     dependencies.append("eevee_nodetree_lib.bsl.hh");
 
     if (use_vertex_displacement) {
+      info.define("MAT_DISPLACEMENT_VERTEX");
       for (const auto &graph : codegen.material_functions) {
         vert_gen << graph.serialized;
         dependencies.extend(graph.dependencies);
@@ -1675,7 +1737,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
         {"eevee_nodetree_vert_lib.bsl.hh", dependencies, vert_gen.str()});
   }
 
-  if (pipeline_type != MAT_PIPE_VOLUME_OCCUPANCY) {
+  if (!ELEM(pipeline_type, MAT_PIPE_VOLUME_OCCUPANCY, MAT_PIPE_RT_DISP, MAT_PIPE_EXTERNAL_AUX)) {
     Vector<StringRefNull> dependencies;
     dependencies.append("eevee_nodetree_type.bsl.hh");
     dependencies.append("eevee_geom_types_lib.bsl.hh");
@@ -1687,7 +1749,7 @@ void ShaderModule::material_create_info_amend(GPUMaterial *gpumat, GPUCodegenOut
     }
 
     if (!codegen.displacement.empty()) {
-      /* Bump displacement. Needed to recompute normals after displacement. */
+      /* Bump displacement. Needed to recompute normals after vertex displacement. */
       info.define("MAT_DISPLACEMENT_BUMP");
 
       frag_gen << "#line 1 \"" __FILE__ "\"\n";
@@ -1812,8 +1874,15 @@ static GPUPass *pass_replacement_cb(void *void_thunk, GPUMaterial *mat)
                                  thickness_type,
                                  transparent_shadows);
 
-  if (ELEM(pipeline_type, MAT_PIPE_DECAL, MAT_PIPE_DEFERRED_VG)) {
-    /* Live deferred decal & VG VisBuffer shaders are dispatched via dynamic pipelines. */
+  if (ELEM(pipeline_type,
+           MAT_PIPE_DECAL,
+           MAT_PIPE_DEFERRED_VG,
+           MAT_PIPE_RT_DISP,
+           MAT_PIPE_RT_BAKE,
+           MAT_PIPE_EXTERNAL_AUX))
+  {
+    /* Live deferred decal, VG VisBuffer, RT displacement capture, RT bake & Cycles aux shaders
+     * use dynamic pipelines. */
     return nullptr;
   }
 
@@ -1885,10 +1954,10 @@ GPUMaterial *ShaderModule::material_shader_get(blender::Material *blender_mat,
 
   uint64_t shader_uuid = shader_uuid_from_material_type(
       pipeline_type, geometry_type, displacement_type, thickness_type, blender_mat->blend_flag);
-  /* Only isolate materials that opt out of decals (bit 11). Alpha-clip decals themselves use
+  /* Only isolate materials that opt out of decals (bit 12). Alpha-clip decals themselves use
    * bindless textures + decal_buf SSBO so receiver materials never recompile on decal changes. */
   if ((blender_mat->decal_flag & (MA_DECAL_IS_DECAL | MA_DECAL_DISABLE_RECEIVE)) != 0) {
-    shader_uuid |= (1ULL << 11);
+    shader_uuid |= (1ULL << 12);
   }
 
   /* GSplats require transparency independent of the material type; default material must
@@ -1952,7 +2021,8 @@ void ShaderModule::material_create_info_pipelines_amend(eMaterialGeometry geomet
     switch (pipeline_type) {
       case MAT_PIPE_DECAL:
       case MAT_PIPE_DEFERRED_VG:
-        /* Writes directly to GBuffer/combined images with dynamic pipeline state. */
+      case MAT_PIPE_RT_BAKE:
+        /* Writes directly to GBuffer/combined/bake targets with dynamic pipeline state. */
         return;
       case MAT_PIPE_VOLUME_MATERIAL: {
         /* World Volume Pipeline */

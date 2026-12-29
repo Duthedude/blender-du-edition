@@ -258,6 +258,11 @@ class ObjectRef {
     return dupli_parent_ != nullptr;
   }
 
+  Object *dupli_parent() const
+  {
+    return dupli_parent_;
+  }
+
   bool is_active(const Object *active_object) const
   {
     return (dupli_parent_ ? dupli_parent_ : object) == active_object;

@@ -153,6 +153,13 @@ VOLUME_OVERRIDE_SPECS = {
         "icon": 'SHADING_SOLID',
         "toggle": "use_ssao",
     },
+    "SCREEN_SPACE_BENT_NORMALS": {
+        "category": "LIGHTING",
+        "label": "Screen Space Bent Normals",
+        "description": "Unbiased cosine-weighted screen-space bent normals steering indirect diffuse, specular probes, cone specular occlusion and directional micro-shadows (EEVEE)",
+        "icon": 'NORMALS_FACE',
+        "toggle": "use_ssbn",
+    },
     "SCREEN_SPACE_REFLECTIONS": {
         "category": "LIGHTING",
         "label": "Screen Space Reflections",
@@ -380,7 +387,15 @@ def _pp_prop_names(pp_group):
     return names
 
 
-_RT_DEBUG_PROPS = ("rtao_debug", "ssao_debug", "rtgi_debug", "rtr_debug", "ssr_debug", "rtdi_debug")
+_RT_DEBUG_PROPS = (
+    "rtao_debug",
+    "ssao_debug",
+    "ssbn_debug",
+    "rtgi_debug",
+    "rtr_debug",
+    "ssr_debug",
+    "rtdi_debug",
+)
 _RT_DEBUG_UPDATING = False
 
 
@@ -796,6 +811,7 @@ def _make_rt_debug_update(active_attr):
 
 _on_rtao_debug_update = _make_rt_debug_update("rtao_debug")
 _on_ssao_debug_update = _make_rt_debug_update("ssao_debug")
+_on_ssbn_debug_update = _make_rt_debug_update("ssbn_debug")
 _on_ssr_debug_update = _make_rt_debug_update("ssr_debug")
 _on_rtgi_debug_update = _make_rt_debug_update("rtgi_debug")
 _on_rtr_debug_update = _make_rt_debug_update("rtr_debug")
@@ -1106,6 +1122,31 @@ def _reset_override_props(scene, override_id):
         pp.ssao_debug = 'OFF'
         return
 
+    if override_id == "SCREEN_SPACE_BENT_NORMALS":
+        pp = scene.post_processing
+        pp.use_ssbn = True
+        pp.ssbn_mode = 'GROUND_TRUTH'
+        pp.ssbn_indirect_diffuse = 1.0
+        pp.ssbn_specular_probe = 0.8
+        pp.ssbn_specular_occlusion = 0.75
+        pp.ssbn_direct_micro_shadows = 0.25
+        pp.ssbn_radius = 1.5
+        pp.ssbn_thickness = 0.35
+        pp.ssbn_direction_count = 4
+        pp.ssbn_step_count = 6
+        pp.ssbn_full_resolution = True
+        pp.ssbn_denoise = True
+        pp.ssbn_denoiser_radius = 0.6
+        pp.ssbn_svgf_iterations = 4
+        pp.ssbn_temporal_accumulation = True
+        pp.ssbn_progressive = True
+        pp.ssbn_max_accum_samples = 64
+        pp.ssbn_angle_bias = 0.08
+        pp.ssbn_power = 1.0
+        pp.ssbn_normal_bias = 0.004
+        pp.ssbn_debug = 'OFF'
+        return
+
     if override_id == "SCREEN_SPACE_REFLECTIONS":
         pp = scene.post_processing
         pp.use_ssr = True
@@ -1233,6 +1274,7 @@ def _reset_override_props(scene, override_id):
         pp.rtao_denoiser_radius = 0.6
         pp.rtao_svgf_iterations = 4
         pp.rtao_temporal_accumulation = True
+        pp.rtao_progressive = True
         pp.rtao_normal_bias = 0.005
         pp.rtao_power = 1.0
         pp.rtao_debug = 'OFF'
@@ -1249,6 +1291,7 @@ def _reset_override_props(scene, override_id):
         pp.rts_denoise = True
         pp.rts_denoiser_radius = 0.6
         pp.rts_temporal_accumulation = True
+        pp.rts_progressive = True
         pp.rts_normal_bias = 0.006
         pp.rts_max_distance = 200.0
         return
@@ -1267,7 +1310,8 @@ def _reset_override_props(scene, override_id):
         pp.rtr_denoiser_radius = 0.6
         pp.rtr_svgf_iterations = 4
         pp.rtr_temporal_accumulation = True
-        pp.rtr_progressive = False
+        pp.rtr_progressive = True
+        pp.rtr_shader_displacement = False
         pp.rtr_restir = True
         pp.rtr_clamp_value = 25.0
         pp.rtr_normal_bias = 0.005
@@ -1289,7 +1333,7 @@ def _reset_override_props(scene, override_id):
         pp.rtdi_denoiser_radius = 0.6
         pp.rtdi_svgf_iterations = 4
         pp.rtdi_temporal_accumulation = True
-        pp.rtdi_progressive = False
+        pp.rtdi_progressive = True
         pp.rtdi_normal_bias = 0.004
         pp.rtdi_max_distance = 200.0
         pp.rtdi_clamp_value = 50.0
@@ -1319,7 +1363,7 @@ def _reset_override_props(scene, override_id):
         pp.rtgi_svgf_iterations = 4
         pp.rtgi_second_pass = False
         pp.rtgi_temporal_accumulation = True
-        pp.rtgi_progressive = False
+        pp.rtgi_progressive = True
         pp.rtgi_restir = True
         pp.rtgi_clamp_value = 25.0
         pp.rtgi_normal_bias = 0.008
@@ -1718,6 +1762,7 @@ class ScenePostProcessingSettings(PropertyGroup):
             ('RASTER_SW_HW', "SW / HW Raster", "Green = Compute SW raster, Blue = HW indirect raster", 4),
             ('OVERDRAW', "Overdraw", "Heatmap of pixel VisBuffer write contention", 5),
             ('MATERIAL_PATH', "Material Path", "Cyan = Bindless Fast Path, Orange = GPUMaterial Fallback", 6),
+            ('WIREFRAME', "Wireframe", "Real GPU-culled Virtual Geometry LOD triangle wireframe over shaded view", 7),
         ),
         default='OFF',
         update=_on_pp_prop_update,
@@ -1794,6 +1839,7 @@ class ScenePostProcessingSettings(PropertyGroup):
             ('TRANSMITTANCE_ALPHA', "Transmittance Alpha", "Combined buffer alpha channel (0 opaque .. 1 sky)", 9),
             ('HDR_HEATMAP', "HDR Luminance & NaN Check", "EV luminance heatmap; highlights NaN/Inf in blinking magenta", 10),
             ('POST_FX_DIFF', "Post-Processing Diff", "Amplified |After Post-FX - Before Post-FX| pixel delta", 11),
+            ('BENT_NORMAL', "Bent Normal (World)", "World-space unoccluded bent normal direction (EEVEE)", 12),
         ),
         default='SHADING_NORMAL',
         update=_on_pp_prop_update,
@@ -2216,6 +2262,11 @@ class ScenePostProcessingSettings(PropertyGroup):
         default=True,
         update=_on_pp_prop_update,
     )
+    rtao_progressive: BoolProperty(
+        name="Progressive Viewport",
+        default=True,
+        update=_on_pp_prop_update,
+    )
     rtao_normal_bias: FloatProperty(
         name="Normal Bias",
         default=0.005,
@@ -2405,6 +2456,177 @@ class ScenePostProcessingSettings(PropertyGroup):
         ),
         default='OFF',
         update=_on_ssao_debug_update,
+    )
+
+    # Screen Space Bent Normals
+    use_ssbn: BoolProperty(
+        name="Screen Space Bent Normals",
+        default=False,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_mode: EnumProperty(
+        name="Mode",
+        description="Screen-space unoccluded hemisphere integration method for Bent Normals",
+        items=(
+            ('GROUND_TRUTH', "Ground Truth", "Exact Jimenez Eq. 10 closed-form cosine-weighted dual-horizon bent normal integral (GTAO)", 0),
+            ('HBAO_PLUS', "Horizon Based (HBAO+)", "Tangent-relative cosine-weighted half-slice horizon bent normal integral", 1),
+            ('HEMICUBE', "Hemicube", "Control-variate 5-face tangent-space radiosity hemicube bent normal estimator", 2),
+        ),
+        default='GROUND_TRUTH',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_indirect_diffuse: FloatProperty(
+        name="Indirect Diffuse Bend",
+        description="Steer Volume Irradiance SH, World Sky and Subsurface indirect lookup toward the unoccluded Bent Normal",
+        default=1.0,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_specular_probe: FloatProperty(
+        name="Specular Probe Bend",
+        description="Steer rough Glossy Sphere Probes and SSR off-screen fallback toward the unoccluded Bent Normal",
+        default=0.8,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_specular_occlusion: FloatProperty(
+        name="Cone Specular Occlusion",
+        description="Jimenez spherical-cap cone-cone specular occlusion against the Bent Normal visibility cone",
+        default=0.75,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_direct_micro_shadows: FloatProperty(
+        name="Direct Micro-Shadows",
+        description="Directional contact micro-shadowing when active scene lights fall outside the Bent Normal visibility cone",
+        default=0.25,
+        min=0.0,
+        max=1.0,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_radius: FloatProperty(
+        name="Radius",
+        description="World-space search radius for screen-space Bent Normal horizon integration",
+        default=1.5,
+        min=0.02,
+        max=100.0,
+        soft_max=10.0,
+        subtype='DISTANCE',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_thickness: FloatProperty(
+        name="Thickness",
+        description="Assumed depth thickness of screen-space occluders behind visible surfaces",
+        default=0.35,
+        min=0.01,
+        max=50.0,
+        soft_max=5.0,
+        subtype='DISTANCE',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_direction_count: IntProperty(
+        name="Direction Count",
+        default=4,
+        min=1,
+        max=16,
+        soft_max=12,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_step_count: IntProperty(
+        name="Step Count",
+        default=6,
+        min=2,
+        max=24,
+        soft_max=16,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_full_resolution: BoolProperty(
+        name="Full Resolution",
+        default=True,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_denoise: BoolProperty(
+        name="Denoise",
+        default=True,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_denoiser_radius: FloatProperty(
+        name="Denoiser Radius",
+        default=0.6,
+        min=0.0,
+        max=2.0,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_svgf_iterations: IntProperty(
+        name="Iterations",
+        description="Number of SVGF A-Trous wavelet filter passes for Bent Normals (1-5)",
+        default=4,
+        min=1,
+        max=5,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_temporal_accumulation: BoolProperty(
+        name="Temporal Accumulation",
+        default=True,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_progressive: BoolProperty(
+        name="Progressive Viewport",
+        default=True,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_max_accum_samples: IntProperty(
+        name="Max Accum Samples",
+        default=64,
+        min=8,
+        max=512,
+        soft_max=256,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_angle_bias: FloatProperty(
+        name="Angle Bias",
+        default=0.08,
+        min=0.0,
+        max=0.8,
+        subtype='FACTOR',
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_power: FloatProperty(
+        name="Aperture Power",
+        description="Visibility cone contrast for Cone Specular Occlusion and Direct Micro-Shadows",
+        default=1.0,
+        min=0.25,
+        max=4.0,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_normal_bias: FloatProperty(
+        name="Normal Bias",
+        default=0.004,
+        min=0.0001,
+        max=0.2,
+        precision=4,
+        update=_on_lighting_pp_prop_update,
+    )
+    ssbn_debug: EnumProperty(
+        name="Debug",
+        description="Inspect Screen Space Bent Normals internal buffers in the viewport",
+        items=(
+            ('OFF', "Off", "Normal rendering", 0),
+            ('BENT_NORMAL', "Bent Normal", "Filtered 16-bit world-space unoccluded bent normal direction", 1),
+            ('CONE_APERTURE', "Cone Aperture", "Unoccluded visibility cone angle used for Specular Occlusion", 2),
+            ('MICRO_SHADOW', "Direct Micro-Shadows", "Directional bent-normal aperture micro-shadowing across scene lights", 3),
+            ('RAW', "Raw", "Unfiltered single-frame screen-space bent normal trace", 4),
+        ),
+        default='OFF',
+        update=_on_ssbn_debug_update,
     )
 
     use_ssr: BoolProperty(
@@ -2651,6 +2873,11 @@ class ScenePostProcessingSettings(PropertyGroup):
         default=True,
         update=_on_pp_prop_update,
     )
+    rts_progressive: BoolProperty(
+        name="Progressive Viewport",
+        default=True,
+        update=_on_pp_prop_update,
+    )
     rts_normal_bias: FloatProperty(
         name="Normal Bias",
         default=0.006,
@@ -2753,6 +2980,12 @@ class ScenePostProcessingSettings(PropertyGroup):
     )
     rtr_progressive: BoolProperty(
         name="Progressive Viewport",
+        default=True,
+        update=_on_pp_prop_update,
+    )
+    rtr_shader_displacement: BoolProperty(
+        name="Shader Displacement",
+        description="Build GPU-displaced acceleration structures for shader-displaced meshes in RT reflections and ray tracing (uses more VRAM on high-subdiv meshes)",
         default=False,
         update=_on_pp_prop_update,
     )
@@ -2862,8 +3095,8 @@ class ScenePostProcessingSettings(PropertyGroup):
         update=_on_pp_prop_update,
     )
     rtdi_progressive: BoolProperty(
-        name="Progressive",
-        default=False,
+        name="Progressive Viewport",
+        default=True,
         update=_on_pp_prop_update,
     )
     rtdi_normal_bias: FloatProperty(
@@ -3026,7 +3259,7 @@ class ScenePostProcessingSettings(PropertyGroup):
     )
     rtgi_progressive: BoolProperty(
         name="Progressive Viewport",
-        default=False,
+        default=True,
         update=_on_pp_prop_update,
     )
     rtgi_restir: BoolProperty(
@@ -4256,7 +4489,6 @@ class POST_PROCESSING_PT_virtual_geometry_advanced(Panel):
         col.prop(pp, "vg_vram_budget_mb")
         col.prop(pp, "vg_rt_lod_tris")
         col.prop(pp, "vg_shadow_mode")
-        col.prop(pp, "vg_use_workbench")
 
 
 class POST_PROCESSING_PT_edge_detection(_OverridePanelBase, Panel):
@@ -4499,6 +4731,7 @@ class POST_PROCESSING_PT_rt_ambient_occlusion_advanced(PostProcessingButtonsPane
         sub.prop(pp, "rtao_denoiser_radius")
         sub.prop(pp, "rtao_svgf_iterations")
         col.prop(pp, "rtao_temporal_accumulation")
+        col.prop(pp, "rtao_progressive")
         col.prop(pp, "rtao_power")
         col.prop(pp, "rtao_normal_bias")
 
@@ -4571,6 +4804,84 @@ class POST_PROCESSING_PT_ssao_advanced(PostProcessingButtonsPanel, Panel):
         col.prop(pp, "ssao_angle_bias")
         col.prop(pp, "ssao_power")
         col.prop(pp, "ssao_normal_bias")
+
+
+class POST_PROCESSING_PT_ssbn(_OverridePanelBase, Panel):
+    bl_label = "Screen Space Bent Normals"
+    bl_idname = "POST_PROCESSING_PT_ssbn"
+    bl_options = {'DEFAULT_CLOSED'}
+    _override_id = "SCREEN_SPACE_BENT_NORMALS"
+    _toggle_prop = "use_ssbn"
+
+    def draw(self, context):
+        layout = self.layout
+        if _is_cycles_actually_active(context):
+            box = layout.box()
+            box.label(text="Cycles is on, EEVEE required.", icon='INFO')
+            return
+        pp = context.scene.post_processing
+        shared_rtao = bool(pp.use_rtao and pp.rtao_intensity > 1e-4)
+        shared_ssao = bool(not shared_rtao and pp.use_ssao and pp.ssao_intensity > 1e-4)
+        if pp.use_ssbn and (shared_rtao or shared_ssao):
+            box = layout.box()
+            src_lbl = "Ray Traced AO" if shared_rtao else "Screen Space AO"
+            box.label(text=f"Sharing active {src_lbl} trace pass (zero extra trace cost).", icon='INFO')
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        col = layout.column(align=True)
+        col.active = pp.use_ssbn
+        col.prop(pp, "ssbn_indirect_diffuse")
+        col.prop(pp, "ssbn_specular_probe")
+        col.prop(pp, "ssbn_specular_occlusion")
+        col.prop(pp, "ssbn_direct_micro_shadows")
+        if not (shared_rtao or shared_ssao):
+            col.separator()
+            col.prop(pp, "ssbn_mode")
+            col.prop(pp, "ssbn_radius")
+            col.prop(pp, "ssbn_direction_count")
+            col.prop(pp, "ssbn_step_count")
+            col.prop(pp, "ssbn_temporal_accumulation")
+            sub_prog = col.column(align=True)
+            sub_prog.active = pp.ssbn_temporal_accumulation
+            sub_prog.prop(pp, "ssbn_progressive")
+            if pp.ssbn_progressive:
+                sub_prog.prop(pp, "ssbn_max_accum_samples")
+            col.prop(pp, "ssbn_denoise")
+        col.prop(pp, "ssbn_debug")
+
+
+class POST_PROCESSING_PT_ssbn_advanced(PostProcessingButtonsPanel, Panel):
+    bl_label = "Advanced"
+    bl_idname = "POST_PROCESSING_PT_ssbn_advanced"
+    bl_parent_id = "POST_PROCESSING_PT_ssbn"
+    bl_options = {'DEFAULT_CLOSED'}
+
+    @classmethod
+    def poll(cls, context):
+        return (
+            _is_override_active(context.scene, "SCREEN_SPACE_BENT_NORMALS")
+            and not _is_cycles_actually_active(context)
+        )
+
+    def draw(self, context):
+        layout = self.layout
+        pp = context.scene.post_processing
+        shared_rtao = bool(pp.use_rtao and pp.rtao_intensity > 1e-4)
+        shared_ssao = bool(not shared_rtao and pp.use_ssao and pp.ssao_intensity > 1e-4)
+        layout.use_property_split = True
+        layout.use_property_decorate = False
+        layout.active = pp.use_ssbn
+        col = layout.column(align=True)
+        col.prop(pp, "ssbn_power")
+        if not (shared_rtao or shared_ssao):
+            col.prop(pp, "ssbn_full_resolution")
+            sub = col.column(align=True)
+            sub.active = pp.ssbn_denoise
+            sub.prop(pp, "ssbn_denoiser_radius")
+            sub.prop(pp, "ssbn_svgf_iterations")
+            col.prop(pp, "ssbn_thickness")
+            col.prop(pp, "ssbn_angle_bias")
+            col.prop(pp, "ssbn_normal_bias")
 
 
 class POST_PROCESSING_PT_ssr(_OverridePanelBase, Panel):
@@ -4707,6 +5018,7 @@ class POST_PROCESSING_PT_rt_shadows_advanced(PostProcessingButtonsPanel, Panel):
         sub.active = pp.rts_denoise
         sub.prop(pp, "rts_denoiser_radius")
         col.prop(pp, "rts_temporal_accumulation")
+        col.prop(pp, "rts_progressive")
         col.prop(pp, "rts_normal_bias")
         col.prop(pp, "rts_max_distance")
 
@@ -4783,6 +5095,7 @@ class POST_PROCESSING_PT_rt_reflections_advanced(PostProcessingButtonsPanel, Pan
         sub.prop(pp, "rtr_svgf_iterations")
         col.prop(pp, "rtr_temporal_accumulation")
         col.prop(pp, "rtr_progressive")
+        col.prop(pp, "rtr_shader_displacement")
         col.prop(pp, "rtr_clamp_value")
         col.prop(pp, "rtr_ambient_probe_dimmer")
         col.prop(pp, "rtr_normal_bias")
@@ -5054,6 +5367,8 @@ classes = (
     POST_PROCESSING_PT_eevee_ssrt_denoise,
     POST_PROCESSING_PT_ssao,
     POST_PROCESSING_PT_ssao_advanced,
+    POST_PROCESSING_PT_ssbn,
+    POST_PROCESSING_PT_ssbn_advanced,
     POST_PROCESSING_PT_ssr,
     POST_PROCESSING_PT_ssr_advanced,
     POST_PROCESSING_PT_film_grain,
@@ -5387,6 +5702,7 @@ _OVERRIDE_PROP_PREFIX = {
     "VIRTUAL_GEOMETRY": "vg_",
     "INDIRECT_LIGHTING_CONTROLLER": "ilc_",
     "SCREEN_SPACE_AMBIENT_OCCLUSION": "ssao_",
+    "SCREEN_SPACE_BENT_NORMALS": "ssbn_",
     "SCREEN_SPACE_REFLECTIONS": "ssr_",
     "RT_SETTINGS": "rt_",
     "RT_AMBIENT_OCCLUSION": "rtao_",
@@ -5508,6 +5824,7 @@ def _local_volume_panel_map():
         "VIRTUAL_GEOMETRY": (POST_PROCESSING_PT_virtual_geometry, POST_PROCESSING_PT_virtual_geometry_advanced),
         "INDIRECT_LIGHTING_CONTROLLER": (POST_PROCESSING_PT_indirect_lighting_controller, None),
         "SCREEN_SPACE_AMBIENT_OCCLUSION": (POST_PROCESSING_PT_ssao, POST_PROCESSING_PT_ssao_advanced),
+        "SCREEN_SPACE_BENT_NORMALS": (POST_PROCESSING_PT_ssbn, POST_PROCESSING_PT_ssbn_advanced),
         "SCREEN_SPACE_REFLECTIONS": (POST_PROCESSING_PT_ssr, POST_PROCESSING_PT_ssr_advanced),
         "RT_SETTINGS": (POST_PROCESSING_PT_rt_settings, None),
         "RT_AMBIENT_OCCLUSION": (POST_PROCESSING_PT_rt_ambient_occlusion, POST_PROCESSING_PT_rt_ambient_occlusion_advanced),

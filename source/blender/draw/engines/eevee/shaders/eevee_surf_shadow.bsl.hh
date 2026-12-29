@@ -64,9 +64,18 @@ void surf_shadow([[resource_table]] KernelGlobals &kg,
 
   if (uni.pipeline_buf.decal_cutout_head >= 0) {
     draw::ID id{interp.resource_id_raw};
-    const ObjectInfos oi = kg.infos.get(id.resource_id<1>());
+    const ObjectInfos oi = kg.infos.get(id.resource_id<64>());
+    float3 cut_n = safe_normalize(interp.N);
+#ifdef MAT_DISPLACEMENT_VERTEX
+    {
+      float3 disp_ng = safe_normalize(cross(gpu_dfdx(interp.P), gpu_dfdy(interp.P)));
+      if (dot(disp_ng, disp_ng) > 0.25f) {
+        cut_n = (dot(disp_ng, cut_n) < 0.0f) ? -disp_ng : disp_ng;
+      }
+    }
+#endif
     if (decal_cutout_should_discard(
-            uni, oi, interp.P, interp.N, front_face, float3(0.0f), false))
+            uni, oi, interp.P, cut_n, front_face, float3(0.0f), false))
     {
       gpu_discard_fragment();
       return;

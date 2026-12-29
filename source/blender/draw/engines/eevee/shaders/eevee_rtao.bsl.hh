@@ -71,7 +71,7 @@ struct SpatialResources {
   [[sampler(3)]] sampler2D accum_bent_tx;
   /* RGBA16F: intermediate (vis, hit_norm, var, N) or final (macro_ao, micro_ao, pack_b, pack_a) */
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_ao_img;
-  /* RG16F: intermediate filtered octahedral Bent Normal (slot 2 avoids RBUFS_VALUE_SLOT = 1) */
+  /* RG16F: intermediate & final filtered octahedral Bent Normal (slot 2 avoids RBUFS_VALUE_SLOT = 1) */
   [[image(2, write, SFLOAT_16_16)]] image2D out_bent_img;
   [[image(RBUFS_VALUE_SLOT, read_write, SFLOAT_16)]] image2DArray rp_value_img;
 };
@@ -173,18 +173,6 @@ float apply_ao_intensity(float vis, float intensity)
   return pow(max(v, 1e-4f), intensity);
 }
 
-/* Pack 6-bit direct micro-shadowing [0..1] + octahedral Bent Normal into two FP16 channels (.ba).
- * Maximum magnitude is 7.875 where FP16 ULP is 1/256 = 0.00390625 (32 ULPs below integer carry),
- * guaranteeing lossless 64-level micro-shadow extraction and <0.4 deg Bent Normal accuracy. */
-float2 pack_bent_and_microshadow(float3 N_bent, float direct_ms)
-{
-  int q_ms = clamp(int(clamp(direct_ms, 0.0f, 1.0f) * 63.0f + 0.5f), 0, 63);
-  float q_hi = float((q_ms >> 3) & 7);
-  float q_lo = float(q_ms & 7);
-  float2 oct01 = clamp(rt_common::oct_encode_f2(N_bent) * 0.5f + 0.5f, float2(0.0f), float2(1.0f));
-  return float2(q_hi + oct01.x * 0.875f, q_lo + oct01.y * 0.875f);
-}
-
 /* Directional Bent-Normal Micro-Shadowing: only shadows light L when N_cone tilts AWAY from L
  * (i.e. an actual geometric occluder sits in L's direction) or inside deep cavities (ao_vis < 0.35).
  * Never darkens open surfaces under low/grazing sunset sunlight! */
@@ -245,9 +233,11 @@ void rtao_trace_comp([[resource_table]] const TraceResources &srt,
   const int sample_count = clamp(srt.rtao.config.x, 1, 64);
   const bool cull_back = (srt.rtao.config.z & RTAO_FLAG_CULL_BACKFACES) != 0;
 
-  const float cam_dist = length(view.position() - P);
+  const float cam_dist = view.is_perspective() ? length(view.position() - P) :
+                                                 (2.0f / max(abs(view.winmat[0][0]), 1e-4f));
+  const float disp_vg_bias = max(texelFetch(srt.prepass_normal_tx, pc, 0).a, 0.0f);
   const float eff_bias = max(normal_bias, cam_dist * 2.5e-4f);
-  const float3 P_orig = P + N_geom * eff_bias;
+  const float3 P_orig = P + N_geom * (eff_bias + disp_vg_bias);
   const float t_min = eff_bias * 0.25f;
 
   /* Spatiotemporal Owen-scrambled Sobol Blue Noise + R2 golden progression. */
@@ -256,6 +246,7 @@ void rtao_trace_comp([[resource_table]] const TraceResources &srt,
   float hit_norm_sum = 0.0f;
   int hit_count = 0;
   float3 bent_acc = float3(0.0f);
+  float3 occ_bent_acc = float3(0.0f);
 
   const uint ray_flags = cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u;
 
@@ -304,11 +295,16 @@ void rtao_trace_comp([[resource_table]] const TraceResources &srt,
 
     occ_sum += sample_occ;
     bent_acc += dir * max(1.0f - sample_occ, 0.02f);
+    occ_bent_acc += dir * sample_occ;
   }
 
-  const float visibility = clamp(1.0f - (occ_sum / float(sample_count)), 0.0f, 1.0f);
+  const float inv_samples = 1.0f / float(sample_count);
+  const float visibility = clamp(1.0f - (occ_sum * inv_samples), 0.0f, 1.0f);
   const float avg_hit_norm = (hit_count > 0) ? (hit_norm_sum / float(hit_count)) : 1.0f;
-  const float3 N_bent = (dot(bent_acc, bent_acc) > 1e-6f) ? safe_normalize(bent_acc) : N_shade;
+  const float3 b_vis_mean = bent_acc * inv_samples;
+  const float3 b_cv_mean = N_shade * (2.0f / 3.0f) - occ_bent_acc * inv_samples;
+  const float3 b_final = mix(b_vis_mean, b_cv_mean, visibility * visibility);
+  const float3 N_bent = (dot(b_final, b_final) > 1e-6f) ? safe_normalize(b_final) : N_shade;
   const float2 oct_bent = rt_common::oct_encode_f2(N_bent);
   imageStoreFast(srt.raw_ao_img, tc, float4(visibility, avg_hit_norm, oct_bent.x, oct_bent.y));
 }
@@ -521,11 +517,9 @@ void rtao_spatial_comp([[resource_table]] const SpatialResources &srt,
   const bool is_final = (flags & RTAO_FLAG_FINAL_PASS) != 0;
   const float2 zn0 = texelFetch(srt.lin_depth_tx, pc, 0).rg;
   if (rt_common::svgf_is_sky_zn(zn0)) {
-    /* Sky: macro=1, micro=1, ms=1 (q=63 -> 7,7), N_bent=(0,0,1) (oct01=0.5 -> 0.4375). */
-    imageStoreFast(srt.out_ao_img, pc, float4(1.0f, 1.0f, 7.4375f, 7.4375f));
-    if (!is_final) {
-      imageStoreFast(srt.out_bent_img, pc, float4(0.0f));
-    }
+    /* Sky: macro=1, micro=1, cone_vis=1, direct_ms=1, N_bent=(0,0,1) -> oct=(0,0). */
+    imageStoreFast(srt.out_ao_img, pc, float4(1.0f, 1.0f, 1.0f, 1.0f));
+    imageStoreFast(srt.out_bent_img, pc, float4(0.0f));
     if (is_final && (flags & RTAO_FLAG_WRITE_AO_PASS) != 0 && srt.rtao.pass_ids.x >= 0) {
       imageStoreFast(srt.rp_value_img, int3(pc, srt.rtao.pass_ids.x), float4(1.0f));
     }
@@ -660,7 +654,11 @@ void rtao_spatial_comp([[resource_table]] const SpatialResources &srt,
     const float t_horiz = clamp((0.50f - cos_ns_ng) / 0.50f, 0.0f, 1.0f);
     const float horizon_vis = raw_dbg ? 1.0f : (1.0f - 0.10f * t_horiz * t_horiz);
 
+    const float cone_intensity = (srt.rtao.pass_ids.w > 0) ?
+                                     (float(srt.rtao.pass_ids.w) * 0.001f) :
+                                     intensity;
     const float final_macro_ao = apply_ao_intensity(out_vis * horizon_vis, intensity);
+    const float final_cone_vis = apply_ao_intensity(out_vis * horizon_vis, cone_intensity);
 
     /* Short-range Micro-Contact + Horizon AO (~2..18 cm fixed physical scale) for zero-AO^2
      * compositing over RTGI and RTR. */
@@ -668,6 +666,7 @@ void rtao_spatial_comp([[resource_table]] const SpatialResources &srt,
     const float micro_geom_occ = (1.0f - out_vis) * exp(-(out_hit * max_len) / max(micro_len, 0.01f));
     const float micro_raw = clamp((1.0f - micro_geom_occ) * horizon_vis, 0.0f, 1.0f);
     const float final_micro_ao = apply_ao_intensity(micro_raw, intensity);
+    const float final_cone_micro_vis = apply_ao_intensity(micro_raw, cone_intensity);
 
     float3 final_bent = out_bent;
     if (dot(final_bent, Ng0) < 0.0f) {
@@ -678,8 +677,8 @@ void rtao_spatial_comp([[resource_table]] const SpatialResources &srt,
     float direct_ms = 1.0f;
     if (direct_str > 1e-4f) {
       const bool micro_only = (flags & RTAO_FLAG_DIRECT_MICRO_ONLY) != 0;
-      const float cone_vis = micro_only ? final_micro_ao : final_macro_ao;
-      const float3 cone_dir = micro_only ? safe_normalize(Ns0 + Ng0 * 0.5f) : final_bent;
+      const float cone_vis = micro_only ? final_cone_micro_vis : final_cone_vis;
+      const float3 cone_dir = micro_only ? safe_normalize(final_bent + Ns0 * 0.35f) : final_bent;
       if (cone_vis < 0.995f) {
         const ViewMatrices view = views.get(0);
         const float2 uv = (float2(pc) + 0.5f) / float2(full_sz);
@@ -729,11 +728,12 @@ void rtao_spatial_comp([[resource_table]] const SpatialResources &srt,
       }
     }
 
-    const float2 packed_ba = pack_bent_and_microshadow(final_bent, direct_ms);
     imageStoreFast(
-        srt.out_ao_img, pc, float4(final_macro_ao, final_micro_ao, packed_ba.x, packed_ba.y));
+        srt.out_ao_img, pc, float4(final_macro_ao, final_micro_ao, final_cone_vis, direct_ms));
+    imageStoreFast(srt.out_bent_img, pc, float4(rt_common::oct_encode_f2(final_bent), 0.0f, 0.0f));
     if ((flags & RTAO_FLAG_WRITE_AO_PASS) != 0 && srt.rtao.pass_ids.x >= 0) {
-      imageStoreFast(srt.rp_value_img, int3(pc, srt.rtao.pass_ids.x), float4(final_macro_ao));
+      const float rp_ao = (intensity > 1e-4f) ? final_macro_ao : final_cone_vis;
+      imageStoreFast(srt.rp_value_img, int3(pc, srt.rtao.pass_ids.x), float4(rp_ao));
     }
   }
   else {

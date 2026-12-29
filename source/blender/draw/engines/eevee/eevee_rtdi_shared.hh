@@ -28,6 +28,7 @@ namespace blender::eevee {
 #define RTDI_FLAG_RESTIR_VALID_HIST (1 << 9)
 #define RTDI_FLAG_SCENE_DYNAMIC (1 << 10)
 #define RTDI_FLAG_FINAL_PASS (1 << 11)
+#define RTDI_FLAG_BYPASS_DENOISE (1 << 12)
 
 struct [[host_shared]] RTDIData {
   float4x4 history_persmat;

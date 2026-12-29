@@ -1178,7 +1178,7 @@ void blo_do_versions_userdef(UserDef *userdef)
 
     copy_v3_fl3(userdef->light_ambient, 0.025000, 0.025000, 0.025000);
 
-    userdef->flag &= ~USER_FLAG_UNUSED_4;
+    userdef->flag &= ~USER_DEFAULT_MESH_MATERIAL;
 
     userdef->uiflag &= ~(USER_HEADER_FROM_PREF | USER_REGISTER_ALL_USERS);
   }
@@ -1870,6 +1870,11 @@ void blo_do_versions_userdef(UserDef *userdef)
   /* Enable Unity Fly Navigation (Q/W/E/R + RMB Fly) by default on upgrade once. */
   if (!USER_VERSION_ATLEAST(503, 32)) {
     userdef->uiflag2 |= USER_UIFLAG2_UNITY_NAVIGATION;
+  }
+
+  /* Enable built-in Proto_GridBox default mesh material by default on upgrade once. */
+  if (!USER_VERSION_ATLEAST(503, 34)) {
+    userdef->flag |= USER_DEFAULT_MESH_MATERIAL;
   }
 
   /* Initialize Unity-style Camera Navigation defaults for existing userpref.blend files. */

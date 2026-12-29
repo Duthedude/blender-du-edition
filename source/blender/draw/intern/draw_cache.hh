@@ -20,6 +20,7 @@ namespace gpu {
 class Texture;
 class Batch;
 class BottomLevelAS;
+class IndexBuf;
 class VertBuf;
 class UniformBuf;
 }  // namespace gpu
@@ -53,6 +54,11 @@ Span<gpu::Batch *> DRW_cache_object_surface_material_get(Object *ob,
                                                          Span<const GPUMaterial *> materials);
 gpu::Batch *DRW_cache_object_face_wireframe_get(const Scene *scene, Object *ob);
 gpu::BottomLevelAS *DRW_cache_object_surface_blas_get(Object *ob);
+void DRW_cache_object_surface_blas_disp_request(Object *ob);
+bool DRW_cache_object_surface_blas_disp_data_get(Object *ob,
+                                                 gpu::IndexBuf *&r_ibo,
+                                                 gpu::VertBuf *&r_pos_vbo,
+                                                 Span<gpu::Batch *> &r_per_mat_batches);
 
 /* Meshes */
 

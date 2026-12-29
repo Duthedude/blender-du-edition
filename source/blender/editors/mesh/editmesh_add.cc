@@ -77,6 +77,7 @@ static Object *make_prim_init(bContext *C,
       obedit = CTX_data_edit_object(C);
       if (obedit->type != OB_MESH) {
         obedit = ed::object::add_type(C, OB_MESH, idname, loc, rot, false, local_view_bits);
+        ed::object::assign_default_mesh_material(bmain, obedit);
         ed::object::editmode_enter_ex(bmain, scene, obedit, 0);
       }
       break;
@@ -85,6 +86,7 @@ static Object *make_prim_init(bContext *C,
        * with mesh-editing actions (e.g. Vertex & Texture Paint). This has been the case since 2.7x
        * and as a result, the operators are often used in user created scripts. */
       obedit = ed::object::add_type(C, OB_MESH, idname, loc, rot, false, local_view_bits);
+      ed::object::assign_default_mesh_material(bmain, obedit);
       ed::object::editmode_enter_ex(bmain, scene, obedit, 0);
       break;
   }

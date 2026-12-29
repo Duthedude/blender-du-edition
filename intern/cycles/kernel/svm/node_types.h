@@ -1373,6 +1373,8 @@ struct SVMNodeTriplanarUV {
   SVMInputFloat3 rotation;
   SVMInputFloat blend;
   uint flags; /* bit0: obj_space, bits1..2: proj, bit3: pos_linked, bit4: nor_linked */
+  NodeBumpOffset bump_offset;
+  float bump_filter_width;
   SVMStackOffset vector_offset;
   SVMStackOffset weights_offset;
   uint8_t _pad[2];
@@ -1384,17 +1386,23 @@ static_assert(sizeof(SVMNodeTriplanarUV) % sizeof(uint) == 0);
 struct SVMNodeTexImageTriplanar {
   int id;
   int height_id;
-  packed_float3 tiling;
-  packed_float3 offset;
-  packed_float3 rotation;
-  float blend;
-  float height_mul;
-  float height_contrast;
-  float anti_tile_scale;
-  float anti_tile_jitter;
+  SVMInputFloat3 pos;
+  SVMInputFloat3 nor;
+  SVMInputFloat3 tiling;
+  SVMInputFloat3 offset;
+  SVMInputFloat3 rotation;
+  SVMInputFloat blend;
+  SVMInputFloat height_mul;
+  SVMInputFloat height_contrast;
+  SVMInputFloat anti_tile_scale;
+  SVMInputFloat anti_tile_jitter;
   SVMInputFloat3 missing;
   SVMInputFloat missing_alpha;
-  uint tri_flags; /* bit0: obj_space, bits1..2: proj, bit3: 1tap, bit4: anti_tile, bits5..7: normal_mode */
+  /* bit0: obj_space, bits1..2: proj, bit3: 1tap, bit4: anti_tile, bits5..7: normal_mode,
+   * bit8: pos_linked, bit9: nor_linked */
+  uint tri_flags;
+  NodeBumpOffset bump_offset;
+  float bump_filter_width;
   uint8_t img_flags;
   SVMStackOffset out_offset;
   SVMStackOffset alpha_offset;

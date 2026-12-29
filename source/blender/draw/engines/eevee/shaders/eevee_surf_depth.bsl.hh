@@ -119,12 +119,31 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
     }
   }
 
+  /* Compute true displaced geometric normal upfront so both decal cutout projection (Wrap-Around /
+   * Angle Fade) and prepass_normal_tx reflect GPU vertex displacement accurately. */
+  float3 pre_n = safe_normalize(interp.N);
+  float pre_rt_offset = 0.0f;
+#ifdef MAT_DISPLACEMENT_VERTEX
+  {
+    float3 disp_ng = safe_normalize(cross(gpu_dfdx(interp.P), gpu_dfdy(interp.P)));
+    if (dot(disp_ng, disp_ng) > 0.25f) {
+      pre_n = (dot(disp_ng, pre_n) < 0.0f) ? -disp_ng : disp_ng;
+    }
+    /* When GPU shader-displaced BLAS is active, RT geometry matches displaced raster geometry 1:1
+     * so zero inward ray-origin offset is needed. Otherwise use the exact undisplaced vertex
+     * inward depth interpolated from geom_mesh with a tight 2 mm margin (eliminates 2 cm gap). */
+    if (!uni.pipeline_buf.rt_disp_blas_active && interp.disp_inward > 1e-4f) {
+      pre_rt_offset = interp.disp_inward + 0.002f;
+    }
+  }
+#endif
+
   if (uni.pipeline_buf.decal_cutout_head >= 0) {
     draw::ID id{interp.resource_id_raw};
     const ObjectInfos oi = kg.infos.get(id.resource_id<1>());
     const ViewMatrices view = views.get(0);
     if (decal_cutout_should_discard(
-            uni, oi, interp.P, interp.N, front_face, view.viewinv[3].xyz, true))
+            uni, oi, interp.P, pre_n, front_face, view.viewinv[3].xyz, true))
     {
       gpu_discard_fragment();
       return;
@@ -142,7 +161,7 @@ void surf_depth([[resource_table]] KernelGlobals &kg,
   }
 
   /* Always written, but may be optimized out by frame-buffer/subpass setup. */
-  frag_out.normal.rgb = normalize(interp.N) * 0.5f + 0.5f;
+  frag_out.normal = float4(pre_n * 0.5f + 0.5f, pre_rt_offset);
   frag_out.object_id = interp.resource_id_raw & uint(0xFFFF);
 }
 

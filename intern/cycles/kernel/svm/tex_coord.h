@@ -312,7 +312,19 @@ ccl_device_noinline void svm_node_normal_map(KernelGlobals kg,
   }
   else if (node.space == NODE_NORMAL_MAP_TRIPLANAR) {
     /* Already blended into front-facing world space by svm_node_tex_image_triplanar. */
-    const float3 base_n = safe_normalize(sd->N);
+    float3 base_n = safe_normalize(sd->N);
+    if (node.use_original_base && sd->object != OBJECT_NONE &&
+        (sd->type & PRIMITIVE_TRIANGLE) != 0)
+    {
+      const AttributeDescriptor n_desc = find_attribute(kg, sd, ATTR_STD_NORMAL_UNDISPLACED);
+      if (is_attribute_found(n_desc)) {
+        float3 N0 = safe_normalize(primitive_surface_attribute<float3>(kg, sd, n_desc));
+        if (!(sd->object_flag & SD_OBJECT_TRANSFORM_APPLIED)) {
+          object_normal_transform(kg, sd, &N0);
+        }
+        base_n = safe_normalize(is_backfacing ? -N0 : N0);
+      }
+    }
     const float3 target_n = safe_normalize(color);
     const float s = max(0.0f, strength);
     const float n_z = max(dot(target_n, base_n), 0.001f);

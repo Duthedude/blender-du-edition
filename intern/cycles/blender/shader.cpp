@@ -2021,6 +2021,20 @@ void BlenderSync::sync_materials(blender::Depsgraph &b_depsgraph,
   const bool force_decal_resync = decal_shader_caps_changed_;
   decal_shader_caps_changed_ = false;
 
+  /* Ensure objects with no material assigned (scene->default_surface) also receive decals. */
+  if (scene->default_surface != nullptr && (update_all || force_decal_resync)) {
+    unique_ptr<ShaderGraph> def_graph = make_unique<ShaderGraph>();
+    PrincipledBsdfNode *def_bsdf = def_graph->create_node<PrincipledBsdfNode>();
+    def_bsdf->set_base_color(make_float3(0.8f, 0.8f, 0.8f));
+    def_bsdf->set_roughness(0.5f);
+    def_graph->connect(def_bsdf->output("BSDF"), def_graph->output()->input("Surface"));
+    if (decal_shader_caps_ != 0u) {
+      cycles_inject_decals_into_graph(def_graph.get(), decal_shader_caps_);
+    }
+    scene->default_surface->set_graph(std::move(def_graph));
+    scene->default_surface->tag_update(scene);
+  }
+
   blender::DEGIDIterData data{};
   data.graph = &b_depsgraph;
   ITER_BEGIN (blender::DEG_iterator_ids_begin,

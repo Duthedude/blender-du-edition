@@ -40,7 +40,7 @@ namespace eevee {
 {
   const DecalGPUData d = uni.decal_buf[srt.decal_idx];
   float opacity = d.size_opacity.w;
-  if (opacity <= 1e-4f) {
+  if (opacity <= 1e-4f || (d.flags0 & DECAL_FLAG0_ALPHA_CLIP) != 0) {
     return;
   }
 
@@ -151,7 +151,7 @@ namespace eevee {
   }
 
   float draw_dist = d.fade_params.z;
-  if (draw_dist > 1e-3f) {
+  if (draw_dist > 1e-3f && view.is_perspective()) {
     float dist_cam = length(P - view.position());
     float start_dist = draw_dist * d.fade_params.w;
     fade *= deferred::decal::decal_distance_fade(start_dist, draw_dist, dist_cam);
@@ -311,7 +311,10 @@ namespace eevee {
 
   ClosureUndetermined closures[3];
   int diff_bin = -1;
+  int diff_bin2 = -1;
   int refl_bin = -1;
+  int coat_bin = -1;
+  int refract_bin = -1;
 
   for (uchar b = 0u; b < 3u; b++) {
     gbuffer::GBufferMode mode = hdr.bin_type(b);
@@ -340,15 +343,41 @@ namespace eevee {
     if (closures[b].type == CLOSURE_BSDF_DIFFUSE_ID ||
         closures[b].type == CLOSURE_BSSRDF_BURLEY_ID)
     {
-      diff_bin = int(b);
+      if (diff_bin < 0) {
+        diff_bin = int(b);
+      }
+      else {
+        diff_bin2 = int(b);
+      }
     }
     else if (closures[b].type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID) {
-      refl_bin = int(b);
+      if (refl_bin < 0) {
+        refl_bin = int(b);
+      }
+      else {
+        coat_bin = int(b);
+      }
+    }
+    else if (closures[b].type == CLOSURE_BSDF_MICROFACET_GGX_REFRACTION_ID ||
+             closures[b].type == CLOSURE_BSDF_THIN_GLASS_TRANSMISSION_ID)
+    {
+      refract_bin = int(b);
     }
   }
 
   /* Patch Albedo, Metallic, Roughness into existing closures. */
   if (color_w > 1e-5f || mask_w > 1e-5f) {
+    if (diff_bin2 >= 0 && color_w > 1e-5f) {
+      closures[diff_bin2].color *= (1.0f - color_w);
+    }
+    if (refract_bin >= 0 && color_w > 1e-5f) {
+      closures[refract_bin].color *= (1.0f - color_w);
+    }
+    if (coat_bin >= 0) {
+      float coat_atten = 1.0f - max(color_w, mask_w);
+      closures[coat_bin].color *= coat_atten;
+    }
+
     float base_rough = (refl_bin >= 0) ? clamp(closures[refl_bin].data.x, 0.0f, 1.0f) : 0.5f;
     float3 surf_N = (diff_bin >= 0) ? closures[diff_bin].N :
                     ((refl_bin >= 0) ? closures[refl_bin].N : gbuf_base_N);
@@ -374,6 +403,10 @@ namespace eevee {
     else if (diff_bin >= 0) {
       base_metal = 0.0f;
       base_albedo = closures[diff_bin].color / k_spec_base;
+    }
+    else if (refract_bin >= 0) {
+      base_metal = 0.0f;
+      base_albedo = closures[refract_bin].color;
     }
     else if (refl_bin >= 0) {
       base_metal = 1.0f;

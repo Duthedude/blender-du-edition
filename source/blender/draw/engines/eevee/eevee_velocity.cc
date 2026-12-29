@@ -41,23 +41,27 @@ namespace blender::eevee {
 
 void VelocityModule::init()
 {
-  if (!inst_.is_viewport() && !inst_.is_baking() &&
-      (inst_.film.enabled_passes_get() & EEVEE_RENDER_PASS_VECTOR) &&
+  const bool need_vector_pass = (inst_.film.enabled_passes_get() & EEVEE_RENDER_PASS_VECTOR) != 0;
+  const bool need_anim_temporal = inst_.is_f12_animation_with_temporal();
+  if (!inst_.is_viewport() && !inst_.is_baking() && (need_vector_pass || need_anim_temporal) &&
       !inst_.motion_blur.postfx_enabled())
   {
-    /* No motion blur and the vector pass was requested. Do the steps sync here. */
+    /* No motion blur and the vector pass or temporal animation history was requested. */
     const Scene *scene = inst_.scene;
     float initial_time = scene->r.cfra + scene->r.subframe;
     step_sync(STEP_PREVIOUS, initial_time - 1.0f);
-    step_sync(STEP_NEXT, initial_time + 1.0f);
+    if (need_vector_pass) {
+      step_sync(STEP_NEXT, initial_time + 1.0f);
+    }
     /* Let the main sync loop handle the current step. */
     inst_.set_time(initial_time);
     step_ = STEP_CURRENT;
   }
 
-  /* For viewport, only previous motion is supported.
+  /* For viewport (or animation temporal without vector pass), only previous motion is supported.
    * Still bind previous step to avoid undefined behavior. */
-  next_step_ = (inst_.is_viewport() || inst_.is_baking()) ? STEP_PREVIOUS : STEP_NEXT;
+  next_step_ = (inst_.is_viewport() || inst_.is_baking() || !need_vector_pass) ? STEP_PREVIOUS :
+                                                                                STEP_NEXT;
 }
 
 /* Similar to Instance::object_sync, but only syncs velocity. */
@@ -458,6 +462,32 @@ bool VelocityModule::camera_changed_projection() const
   }
   /* Cannot happen in render mode since we set the type during the init phase. */
   return false;
+}
+
+bool VelocityModule::get_object_motion(const ObjectHandle &ob_handle,
+                                       const int inst_i,
+                                       const float4x4 &curr_obmat,
+                                       float4x4 &r_prev_obmat,
+                                       float4x4 &r_next_obmat) const
+{
+  r_prev_obmat = curr_obmat;
+  r_next_obmat = curr_obmat;
+  const VelocityObjectData *vel = velocity_map.lookup_ptr(ObjectKey(ob_handle, inst_i));
+  if (vel == nullptr) {
+    return false;
+  }
+  const int prev_ofs = vel->obj.ofs[STEP_PREVIOUS];
+  if (prev_ofs >= 0 && prev_ofs < int(object_steps[STEP_PREVIOUS]->size())) {
+    r_prev_obmat = (*object_steps[STEP_PREVIOUS])[prev_ofs];
+  }
+  const int next_ofs = vel->obj.ofs[next_step_];
+  if (next_ofs >= 0 && next_ofs < int(object_steps[next_step_]->size())) {
+    r_next_obmat = (*object_steps[next_step_])[next_ofs];
+  }
+  if (inst_.is_viewport() || inst_.is_baking()) {
+    return r_prev_obmat != curr_obmat;
+  }
+  return (r_prev_obmat != curr_obmat) || (r_next_obmat != curr_obmat);
 }
 
 float VelocityModule::step_time_delta_get(eVelocityStep start, eVelocityStep end) const

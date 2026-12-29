@@ -56,6 +56,7 @@ class VGPagedPool {
   std::shared_ptr<VGAsyncState> async_state_;
   bool needs_evict_next_frame_ = false;
   bool just_uploaded_auto_ = false;
+  bool pending_gpu_free_ = false;
 
   gpu::StorageBuf *clusters_ssbo_ = nullptr;
   gpu::StorageBuf *data_ssbo_ = nullptr;
@@ -70,6 +71,12 @@ class VGPagedPool {
   ~VGPagedPool();
 
   void free_buffers();
+  /** Thread-safe reset without requiring a GPU context (cancels async builds & frees CPU pool). */
+  void clear_cpu_and_cancel();
+  bool needs_gpu_free() const
+  {
+    return pending_gpu_free_;
+  }
 
   void begin_frame(size_t budget_bytes);
 

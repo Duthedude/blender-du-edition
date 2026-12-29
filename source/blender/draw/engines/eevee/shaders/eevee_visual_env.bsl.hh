@@ -20,6 +20,7 @@
 #include "eevee_light_lib.bsl.hh"
 #include "eevee_light_shared.hh"
 #include "eevee_reverse_z_lib.bsl.hh"
+#include "eevee_rt_light_loop.bsl.hh"
 #include "eevee_shadow.bsl.hh"
 #include "eevee_shadow_tag_usage.bsl.hh"
 #include "eevee_visual_env_shared.hh"
@@ -36,18 +37,40 @@ struct Resources {
 };
 
 struct VolFogTraceResources {
+  [[push_constant]] const int band_offset_y;
   [[uniform(4)]] const VisualEnvData &ve;
   [[resource_table]] LightRenderData light_data;
   [[resource_table]] ShadowRenderData shadow_data;
   [[sampler(0)]] sampler2DDepth depth_tx;
   [[sampler(1)]] sampler2D cloud_shadow_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_vol_fog_img;
+  [[image(1, write, SFLOAT_32)]] image2D out_vol_fog_depth_img;
+};
+
+struct VolFogTraceRTResources {
+  [[push_constant]] const int band_offset_y;
+  [[uniform(0)]] const VisualEnvData &ve;
+  [[sampler(0)]] sampler2DDepth depth_tx;
+  [[sampler(1)]] sampler2D cloud_shadow_tx;
+  [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_vol_fog_img;
+  [[image(1, write, SFLOAT_32)]] image2D out_vol_fog_depth_img;
+};
+
+struct VolFogTemporalResources {
+  [[uniform(4)]] const VisualEnvData &ve;
+  [[sampler(0)]] sampler2D raw_vol_fog_tx;
+  [[sampler(1)]] sampler2D curr_depth_tx;
+  [[sampler(2)]] sampler2D prev_vol_fog_tx;
+  [[sampler(3)]] sampler2D prev_depth_tx;
+  [[image(0, write, SFLOAT_16_16_16_16)]] image2D out_hist_img;
 };
 
 struct VolFogResolveResources {
   [[uniform(4)]] const VisualEnvData &ve;
   [[sampler(1)]] sampler2DDepth depth_tx;
   [[sampler(2)]] sampler2D vol_fog_tx;
+  [[sampler(3)]] sampler2D vol_fog_depth_tx;
   [[image(0, read_write, SFLOAT_16_16_16_16)]] image2D color_img;
 };
 
@@ -57,6 +80,7 @@ struct VolFogTagResources {
 };
 
 struct CloudsTraceResources {
+  [[push_constant]] const int band_offset_y;
   [[uniform(0)]] const VisualEnvData &ve;
   [[sampler(0)]] sampler2D cloud_cov_tx;
   [[sampler(1)]] sampler3D cloud_base_tx;
@@ -109,6 +133,7 @@ struct CloudReflResources {
 };
 
 struct CloudLayerTraceResources {
+  [[push_constant]] const int band_offset_y;
   [[uniform(0)]] const VisualEnvData &ve;
   [[uniform(1)]] const CloudLayerData &cl;
   [[sampler(0)]] sampler2D slot_cov_2d;
@@ -1545,7 +1570,7 @@ void clouds_comp([[resource_table]] CloudsTraceResources &srt,
 {
   const int2 full_size = srt.ve.cloud_screen.xy;
   const int2 trace_size = srt.ve.cloud_screen.zw;
-  const int2 tc = int2(global_id.xy);
+  const int2 tc = int2(global_id.x, global_id.y + uint(srt.band_offset_y));
   const int flags = srt.ve.config.x;
   const bool interactive = (flags & VE_SHADER_FLAG_VC_INTERACTIVE_DEPTH) != 0 &&
                            (flags & VE_SHADER_FLAG_VOL_CLOUDS) != 0;
@@ -2553,7 +2578,7 @@ void cloud_layer_trace_comp([[resource_table]] const CloudLayerTraceResources &s
 {
   const int2 full_size = srt.ve.cloud_screen.xy;
   const int2 trace_size = srt.ve.cloud_screen.zw;
-  const int2 tc = int2(global_id.xy);
+  const int2 tc = int2(global_id.x, global_id.y + uint(srt.band_offset_y));
   if (tc.x >= trace_size.x || tc.y >= trace_size.y) {
     return;
   }
@@ -3024,19 +3049,14 @@ void fog_comp([[resource_table]] const Resources &srt,
 }
 
 /* -------------------------------------------------------------------- */
-/* Native EEVEE World Volumetric Fog (Half-Res Raymarch + VSM God Rays) */
+/* Native EEVEE World Volumetric Fog (Half-Res RT/VSM + Temporal + Bilateral) */
 /* -------------------------------------------------------------------- */
 
-float ve_vol_fog_r2_jitter(uint2 px, int frame_idx)
+float ve_vol_fog_jitter(int2 px, int frame_idx)
 {
-  uint h = px.x * 1597334677u ^ px.y * 3812015801u ^ 0x68bc21ebu;
-  h = (h ^ 61u) ^ (h >> 16u);
-  h *= 9u;
-  h = h ^ (h >> 4u);
-  h *= 0x27d4eb2du;
-  h = h ^ (h >> 15u);
-  float sj = float(h & 0x00FFFFFFu) * (1.0f / 16777216.0f);
-  return fract(float(frame_idx) * 0.7548776662f + sj);
+  /* Interleaved Gradient Noise (spatial blue-noise) + golden-ratio temporal sequence. */
+  float ign = fract(52.9829189f * fract(0.06711056f * float(px.x) + 0.00583715f * float(px.y)));
+  return fract(ign + float(frame_idx & 1023) * 0.61803398875f);
 }
 
 float ve_vol_fog_hg_phase(float cos_theta, float g)
@@ -3045,6 +3065,38 @@ float ve_vol_fog_hg_phase(float cos_theta, float g)
   float denom = 1.0f + g2 - 2.0f * g * cos_theta;
   return (1.0f / (4.0f * 3.14159265f)) * (1.0f - g2) /
          max(0.0001f, denom * sqrt(max(0.0001f, denom)));
+}
+
+float ve_vol_fog_dual_phase(float cos_theta, float anisotropy)
+{
+  /* Energy-conserving dual-lobe HG (forward Mie peak + soft wide lobe) with anti-clipping cap. */
+  float g_fwd = clamp(anisotropy, -0.85f, 0.85f);
+  float g_wide = -0.25f * abs(g_fwd);
+  float p_fwd = ve_vol_fog_hg_phase(cos_theta, g_fwd);
+  float p_wide = ve_vol_fog_hg_phase(cos_theta, g_wide);
+  return min(mix(p_wide, p_fwd, 0.72f), 1.8f);
+}
+
+void ve_vol_fog_step_params(float t0, float seg_len, int k_steps, float u, float &r_t, float &r_dt)
+{
+  /* Camera-anchored logarithmic depth slices: dense near-camera resolution even when max_d is large. */
+  const float near_s = max(2.0f, seg_len * 0.015f);
+  const float log_k = log(1.0f + seg_len / near_s);
+  const float exp_lu = exp(log_k * u);
+  r_t = t0 + near_s * (exp_lu - 1.0f);
+  r_dt = (near_s * log_k * exp_lu) / float(k_steps);
+}
+
+float3 ve_vol_fog_sky_ambient(const VisualEnvData &ve, float3 ray_dir)
+{
+  if ((ve.config.x & VE_SHADER_FLAG_PBR_SKY) != 0) {
+    float3 sky_z = pbs_eval_sky_dir(ve, float3(0.0f, 0.0f, 1.0f), false);
+    float3 horiz_dir = safe_normalize(float3(ray_dir.x, ray_dir.y, 0.14f));
+    float3 sky_h = pbs_eval_sky_dir(ve, horiz_dir, false);
+    /* Exposure-invariant hemisphere sky radiance (no low hard ceiling that breaks under negative EV). */
+    return max((sky_z * 0.42f + sky_h * 0.58f) * 0.48f, float3(0.004f));
+  }
+  return max(ve.fog_sky_ambient_opacity.rgb, float3(0.02f));
 }
 
 float ve_vol_fog_linear_depth(const ViewMatrices &view, float raw_d)
@@ -3087,6 +3139,9 @@ uint ve_vol_fog_active_light_mask(const LightRenderData &lrd,
   uint mask = 0u;
   for (uint li = 0u; li < vis_local; li++) {
     LightData ld = lrd.light_buf[li];
+    if (eevee::light::power_get(ld, LIGHT_VOLUME) <= 1e-5f) {
+      continue;
+    }
     float vol_r = ld.local.local.influence_radius_max;
     if (ld.local.local.influence_radius_invsqr_volume > 1e-12f) {
       vol_r = min(vol_r, inversesqrt(ld.local.local.influence_radius_invsqr_volume));
@@ -3119,20 +3174,29 @@ void vol_fog_tag_comp([[resource_table]] const VolFogTagResources &srt,
   const int2 px = min(base_px + int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE / 2), max_px);
   const float2 uv = (float2(px) + 0.5f) / float2(max(full_sz, int2(1)));
 
-  float d_std = texelFetch(srt.hiz.hiz_tx, px, 0).r;
-  d_std = max(d_std, texelFetch(srt.hiz.hiz_tx, min(base_px, max_px), 0).r);
-  d_std = max(
-      d_std,
-      texelFetch(srt.hiz.hiz_tx, min(base_px + int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1, 0), max_px), 0).r);
-  d_std = max(
-      d_std,
-      texelFetch(srt.hiz.hiz_tx, min(base_px + int2(0, VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1), max_px), 0).r);
-  d_std = max(
-      d_std,
-      texelFetch(srt.hiz.hiz_tx,
-                 min(base_px + int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1), max_px),
-                 0)
-          .r);
+  /* Separate farthest geometry depth from sky so silhouette tiles never drop VSM tagging. */
+  float d_samples[5];
+  d_samples[0] = texelFetch(srt.hiz.hiz_tx, px, 0).r;
+  d_samples[1] = texelFetch(srt.hiz.hiz_tx, min(base_px, max_px), 0).r;
+  d_samples[2] = texelFetch(
+      srt.hiz.hiz_tx, min(base_px + int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1, 0), max_px), 0).r;
+  d_samples[3] = texelFetch(
+      srt.hiz.hiz_tx, min(base_px + int2(0, VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1), max_px), 0).r;
+  d_samples[4] = texelFetch(
+      srt.hiz.hiz_tx,
+      min(base_px + int2(VISUAL_ENV_VOL_FOG_TAG_TILE_SIZE - 1), max_px),
+      0).r;
+
+  bool any_sky = false;
+  float d_max_geom = -1.0f;
+  for (int i = 0; i < 5; i++) {
+    if (d_samples[i] >= 1.0f) {
+      any_sky = true;
+    }
+    else {
+      d_max_geom = max(d_max_geom, d_samples[i]);
+    }
+  }
 
   const ViewMatrices view = tag.views.get(0);
   const float3 cam_pos = view.position();
@@ -3141,16 +3205,19 @@ void vol_fog_tag_comp([[resource_table]] const VolFogTagResources &srt,
                              safe_normalize((view.viewinv * float4(view_far, 0.0f)).xyz) :
                              -view.forward();
 
-  float scene_dist = 1e6f;
-  if (d_std < 1.0f) {
-    float3 hit_vs = view.point_screen_to_view(float3(uv, d_std));
-    scene_dist = view.is_perspective() ? length(hit_vs) : max(-hit_vs.z, 0.0f);
-  }
-
   const float t0 = max(srt.ve.fog_dist.x, 0.0f);
   const float max_d = max(srt.ve.fog_dist.z, t0 + 1.0f);
   const bool affect_sky = (srt.ve.config.x & VE_SHADER_FLAG_FOG_AFFECT_SKY) != 0;
-  const float t1 = (d_std >= 1.0f) ? (affect_sky ? max_d : 0.0f) : min(scene_dist, max_d);
+
+  float t1 = 0.0f;
+  if (affect_sky && any_sky) {
+    t1 = max_d;
+  }
+  else if (d_max_geom >= 0.0f) {
+    float3 hit_vs = view.point_screen_to_view(float3(uv, d_max_geom));
+    float geom_dist = view.is_perspective() ? length(hit_vs) : max(-hit_vs.z, 0.0f);
+    t1 = min(geom_dist, max_d);
+  }
   if (t1 <= t0 + 0.05f) {
     return;
   }
@@ -3169,17 +3236,15 @@ void vol_fog_tag_comp([[resource_table]] const VolFogTagResources &srt,
 
   const float tile_ang = 24.0f / float(max(full_sz.x, 1));
   const float seg_len = t1 - t0;
-  const int kTagSteps = 8;
-  const float kExp = 2.4f;
-  const float exp_denom = exp(kExp) - 1.0f;
+  const int kTagSteps = 24;
   for (int s = 0; s < kTagSteps; s++) {
     float u = (float(s) + 0.5f) / float(kTagSteps);
-    float t = t0 + seg_len * ((exp(kExp * u) - 1.0f) / exp_denom);
-    float dt = seg_len * (kExp * exp(kExp * u) / exp_denom) / float(kTagSteps);
+    float t, dt;
+    ve_vol_fog_step_params(t0, seg_len, kTagSteps, u, t, dt);
     float3 P = cam_pos + ray_dir * t;
-    float rad = clamp(max(t * tile_ang, 0.5f * dt), 0.15f, 4.0f);
+    float rad = clamp(max(t * tile_ang, 0.75f * dt), 0.15f, 32.0f);
     if (has_sun_sh) {
-      tag.shadow_tag_usage_tilemap_directional(sun_idx, P, -ray_dir, rad, 0);
+      tag.shadow_tag_usage_tilemap_directional(sun_idx, P, -ray_dir, rad, 1);
     }
     uint lm = l_mask;
     while (lm != 0u) {
@@ -3198,30 +3263,28 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
   const int2 full_sz = int2(srt.ve.config.w, int(srt.ve.screen_time.x));
   const int2 half_sz = max(int2(int(srt.ve.vol_fog_screen.x), int(srt.ve.vol_fog_screen.y)),
                            int2(1));
-  const int2 h_pc = int2(global_id.xy);
+  const int2 h_pc = int2(global_id.x, global_id.y + uint(srt.band_offset_y));
   if (h_pc.x >= half_sz.x || h_pc.y >= half_sz.y) {
-    return;
-  }
-
-  const float fog_density = max(srt.ve.fog_color_density.w, 0.0f);
-  const float fog_opacity = clamp(srt.ve.fog_sky_ambient_opacity.w, 0.0f, 1.0f);
-  if (fog_density <= 1e-5f || fog_opacity <= 1e-4f) {
-    imageStoreFast(srt.out_vol_fog_img, h_pc, float4(0.0f, 0.0f, 0.0f, 1.0f));
     return;
   }
 
   const int2 sample_pc = min(h_pc * 2, full_sz - int2(1));
   const float raw_d = texelFetch(srt.depth_tx, sample_pc, 0).r;
   const bool is_sky = (raw_d <= 0.0f);
+  const ViewMatrices view = views.get(0);
+  const float lin_z = is_sky ? -1.0f : ve_vol_fog_linear_depth(view, raw_d);
+  imageStoreFast(srt.out_vol_fog_depth_img, h_pc, float4(lin_z, 0.0f, 0.0f, 0.0f));
+
+  const float fog_density = max(srt.ve.fog_color_density.w, 0.0f);
+  const float fog_opacity = clamp(srt.ve.fog_sky_ambient_opacity.w, 0.0f, 1.0f);
   const bool affect_sky = (srt.ve.config.x & VE_SHADER_FLAG_FOG_AFFECT_SKY) != 0;
-  if (is_sky && !affect_sky) {
+  if (fog_density <= 1e-5f || fog_opacity <= 1e-4f || (is_sky && !affect_sky)) {
     imageStoreFast(srt.out_vol_fog_img, h_pc, float4(0.0f, 0.0f, 0.0f, 1.0f));
     return;
   }
 
   const float d_std = reverse_z::read(raw_d);
   const float2 uv = (float2(sample_pc) + 0.5f) / float2(max(full_sz, int2(1)));
-  const ViewMatrices view = views.get(0);
   const float3 cam_pos = view.position();
   const float3 view_far = view.point_screen_to_view(float3(uv, 0.5f));
   const float3 ray_dir = view.is_perspective() ?
@@ -3248,36 +3311,23 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
   const float base_h = srt.ve.fog_height.x;
   const float height_span = max(srt.ve.fog_height.y - base_h, 0.5f);
   const float inv_h_span = 2.5f / height_span;
+  const float3 sky_amb = ve_vol_fog_sky_ambient(srt.ve, ray_dir);
 
-  /* Live atmospheric sky ambient fill (keeps shadowed fog natural day/sunset/night, never black). */
-  float3 sky_amb;
-  if ((srt.ve.config.x & VE_SHADER_FLAG_PBR_SKY) != 0) {
-    float3 sky_z = pbs_eval_sky_dir(srt.ve, float3(0.0f, 0.0f, 1.0f), false);
-    float3 horiz_dir = safe_normalize(float3(ray_dir.x, ray_dir.y, 0.14f));
-    float3 sky_h = pbs_eval_sky_dir(srt.ve, horiz_dir, false);
-    sky_amb = clamp((sky_z * 0.45f + sky_h * 0.55f) * 0.42f, float3(0.015f), float3(3.0f));
-  }
-  else {
-    sky_amb = max(srt.ve.fog_sky_ambient_opacity.rgb, float3(0.08f));
-  }
-
-  /* Primary directional Sun scattering + VSM shadow lookup (God Rays). */
   const float3 sun_dir = safe_normalize(srt.ve.sun_dir_energy.xyz);
-  const float sun_energy = min(max(srt.ve.sun_dir_energy.w, 0.0f), 30.0f);
-  const bool has_sun = (srt.ve.screen_time.y > 0.5f) && (sun_energy > 1e-4f);
+  const float sun_energy = min(max(srt.ve.sun_dir_energy.w, 0.0f), 500.0f);
+  const float sun_inscatter = max(srt.ve.sun_color_inscatter.w, 0.0f);
+  const bool has_sun = (srt.ve.screen_time.y > 0.5f) && (sun_energy > 1e-4f) &&
+                       (sun_inscatter > 1e-4f);
   uint sun_idx = 0u;
   LightData sun_ld;
   const bool has_sun_sh = has_sun && ve_vol_fog_find_primary_sun(srt.light_data, sun_idx, sun_ld);
-
-  const float sun_cos = dot(ray_dir, sun_dir);
-  const float sun_phase = mix(0.22f, ve_vol_fog_hg_phase(sun_cos, anisotropy) * 3.14159265f, 0.78f);
-  const float inscatter_mul = 0.55f + 1.45f * max(srt.ve.sun_color_inscatter.w, 0.0f);
-  const float3 sun_base = has_sun ?
+  const float sun_vol_fac = has_sun_sh ? max(sun_ld.power_factor.w, 0.0f) : 1.0f;
+  const float sun_phase = ve_vol_fog_dual_phase(dot(ray_dir, sun_dir), anisotropy);
+  const float3 sun_base = (has_sun && sun_vol_fac > 1e-5f) ?
                               (srt.ve.sun_color_inscatter.rgb *
-                               (sun_energy * 0.28f * sun_phase * inscatter_mul)) :
+                               (sun_energy * sun_vol_fac * 1.5f * sun_phase * sun_inscatter)) :
                               float3(0.0f);
 
-  /* Visible local lights (Point / Spot / Area + VSM shadows) pre-culled against ray segment. */
   const uint vis_local = min(srt.light_data.light_cull_buf.visible_count, 16u);
   const uint active_light_mask = (vis_local > 0u) ?
                                      ve_vol_fog_active_light_mask(
@@ -3288,22 +3338,18 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
                                          seg_len) :
                                      0u;
 
-  const int kSteps = 32;
-  const float kExp = 2.6f;
-  const float exp_denom = exp(kExp) - 1.0f;
-  const float jitter = ve_vol_fog_r2_jitter(uint2(sample_pc), srt.ve.config.z);
+  const int kSteps = 48;
+  const float jitter = ve_vol_fog_jitter(h_pc, srt.ve.config.z);
 
   float3 inscatter = float3(0.0f);
   float transmittance = 1.0f;
   float cached_sun_vis = 1.0f;
   uint cached_vis_mask = 0xFFFFFFFFu;
-  uint cached_valid_mask = 0u;
-  int active_step = 0;
 
   for (int s = 0; s < kSteps; s++) {
     float u = (float(s) + jitter) / float(kSteps);
-    float t = t0 + seg_len * ((exp(kExp * u) - 1.0f) / exp_denom);
-    float dt = seg_len * (kExp * exp(kExp * u) / exp_denom) / float(kSteps);
+    float t, dt;
+    ve_vol_fog_step_params(t0, seg_len, kSteps, u, t, dt);
     float3 P = cam_pos + ray_dir * t;
 
     float h_above = max(P.z - base_h, 0.0f);
@@ -3313,13 +3359,13 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
       continue;
     }
 
-    const bool refresh_sh = ((active_step & 1) == 0);
     float3 step_light = sky_amb;
-
-    if (has_sun) {
-      if (has_sun_sh && refresh_sh) {
+    if (has_sun && sun_vol_fac > 1e-5f) {
+      if (has_sun_sh) {
         float delta = srt.shadow_data.shadow_sample(true, sun_ld, P);
-        cached_sun_vis = (delta > 0.01f && delta < 1e8f) ? 0.0f : 1.0f;
+        if (delta < 1e8f) {
+          cached_sun_vis = (delta > 0.02f) ? 0.0f : 1.0f;
+        }
       }
       float cloud_sh = expanse_sample_cloud_shadow(srt.ve, srt.cloud_shadow_tx, P);
       step_light += sun_base * ((has_sun_sh ? cached_sun_vis : 1.0f) * cloud_sh);
@@ -3341,11 +3387,10 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
         }
         float l_vis = 1.0f;
         if (ld.tilemap_index != LIGHT_NO_SHADOW) {
-          if (refresh_sh || ((cached_valid_mask & bit) == 0u)) {
-            float delta = srt.shadow_data.shadow_sample(false, ld, P);
-            bool lit = !(delta > 0.01f && delta < 1e8f);
+          float delta = srt.shadow_data.shadow_sample(false, ld, P);
+          if (delta < 1e8f) {
+            bool lit = !(delta > 0.02f);
             cached_vis_mask = lit ? (cached_vis_mask | bit) : (cached_vis_mask & ~bit);
-            cached_valid_mask |= bit;
           }
           l_vis = ((cached_vis_mask & bit) != 0u) ? 1.0f : 0.0f;
         }
@@ -3355,15 +3400,15 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
         if (ld.type == LIGHT_RECT || ld.type == LIGHT_ELLIPSE) {
           geom_pow *= saturate(dot(ld.z_axis(), lv.L));
         }
-        float p_val = (ld.type == LIGHT_RECT || ld.type == LIGHT_ELLIPSE) ? ld.shape_power :
-                                                                             ld.point_power;
-        float ph = ve_vol_fog_hg_phase(dot(ray_dir, lv.L), anisotropy);
+        float p_val = ((ld.type == LIGHT_RECT || ld.type == LIGHT_ELLIPSE) ? ld.shape_power :
+                                                                             ld.point_power) *
+                      ld.power_factor.w;
+        float ph = ve_vol_fog_dual_phase(dot(ray_dir, lv.L), anisotropy);
         loc_sum += ld.color * (p_val * geom_pow * atten * l_vis * ph);
       }
       step_light += loc_sum;
     }
 
-    active_step++;
     float step_trans = exp(-sigma * dt);
     inscatter += transmittance * (fog_albedo * step_light) * (1.0f - step_trans);
     transmittance *= step_trans;
@@ -3373,19 +3418,318 @@ void vol_fog_trace_comp([[resource_table]] VolFogTraceResources &srt,
     }
   }
 
-  float eff_blend = fog_opacity;
-  if (is_sky) {
-    /* Smooth horizon fade when affecting sky so upper clouds & zenith remain clear. */
-    eff_blend *= exp(-max(ray_dir.z, 0.0f) * 5.0f);
-  }
-  inscatter *= eff_blend;
-  transmittance = mix(1.0f, transmittance, eff_blend);
+  inscatter *= fog_opacity;
+  transmittance = mix(1.0f, transmittance, fog_opacity);
 
   float4 out_val = float4(max(inscatter, float3(0.0f)), saturate(transmittance));
   if (any(isnan(out_val)) || any(isinf(out_val))) {
     out_val = float4(0.0f, 0.0f, 0.0f, 1.0f);
   }
   imageStoreFast(srt.out_vol_fog_img, h_pc, out_val);
+}
+
+[[compute, local_size(8, 8, 1)]]
+void vol_fog_trace_rt_comp([[resource_table]] const VolFogTraceRTResources &srt,
+                           [[resource_table]] const rt_common::RTSceneBuffers &rt_bufs,
+                           [[resource_table]] const LightRenderData &light_data,
+                           [[resource_table]] const draw::View &views,
+                           [[global_invocation_id]] const uint3 global_id)
+{
+  const int2 full_sz = int2(srt.ve.config.w, int(srt.ve.screen_time.x));
+  const int2 half_sz = max(int2(int(srt.ve.vol_fog_screen.x), int(srt.ve.vol_fog_screen.y)),
+                           int2(1));
+  const int2 h_pc = int2(global_id.x, global_id.y + uint(srt.band_offset_y));
+  if (h_pc.x >= half_sz.x || h_pc.y >= half_sz.y) {
+    return;
+  }
+
+  const int2 sample_pc = min(h_pc * 2, full_sz - int2(1));
+  const float raw_d = texelFetch(srt.depth_tx, sample_pc, 0).r;
+  const bool is_sky = (raw_d <= 0.0f);
+  const ViewMatrices view = views.get(0);
+  const float lin_z = is_sky ? -1.0f : ve_vol_fog_linear_depth(view, raw_d);
+  imageStoreFast(srt.out_vol_fog_depth_img, h_pc, float4(lin_z, 0.0f, 0.0f, 0.0f));
+
+  const float fog_density = max(srt.ve.fog_color_density.w, 0.0f);
+  const float fog_opacity = clamp(srt.ve.fog_sky_ambient_opacity.w, 0.0f, 1.0f);
+  const bool affect_sky = (srt.ve.config.x & VE_SHADER_FLAG_FOG_AFFECT_SKY) != 0;
+  if (fog_density <= 1e-5f || fog_opacity <= 1e-4f || (is_sky && !affect_sky)) {
+    imageStoreFast(srt.out_vol_fog_img, h_pc, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    return;
+  }
+
+  const float d_std = reverse_z::read(raw_d);
+  const float2 uv = (float2(sample_pc) + 0.5f) / float2(max(full_sz, int2(1)));
+  const float3 cam_pos = view.position();
+  const float3 view_far = view.point_screen_to_view(float3(uv, 0.5f));
+  const float3 ray_dir = view.is_perspective() ?
+                             safe_normalize((view.viewinv * float4(view_far, 0.0f)).xyz) :
+                             -view.forward();
+
+  float scene_dist = 1e6f;
+  if (!is_sky) {
+    float3 hit_vs = view.point_screen_to_view(float3(uv, d_std));
+    scene_dist = view.is_perspective() ? length(hit_vs) : max(-hit_vs.z, 0.0f);
+  }
+
+  const float t0 = max(srt.ve.fog_dist.x, 0.0f);
+  const float max_d = max(srt.ve.fog_dist.z, t0 + 1.0f);
+  const float t1 = is_sky ? max_d : min(scene_dist, max_d);
+  if (t1 <= t0 + 1e-3f) {
+    imageStoreFast(srt.out_vol_fog_img, h_pc, float4(0.0f, 0.0f, 0.0f, 1.0f));
+    return;
+  }
+
+  const float seg_len = t1 - t0;
+  const float3 fog_albedo = srt.ve.fog_color_density.rgb;
+  const float anisotropy = clamp(srt.ve.fog_dist.w, -0.9f, 0.9f);
+  const float base_h = srt.ve.fog_height.x;
+  const float height_span = max(srt.ve.fog_height.y - base_h, 0.5f);
+  const float inv_h_span = 2.5f / height_span;
+  const float3 sky_amb = ve_vol_fog_sky_ambient(srt.ve, ray_dir);
+
+  const float3 sun_dir = safe_normalize(srt.ve.sun_dir_energy.xyz);
+  const float sun_energy = min(max(srt.ve.sun_dir_energy.w, 0.0f), 500.0f);
+  const float sun_inscatter = max(srt.ve.sun_color_inscatter.w, 0.0f);
+  const bool has_sun = (srt.ve.screen_time.y > 0.5f) && (sun_energy > 1e-4f) &&
+                       (sun_inscatter > 1e-4f);
+  uint sun_idx = 0u;
+  LightData sun_ld;
+  const bool has_sun_sh = has_sun && ve_vol_fog_find_primary_sun(light_data, sun_idx, sun_ld);
+  const float sun_vol_fac = has_sun_sh ? max(sun_ld.power_factor.w, 0.0f) : 1.0f;
+  const float sun_phase = ve_vol_fog_dual_phase(dot(ray_dir, sun_dir), anisotropy);
+  const float3 sun_base = (has_sun && sun_vol_fac > 1e-5f) ?
+                              (srt.ve.sun_color_inscatter.rgb *
+                               (sun_energy * sun_vol_fac * 1.5f * sun_phase * sun_inscatter)) :
+                              float3(0.0f);
+
+  const uint vis_local = min(light_data.light_cull_buf.visible_count, 16u);
+  const uint active_light_mask = (vis_local > 0u) ?
+                                     ve_vol_fog_active_light_mask(
+                                         light_data,
+                                         vis_local,
+                                         cam_pos + ray_dir * t0,
+                                         ray_dir,
+                                         seg_len) :
+                                     0u;
+
+  const int kSteps = 48;
+  const float jitter = ve_vol_fog_jitter(h_pc, srt.ve.config.z);
+
+  float3 inscatter = float3(0.0f);
+  float transmittance = 1.0f;
+
+  for (int s = 0; s < kSteps; s++) {
+    float u = (float(s) + jitter) / float(kSteps);
+    float t, dt;
+    ve_vol_fog_step_params(t0, seg_len, kSteps, u, t, dt);
+    float3 P = cam_pos + ray_dir * t;
+
+    float h_above = max(P.z - base_h, 0.0f);
+    float h_atten = exp(-h_above * inv_h_span);
+    float sigma = fog_density * h_atten;
+    if (sigma <= 1e-6f) {
+      continue;
+    }
+
+    float3 step_light = sky_amb;
+    if (has_sun && sun_vol_fac > 1e-5f) {
+      float sun_vis = 1.0f;
+      if (has_sun_sh) {
+        sun_vis = rt_common::rt_trace_shadow_transmittance(
+            srt.scene_tlas, rt_bufs, gpu_RayFlagsTerminateOnFirstHit, P, 0.02f, sun_dir, 2000.0f);
+      }
+      float cloud_sh = expanse_sample_cloud_shadow(srt.ve, srt.cloud_shadow_tx, P);
+      step_light += sun_base * (sun_vis * cloud_sh);
+    }
+
+    if (active_light_mask != 0u) {
+      float3 loc_sum = float3(0.0f);
+      uint lmask = active_light_mask;
+      while (lmask != 0u) {
+        int li = findLSB(lmask);
+        lmask &= lmask - 1u;
+
+        LightData ld = light_data.light_buf[li];
+        LightVector lv = LightVector::get_shape_closest(ld, false, P);
+        float atten = light_attenuation_volume(ld, false, lv);
+        if (atten < 1e-4f) {
+          continue;
+        }
+        float l_vis = 1.0f;
+        if (ld.tilemap_index != LIGHT_NO_SHADOW) {
+          float l_tmax = max(lv.dist - 0.04f, 0.01f);
+          if (l_tmax > 0.02f) {
+            l_vis = rt_common::rt_trace_shadow_transmittance(
+                srt.scene_tlas, rt_bufs, gpu_RayFlagsTerminateOnFirstHit, P, 0.02f, lv.L, l_tmax);
+          }
+        }
+        float r_sq = square(ld.local.local.shape_radius);
+        float d_sq = square(lv.dist);
+        float geom_pow = 2.0f / max(1e-4f, d_sq + r_sq + lv.dist * sqrt(d_sq + r_sq));
+        if (ld.type == LIGHT_RECT || ld.type == LIGHT_ELLIPSE) {
+          geom_pow *= saturate(dot(ld.z_axis(), lv.L));
+        }
+        float p_val = ((ld.type == LIGHT_RECT || ld.type == LIGHT_ELLIPSE) ? ld.shape_power :
+                                                                             ld.point_power) *
+                      ld.power_factor.w;
+        float ph = ve_vol_fog_dual_phase(dot(ray_dir, lv.L), anisotropy);
+        loc_sum += ld.color * (p_val * geom_pow * atten * l_vis * ph);
+      }
+      step_light += loc_sum;
+    }
+
+    float step_trans = exp(-sigma * dt);
+    inscatter += transmittance * (fog_albedo * step_light) * (1.0f - step_trans);
+    transmittance *= step_trans;
+    if (transmittance < 0.005f) {
+      transmittance = 0.0f;
+      break;
+    }
+  }
+
+  inscatter *= fog_opacity;
+  transmittance = mix(1.0f, transmittance, fog_opacity);
+
+  float4 out_val = float4(max(inscatter, float3(0.0f)), saturate(transmittance));
+  if (any(isnan(out_val)) || any(isinf(out_val))) {
+    out_val = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  }
+  imageStoreFast(srt.out_vol_fog_img, h_pc, out_val);
+}
+
+[[compute, local_size(8, 8, 1)]]
+void vol_fog_temporal_comp([[resource_table]] const VolFogTemporalResources &srt,
+                           [[resource_table]] const draw::View &views,
+                           [[global_invocation_id]] const uint3 global_id)
+{
+  const int2 full_sz = int2(srt.ve.config.w, int(srt.ve.screen_time.x));
+  const int2 half_sz = max(int2(int(srt.ve.vol_fog_screen.x), int(srt.ve.vol_fog_screen.y)),
+                           int2(1));
+  const int2 h_pc = int2(global_id.xy);
+  if (h_pc.x >= half_sz.x || h_pc.y >= half_sz.y) {
+    return;
+  }
+
+  const float4 cur_raw = texelFetch(srt.raw_vol_fog_tx, h_pc, 0);
+  const float cur_z = texelFetch(srt.curr_depth_tx, h_pc, 0).r;
+  const bool is_sky = (cur_z < 0.0f);
+
+  /* Depth-consistent 3x3 spatial filter + neighborhood AABB (strictly never mixes sky & geometry). */
+  float4 nb_min = cur_raw;
+  float4 nb_max = cur_raw;
+  float4 filt_acc = cur_raw;
+  float filt_w = 1.0f;
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      if (dx == 0 && dy == 0) {
+        continue;
+      }
+      int2 nc = clamp(h_pc + int2(dx, dy), int2(0), half_sz - int2(1));
+      float nz = texelFetch(srt.curr_depth_tx, nc, 0).r;
+      bool n_sky = (nz < 0.0f);
+      if (n_sky != is_sky) {
+        continue;
+      }
+      float dw = 1.0f;
+      if (!is_sky) {
+        float dz = abs(nz - cur_z);
+        if (dz > max(0.08f * cur_z, 0.08f)) {
+          continue;
+        }
+        dw = exp(-dz / max(0.03f * cur_z, 0.02f));
+      }
+      float4 nv = texelFetch(srt.raw_vol_fog_tx, nc, 0);
+      nb_min = min(nb_min, nv);
+      nb_max = max(nb_max, nv);
+      float sw = (dx == 0 || dy == 0) ? 0.5f : 0.25f;
+      float w = sw * dw;
+      filt_acc += nv * w;
+      filt_w += w;
+    }
+  }
+  const float4 cur_filt = filt_acc / filt_w;
+
+  const bool has_hist = (srt.ve.config.x & VE_SHADER_FLAG_VOL_FOG_HAS_HIST) != 0;
+  if (!has_hist) {
+    imageStoreFast(srt.out_hist_img, h_pc, cur_filt);
+    return;
+  }
+
+  const int2 sample_pc = min(h_pc * 2, full_sz - int2(1));
+  const float2 uv = (float2(sample_pc) + 0.5f) / float2(max(full_sz, int2(1)));
+  const ViewMatrices view = views.get(0);
+  const float3 view_far = view.point_screen_to_view(float3(uv, 0.5f));
+  const float3 ray_dir = view.is_perspective() ?
+                             safe_normalize((view.viewinv * float4(view_far, 0.0f)).xyz) :
+                             -view.forward();
+  float3 P_reproj;
+  if (is_sky) {
+    P_reproj = view.position() + ray_dir * 1000.0f;
+  }
+  else {
+    float3 v_dir = view.is_perspective() ? safe_normalize(view_far) : float3(0.0f, 0.0f, -1.0f);
+    float3 v_pos = view.is_perspective() ? (v_dir * (cur_z / max(-v_dir.z, 1e-4f))) :
+                                           float3(view_far.xy, -cur_z);
+    P_reproj = view.point_view_to_world(v_pos);
+  }
+
+  float4 prev_clip = srt.ve.history_persmat * float4(P_reproj, 1.0f);
+  if (prev_clip.w <= 1e-5f) {
+    imageStoreFast(srt.out_hist_img, h_pc, cur_filt);
+    return;
+  }
+  float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+  if (any(lessThan(prev_uv, float2(0.0f))) || any(greaterThan(prev_uv, float2(1.0f)))) {
+    imageStoreFast(srt.out_hist_img, h_pc, cur_filt);
+    return;
+  }
+
+  /* Depth-aware bilinear reprojection from previous half-res frame. */
+  float2 pf = prev_uv * float2(half_sz) - 0.5f;
+  int2 p0 = int2(floor(pf));
+  float2 frac_p = clamp(pf - float2(p0), float2(0.0f), float2(1.0f));
+  float4 h_acc = float4(0.0f);
+  float h_w = 0.0f;
+  for (int dy = 0; dy <= 1; dy++) {
+    for (int dx = 0; dx <= 1; dx++) {
+      int2 pc_h = clamp(p0 + int2(dx, dy), int2(0), half_sz - int2(1));
+      float pz = texelFetch(srt.prev_depth_tx, pc_h, 0).r;
+      bool p_sky = (pz < 0.0f);
+      if (p_sky != is_sky) {
+        continue;
+      }
+      float dw = 1.0f;
+      if (!is_sky) {
+        float dz = abs(pz - cur_z);
+        if (dz > max(0.06f * cur_z, 0.06f)) {
+          continue;
+        }
+        dw = exp(-dz / max(0.03f * cur_z, 0.02f));
+      }
+      float bw = (dx == 0 ? (1.0f - frac_p.x) : frac_p.x) *
+                 (dy == 0 ? (1.0f - frac_p.y) : frac_p.y);
+      float w = bw * dw;
+      h_acc += texelFetch(srt.prev_vol_fog_tx, pc_h, 0) * w;
+      h_w += w;
+    }
+  }
+
+  if (h_w <= 1e-4f) {
+    imageStoreFast(srt.out_hist_img, h_pc, cur_filt);
+    return;
+  }
+
+  float4 hist = h_acc / h_w;
+  float4 pad = (nb_max - nb_min) * 0.05f;
+  hist = clamp(hist, max(nb_min - pad, float4(0.0f)), nb_max + pad);
+  float4 blended = mix(hist, cur_filt, 0.14f);
+  if (any(isnan(blended)) || any(isinf(blended))) {
+    blended = cur_filt;
+  }
+  blended.xyz = max(blended.xyz, float3(0.0f));
+  blended.w = saturate(blended.w);
+  imageStoreFast(srt.out_hist_img, h_pc, blended);
 }
 
 [[compute, local_size(8, 8, 1)]]
@@ -3399,70 +3743,105 @@ void vol_fog_resolve_comp([[resource_table]] VolFogResolveResources &srt,
     return;
   }
 
+  const float fog_density = max(srt.ve.fog_color_density.w, 0.0f);
+  const float fog_opacity = clamp(srt.ve.fog_sky_ambient_opacity.w, 0.0f, 1.0f);
+  if (fog_density <= 1e-5f || fog_opacity <= 1e-4f) {
+    return;
+  }
+
   const int2 half_sz = max(int2(int(srt.ve.vol_fog_screen.x), int(srt.ve.vol_fog_screen.y)),
                            int2(1));
-  const float2 h_pos = float2(pc) * 0.5f;
-  const int2 base_h = int2(floor(h_pos));
-  const float2 f = h_pos - float2(base_h);
-
-  float4 taps[4];
-  bool any_fog = false;
-  for (int dy = 0; dy <= 1; dy++) {
-    for (int dx = 0; dx <= 1; dx++) {
-      const int2 hc = clamp(base_h + int2(dx, dy), int2(0), half_sz - int2(1));
-      const float4 tap = texelFetch(srt.vol_fog_tx, hc, 0);
-      taps[dy * 2 + dx] = tap;
-      if (any(notEqual(tap.xyz, float3(0.0f))) || tap.w < 0.9999f) {
-        any_fog = true;
-      }
-    }
-  }
-  if (!any_fog) {
+  const float raw_d = texelFetch(srt.depth_tx, pc, 0).r;
+  const bool is_sky = (raw_d <= 0.0f);
+  const bool affect_sky = (srt.ve.config.x & VE_SHADER_FLAG_FOG_AFFECT_SKY) != 0;
+  if (is_sky && !affect_sky) {
     return;
   }
 
   const ViewMatrices view = views.get(0);
-  const float raw_d = texelFetch(srt.depth_tx, pc, 0).r;
-  const bool is_sky = (raw_d <= 0.0f);
-  const float z_full = ve_vol_fog_linear_depth(view, raw_d);
+  const float z_full = is_sky ? -1.0f : ve_vol_fog_linear_depth(view, raw_d);
 
+  /* Strict 3x3 depth-aware bilateral upsample (zero cross-bleed between sky & foreground geometry). */
+  const int2 center_h = clamp(pc / 2, int2(0), half_sz - int2(1));
   float4 acc = float4(0.0f);
   float w_sum = 0.0f;
   float best_dz = 1e30f;
   float4 best_tap = float4(0.0f, 0.0f, 0.0f, 1.0f);
+  bool found_same_class = false;
 
-  for (int dy = 0; dy <= 1; dy++) {
-    for (int dx = 0; dx <= 1; dx++) {
-      const int2 hc = clamp(base_h + int2(dx, dy), int2(0), half_sz - int2(1));
+  for (int dy = -1; dy <= 1; dy++) {
+    for (int dx = -1; dx <= 1; dx++) {
+      const int2 hc = clamp(center_h + int2(dx, dy), int2(0), half_sz - int2(1));
+      const float z_tap = texelFetch(srt.vol_fog_depth_tx, hc, 0).r;
+      const bool tap_sky = (z_tap < 0.0f);
+      if (is_sky != tap_sky) {
+        continue;
+      }
+      const float4 tap = texelFetch(srt.vol_fog_tx, hc, 0);
       const int2 spc = min(hc * 2, full_sz - int2(1));
-      const float tap_raw_d = texelFetch(srt.depth_tx, spc, 0).r;
-      const bool tap_sky = (tap_raw_d <= 0.0f);
-      const float4 tap = taps[dy * 2 + dx];
-
-      const float bw = (dx == 0 ? (1.0f - f.x) : f.x) * (dy == 0 ? (1.0f - f.y) : f.y);
+      const float2 dpx = float2(pc - spc);
+      const float sw = exp(-dot(dpx, dpx) * 0.35f);
       float dw = 1.0f;
       float dz = 0.0f;
-      if (is_sky != tap_sky) {
-        dw = 1e-4f;
-        dz = 1e6f;
-      }
-      else if (!is_sky) {
-        const float z_tap = ve_vol_fog_linear_depth(view, tap_raw_d);
+      if (!is_sky) {
         dz = abs(z_full - z_tap);
-        dw = exp(-dz / max(0.08f * z_full, 0.05f));
+        if (dz < best_dz) {
+          best_dz = dz;
+          best_tap = tap;
+          found_same_class = true;
+        }
+        if (dz > max(0.15f * z_full, 0.15f)) {
+          continue;
+        }
+        dw = exp(-dz / max(0.025f * z_full, 0.02f));
       }
-
-      if (dz < best_dz) {
-        best_dz = dz;
+      else if (!found_same_class) {
+        best_dz = 0.0f;
         best_tap = tap;
+        found_same_class = true;
       }
-      const float w = bw * dw;
+      const float w = sw * dw;
       acc += tap * w;
       w_sum += w;
     }
   }
 
-  const float4 fog = (w_sum > 1e-5f) ? (acc / w_sum) : best_tap;
+  float4 fog;
+  if (w_sum > 1e-5f) {
+    fog = acc / w_sum;
+  }
+  else if (found_same_class && (is_sky || best_dz < max(0.5f * z_full, 0.5f))) {
+    fog = best_tap;
+  }
+  else if (!is_sky) {
+    /* 1-pixel thin foreground geometry (twigs/wires) surrounded by sky: analytical ambient fog
+     * avoids pasting 200m of bright sky fog onto a 3m branch. */
+    const float d_std = reverse_z::read(raw_d);
+    const float2 uv = (float2(pc) + 0.5f) / float2(max(full_sz, int2(1)));
+    const float3 hit_vs = view.point_screen_to_view(float3(uv, d_std));
+    const float scene_dist = view.is_perspective() ? length(hit_vs) : max(-hit_vs.z, 0.0f);
+    const float t0 = max(srt.ve.fog_dist.x, 0.0f);
+    const float max_d = max(srt.ve.fog_dist.z, t0 + 1.0f);
+    const float seg = max(min(scene_dist, max_d) - t0, 0.0f);
+    if (seg <= 1e-3f) {
+      return;
+    }
+    const float3 view_far = view.point_screen_to_view(float3(uv, 0.5f));
+    const float3 ray_dir = view.is_perspective() ?
+                               safe_normalize((view.viewinv * float4(view_far, 0.0f)).xyz) :
+                               -view.forward();
+    const float3 P_mid = view.position() + ray_dir * (t0 + seg * 0.5f);
+    const float base_h = srt.ve.fog_height.x;
+    const float height_span = max(srt.ve.fog_height.y - base_h, 0.5f);
+    const float sigma = fog_density * exp(-max(P_mid.z - base_h, 0.0f) * (2.5f / height_span));
+    const float T = mix(1.0f, exp(-sigma * seg), fog_opacity);
+    const float3 amb = ve_vol_fog_sky_ambient(srt.ve, ray_dir);
+    fog = float4(srt.ve.fog_color_density.rgb * amb * (1.0f - T), T);
+  }
+  else {
+    return;
+  }
+
   const float4 src = imageLoad(srt.color_img, pc);
   float3 out_rgb = src.xyz * fog.w + fog.xyz;
   if (any(isnan(out_rgb)) || any(isinf(out_rgb))) {
@@ -3552,5 +3931,7 @@ PipelineCompute eevee_visual_env_fog(eevee::visual_env::fog_comp);
 PipelineCompute eevee_visual_env_vol_fog_trace(
     eevee::visual_env::vol_fog_trace_comp,
     eevee::ShadowRenderConstants{.shadow_random = false, .shadow_static_noise = false});
+PipelineCompute eevee_visual_env_vol_fog_trace_rt(eevee::visual_env::vol_fog_trace_rt_comp);
+PipelineCompute eevee_visual_env_vol_fog_temporal(eevee::visual_env::vol_fog_temporal_comp);
 PipelineCompute eevee_visual_env_vol_fog_resolve(eevee::visual_env::vol_fog_resolve_comp);
 PipelineCompute eevee_visual_env_vol_fog_tag(eevee::visual_env::vol_fog_tag_comp);

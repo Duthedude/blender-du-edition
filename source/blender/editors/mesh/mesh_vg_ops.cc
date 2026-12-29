@@ -22,6 +22,8 @@
 #include "DNA_mesh_types.h"
 #include "DNA_object_types.h"
 
+#include "DRW_post_process.hh"
+
 #include "ED_object.hh"
 #include "ED_screen.hh"
 
@@ -171,6 +173,7 @@ static wmOperatorStatus vg_restore_all_exec(bContext *C, wmOperator * /*op*/)
     return OPERATOR_CANCELLED;
   }
   bool any_restored = false;
+  bool any_obj_changed = false;
   for (Mesh &mesh : bmain->meshes) {
     if (BKE_mesh_vg_is_enabled(&mesh)) {
       if (BKE_mesh_vg_restore(bmain, &mesh, nullptr)) {
@@ -180,14 +183,25 @@ static wmOperatorStatus vg_restore_all_exec(bContext *C, wmOperator * /*op*/)
       }
     }
   }
-  if (any_restored) {
-    for (Object &ob : bmain->objects) {
-      if (ob.type == OB_MESH) {
-        DEG_id_tag_update(&ob.id, ID_RECALC_GEOMETRY);
-      }
+  for (Object &ob : bmain->objects) {
+    if (ob.type != OB_MESH) {
+      continue;
     }
+    const bool had_vg_flag = (ob.visibility_flag & (OB_VG_STATIC_ON | OB_VG_STATIC_OFF)) != 0;
+    if (had_vg_flag) {
+      ob.visibility_flag &= ~(OB_VG_STATIC_ON | OB_VG_STATIC_OFF);
+      DEG_id_tag_update(&ob.id, ID_RECALC_SYNC_TO_EVAL | ID_RECALC_SHADING);
+      any_obj_changed = true;
+    }
+    else if (any_restored) {
+      DEG_id_tag_update(&ob.id, ID_RECALC_GEOMETRY);
+    }
+  }
+  DRW_vg_pool_clear_cpu_and_cancel();
+  if (any_restored || any_obj_changed) {
     WM_event_add_notifier(C, NC_OBJECT | ND_DRAW, nullptr);
   }
+  WM_event_add_notifier(C, NC_SCENE | ND_OB_VISIBLE, CTX_data_scene(C));
   return OPERATOR_FINISHED;
 }
 

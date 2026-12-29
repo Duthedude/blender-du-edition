@@ -29,6 +29,8 @@ class RayTracedAO {
   bool valid_history_ = false;
   int svgf_iterations_ = 4;
   int progressive_count_ = 0;
+  uint64_t last_scene_geom_hash_ = 0;
+  bool has_scene_hash_ = false;
   int2 history_extent_ = int2(0);
   uint32_t frame_counter_ = 0;
   float4x4 history_persmat_ = float4x4::identity();
@@ -49,8 +51,8 @@ class RayTracedAO {
   TextureFromPool raw_ao_tx_ = {"rtao_raw_tx"};
   TextureFromPool guide_ns_tx_ = {"rtao_guide_ns_tx"};
   TextureFromPool atrous_tmp_tx_ = {"rtao_atrous_tmp_tx"};
-  TextureFromPool bent_ping_tx_ = {"rtao_bent_ping_tx"};
-  TextureFromPool bent_pong_tx_ = {"rtao_bent_pong_tx"};
+  TextureFromPool bent_tmp_tx_ = {"rtao_bent_tmp_tx"};
+  TextureFromPool resolved_bent_tx_ = {"rtao_resolved_bent_tx"};
   TextureFromPool resolved_ao_tx_ = {"rtao_resolved_tx"};
 
   gpu::Texture *hist_read_ptr_ = nullptr;
@@ -91,6 +93,7 @@ class RayTracedAO {
   void init();
   void sync();
   void render(View &view, int2 extent);
+  void release_ao_frame();
   void release_frame();
   void free_history();
 
@@ -109,9 +112,19 @@ class RayTracedAO {
     return &resolved_ao_tx_;
   }
 
+  gpu::Texture **resolved_bent_tx()
+  {
+    return &resolved_bent_tx_;
+  }
+
   gpu::Texture **dummy_white_tx()
   {
     return &dummy_white_tx_;
+  }
+
+  gpu::Texture **dummy_bent_tx()
+  {
+    return &dummy_bent_rw_tx_;
   }
 
   float intensity() const

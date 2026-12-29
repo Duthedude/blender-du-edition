@@ -24,6 +24,7 @@
 #include "DNA_mesh_types.h"
 #include "DNA_meta_types.h"
 #include "DNA_modifier_types.h"
+#include "DNA_node_types.h"
 #include "DNA_object_force_types.h"
 #include "DNA_object_types.h"
 #include "DNA_pointcloud_types.h"
@@ -33,6 +34,7 @@
 
 #include "BLI_array_utils.hh"
 #include "BLI_bounds.hh"
+#include "BLI_fileops.hh"
 #include "BLI_ghash.hh"
 #include "BLI_listbase.hh"
 #include "BLI_math_color_c.hh"
@@ -40,6 +42,7 @@
 #include "BLI_math_matrix_types.hh"
 #include "BLI_math_rotation_c.hh"
 #include "BLI_math_vector_types.hh"
+#include "BLI_path_utils.hh"
 #include "BLI_rand.hh"
 #include "BLI_string.hh"
 #include "BLI_string_utf8.hh"
@@ -52,6 +55,7 @@
 #include "BKE_action.hh"
 #include "BKE_anim_data.hh"
 #include "BKE_anonymous_attribute_id.hh"
+#include "BKE_appdir.hh"
 #include "BKE_armature.hh"
 #include "BKE_attribute.h"
 #include "BKE_camera.h"
@@ -72,6 +76,7 @@
 #include "BKE_geometry_set_instances.hh"
 #include "BKE_global.hh"
 #include "BKE_grease_pencil.hh"
+#include "BKE_image.hh"
 #include "BKE_key.hh"
 #include "BKE_lattice.hh"
 #include "BKE_layer.hh"
@@ -91,6 +96,9 @@
 #include "BKE_modifier.hh"
 #include "BKE_nla.hh"
 #include "BKE_node.hh"
+#include "BKE_node_legacy_types.hh"
+#include "BKE_node_runtime.hh"
+#include "BKE_node_tree_update.hh"
 #include "BKE_object.hh"
 #include "BKE_object_types.hh"
 #include "BKE_paint.hh"
@@ -714,6 +722,134 @@ static bool object_can_have_lattice_modifier(const Object *ob)
               OB_LATTICE);
 }
 
+void assign_default_mesh_material(Main *bmain, Object *ob)
+{
+  if (bmain == nullptr || ob == nullptr || ob->type != OB_MESH || ob->data == nullptr) {
+    return;
+  }
+  if ((U.flag & USER_DEFAULT_MESH_MATERIAL) == 0) {
+    return;
+  }
+  Mesh *mesh = id_cast<Mesh *>(ob->data);
+  if (mesh->totcol > 0 || ob->totcol > 0) {
+    return;
+  }
+
+  /* Resolve texture path: user override or built-in datafiles/default_materials/Proto_GridBox_Color.png. */
+  char tex_path[FILE_MAX] = "";
+  if (U.default_mesh_material_image[0] != '\0') {
+    STRNCPY(tex_path, U.default_mesh_material_image);
+    BLI_path_abs(tex_path, BKE_main_blendfile_path(bmain));
+  }
+  else {
+    const std::optional<std::string> data_dir = BKE_appdir_folder_id(BLENDER_DATAFILES,
+                                                                     "default_materials");
+    if (data_dir.has_value()) {
+      BLI_path_join(tex_path, sizeof(tex_path), data_dir->c_str(), "Proto_GridBox_Color.png");
+    }
+  }
+  const bool has_tex_file = (tex_path[0] != '\0') && BLI_exists(tex_path);
+
+  /* Reuse shared "Proto_GridBox" material if already present in Main. */
+  Material *mat = id_cast<Material *>(
+      BKE_libblock_find_name(bmain, ID_MA, "Proto_GridBox"));
+  bool newly_created = false;
+  if (mat == nullptr) {
+    mat = BKE_material_add(bmain, "Proto_GridBox");
+    if (mat == nullptr) {
+      return;
+    }
+    newly_created = true;
+    mat->roughness = 1.0f;
+    bNodeTree *ntree = mat->nodetree;
+    if (ntree != nullptr) {
+      bNode *out_node = bke::node_add_static_node(nullptr, *ntree, SH_NODE_OUTPUT_MATERIAL);
+      bNode *bsdf_node = bke::node_add_static_node(nullptr, *ntree, SH_NODE_BSDF_PRINCIPLED);
+      bNode *tex_node = bke::node_add_static_node(nullptr, *ntree, SH_NODE_TEX_IMAGE);
+      bNode *tri_node = bke::node_add_static_node(nullptr, *ntree, SH_NODE_TRIPLANAR);
+
+      out_node->location[0] = 300.0f;
+      out_node->location[1] = 300.0f;
+      out_node->flag |= NODE_DO_OUTPUT;
+      bsdf_node->location[0] = 0.0f;
+      bsdf_node->location[1] = 300.0f;
+      tex_node->location[0] = -320.0f;
+      tex_node->location[1] = 300.0f;
+      tri_node->location[0] = -620.0f;
+      tri_node->location[1] = 300.0f;
+
+      if (bNodeSocket *rough_s = bke::node_find_socket(*bsdf_node, SOCK_IN, "Roughness"_ustr)) {
+        if (rough_s->default_value != nullptr) {
+          static_cast<bNodeSocketValueFloat *>(rough_s->default_value)->value = 1.0f;
+        }
+      }
+      if (bNodeSocket *spec_s = bke::node_find_socket(
+              *bsdf_node, SOCK_IN, "Specular IOR Level"_ustr))
+      {
+        if (spec_s->default_value != nullptr) {
+          static_cast<bNodeSocketValueFloat *>(spec_s->default_value)->value = 0.5f;
+        }
+      }
+
+      if (has_tex_file) {
+        Image *ima = BKE_image_load_exists(bmain, tex_path);
+        if (ima != nullptr) {
+          tex_node->id = &ima->id;
+        }
+      }
+
+      bNodeSocket *tri_vec = bke::node_find_socket(*tri_node, SOCK_OUT, "Vector"_ustr);
+      bNodeSocket *tex_vec = bke::node_find_socket(*tex_node, SOCK_IN, "Vector"_ustr);
+      bNodeSocket *tex_col = bke::node_find_socket(*tex_node, SOCK_OUT, "Color"_ustr);
+      bNodeSocket *bsdf_bc = bke::node_find_socket(*bsdf_node, SOCK_IN, "Base Color"_ustr);
+      bNodeSocket *bsdf_out = bke::node_find_socket(*bsdf_node, SOCK_OUT, "BSDF"_ustr);
+      bNodeSocket *out_surf = bke::node_find_socket(*out_node, SOCK_IN, "Surface"_ustr);
+
+      if (tri_vec && tex_vec) {
+        bke::node_add_link(*ntree, *tri_node, *tri_vec, *tex_node, *tex_vec);
+      }
+      if (tex_col && bsdf_bc) {
+        bke::node_add_link(*ntree, *tex_node, *tex_col, *bsdf_node, *bsdf_bc);
+      }
+      if (bsdf_out && out_surf) {
+        bke::node_add_link(*ntree, *bsdf_node, *bsdf_out, *out_node, *out_surf);
+      }
+      BKE_ntree_update_after_single_tree_change(*bmain, *ntree);
+    }
+  }
+  else if (has_tex_file && mat->nodetree != nullptr) {
+    /* Keep existing Proto_GridBox synchronized if user changed default_mesh_material_image. */
+    mat->nodetree->ensure_topology_cache();
+    for (bNode *node : mat->nodetree->all_nodes()) {
+      if (node->type_legacy == SH_NODE_TEX_IMAGE) {
+        char cur_abs[FILE_MAX] = "";
+        if (node->id != nullptr) {
+          const auto *cur_ima = reinterpret_cast<const Image *>(node->id);
+          STRNCPY(cur_abs, cur_ima->filepath);
+          BLI_path_abs(cur_abs, ID_BLEND_PATH(bmain, &cur_ima->id));
+        }
+        if (BLI_path_cmp(cur_abs, tex_path) != 0) {
+          Image *new_ima = BKE_image_load_exists(bmain, tex_path);
+          if (new_ima != nullptr) {
+            if (node->id != nullptr) {
+              id_us_min(node->id);
+            }
+            node->id = &new_ima->id;
+            BKE_ntree_update_after_single_tree_change(*bmain, *mat->nodetree);
+          }
+        }
+        break;
+      }
+    }
+  }
+
+  BKE_object_material_assign(bmain, ob, mat, 1, BKE_MAT_ASSIGN_USERPREF);
+  if (newly_created) {
+    /* BKE_material_add starts with us=1 and BKE_object_material_assign increments to 2. */
+    id_us_min(&mat->id);
+  }
+}
+
 /* for object add operator */
 static wmOperatorStatus object_add_exec(bContext *C, wmOperator *op)
 {
@@ -726,6 +862,9 @@ static wmOperatorStatus object_add_exec(bContext *C, wmOperator *op)
   radius = RNA_float_get(op->ptr, "radius");
   Object *ob = add_type(
       C, RNA_enum_get(op->ptr, "type"), nullptr, loc, rot, enter_editmode, local_view_bits);
+  if (ob->type == OB_MESH) {
+    assign_default_mesh_material(CTX_data_main(C), ob);
+  }
 
   if (ob->type == OB_LATTICE) {
     /* lattice is a special case!

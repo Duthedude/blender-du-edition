@@ -13,6 +13,7 @@
 #include "GPU_texture.hh"
 
 #include "vk_backend.hh"
+#include "vk_context.hh"
 #include "vk_debug.hh"
 #include "vk_device.hh"
 #include "vk_texture.hh"
@@ -143,11 +144,17 @@ void VKBindlessTextureTable::begin_frame()
     std::scoped_lock lock(mutex_);
     frame_textures_.clear();
     cutout_textures_.clear();
-    need_wrap = (next_slot_ > MAX_BINDLESS_TEXTURES - 512) && free_slots_.is_empty();
+    const uint32_t avail_slots = (MAX_BINDLESS_TEXTURES - next_slot_) +
+                                 uint32_t(free_slots_.size());
+    need_wrap = (avail_slots < 1024u);
   }
   if (need_wrap) {
-    /* Wait for in-flight GPU work before resetting slots so active descriptors are never
-     * overwritten mid-draw. Wait outside mutex_ to prevent deadlock with submission thread. */
+    /* Flush any queued render-graph work before waiting idle so pending draws complete before
+     * descriptors are reset. Wait outside mutex_ to prevent deadlock with submission thread. */
+    if (VKContext *ctx = VKContext::get()) {
+      ctx->flush_render_graph(RenderGraphFlushFlags::SUBMIT |
+                              RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
+    }
     VKBackend::get().device.wait_queue_idle();
     std::scoped_lock lock(mutex_);
     slot_map_.clear();
@@ -166,12 +173,18 @@ int VKBindlessTextureTable::register_texture(VKDevice &device,
     return -1;
   }
   VKTexture *vk_tex = static_cast<VKTexture *>(tex);
-  if (vk_tex->type_ != GPU_TEXTURE_2D || vk_tex->device_format_get() == TextureFormat::Invalid) {
+  if ((vk_tex->type_ != GPU_TEXTURE_2D && vk_tex->type_ != GPU_TEXTURE_2D_ARRAY) ||
+      vk_tex->device_format_get() == TextureFormat::Invalid)
+  {
     return -1;
   }
 
-  VkImageView view = vk_tex->image_view_get(VKImageViewArrayed::DONT_CARE, VKImageViewFlags::DEFAULT)
-                         .vk_handle();
+  /* Bind tile 0 of GPU_TEXTURE_2D_ARRAY (UDIM images) as a non-arrayed 2D view so bindless
+   * sampler2D hits never fail on UDIM textures. */
+  const VKImageViewArrayed arrayed_mode = (vk_tex->type_ == GPU_TEXTURE_2D_ARRAY) ?
+                                              VKImageViewArrayed::NOT_ARRAYED :
+                                              VKImageViewArrayed::DONT_CARE;
+  VkImageView view = vk_tex->image_view_get(arrayed_mode, VKImageViewFlags::DEFAULT).vk_handle();
   if (view == VK_NULL_HANDLE) {
     return -1;
   }

@@ -34,6 +34,7 @@ namespace blender::eevee {
 #define RTGI_FLAG_RESTIR_VALID_HIST (1 << 11)
 #define RTGI_FLAG_FINAL_PASS (1 << 12)
 #define RTGI_FLAG_BYPASS_DENOISE (1 << 13)
+#define RTGI_FLAG_SCENE_DYNAMIC (1 << 14)
 
 struct [[host_shared]] RTGIData {
   float4x4 history_persmat;

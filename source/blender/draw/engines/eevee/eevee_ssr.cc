@@ -147,6 +147,8 @@ void ScreenSpaceReflections::ensure_dummy_textures()
   float4 zero(0.0f);
   dummy_zero_tx_.ensure_2d(
       gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1, 1), GPU_TEXTURE_USAGE_SHADER_READ, zero);
+  dummy_bent_tx_.ensure_2d(
+      gpu::TextureFormat::SFLOAT_16_16, int2(1, 1), GPU_TEXTURE_USAGE_SHADER_READ, zero);
   if (dummy_u32_arr_tx_.ensure_2d_array(
           gpu::TextureFormat::UINT_32, int2(1, 1), 1, GPU_TEXTURE_USAGE_SHADER_READ))
   {
@@ -337,9 +339,13 @@ void ScreenSpaceReflections::sync()
     flags |= SSR_FLAG_DEBUG_HIT_DIST;
   }
 
+  const bool has_bent_ao = inst_.rtao.enabled() || inst_.ssao.enabled();
+  const float spec_probe_bend = has_bent_ao ?
+                                    inst_.uniform_data.data.clamp.bent_specular_amount :
+                                    0.0f;
   data_.params0 = float4(intensity, max_rough, max_dist, thickness);
   data_.params1 = float4(denoiser_rad, normal_bias, edge_fade, clamp_val);
-  data_.params2 = float4(amb_dimmer, 0.92f, 0.0f, 0.0f);
+  data_.params2 = float4(amb_dimmer, 0.92f, spec_probe_bend, 0.0f);
   data_.config = int4(mode_, sample_count, max_steps, flags);
   data_.extra = int4(res_scale, int(frame_counter_), max_accum, 0);
 
@@ -427,6 +433,11 @@ void ScreenSpaceReflections::sync()
   trace_ps_.bind_texture("prev_res_pos_tx", &res_pos_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_rad_tx", &res_rad_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_meta_tx", &res_meta_prev_ptr_, nearest_clamp);
+  trace_ps_.bind_texture("bent_normal_tx",
+                         has_bent_ao ? (inst_.rtao.enabled() ? inst_.rtao.resolved_bent_tx() :
+                                                               inst_.ssao.resolved_bent_tx()) :
+                                       &dummy_bent_tx_,
+                         nearest_clamp);
   trace_ps_.bind_resources(inst_.lights);
   trace_ps_.bind_resources(inst_.sphere_probes);
   trace_ps_.bind_resources(inst_.volume_probes);

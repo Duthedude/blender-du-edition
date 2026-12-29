@@ -11,6 +11,7 @@
 
 #include "BKE_virtual_geometry.hh"
 #include "DNA_mesh_types.h"
+#include "DRW_post_process.hh"
 #include "GPU_storage_buffer.hh"
 
 #include "draw_vg_pool.hh"
@@ -27,12 +28,14 @@ struct VGAsyncState {
   std::vector<std::shared_ptr<bke::vg::VGFileView>> completed;
   std::vector<uint64_t> failed;
   int active_workers = 0;
+  uint64_t generation = 0;
 };
 
 static void vg_async_worker_loop(std::shared_ptr<VGAsyncState> state)
 {
   for (;;) {
     bke::vg::VGRawMeshSnapshot job;
+    uint64_t job_gen = 0;
     {
       std::lock_guard<std::mutex> lock(state->mutex);
       if (state->pending.empty()) {
@@ -41,6 +44,7 @@ static void vg_async_worker_loop(std::shared_ptr<VGAsyncState> state)
       }
       job = std::move(state->pending.front());
       state->pending.pop_front();
+      job_gen = state->generation;
     }
 
     const uint64_t hash = job.content_hash;
@@ -48,6 +52,9 @@ static void vg_async_worker_loop(std::shared_ptr<VGAsyncState> state)
 
     {
       std::lock_guard<std::mutex> lock(state->mutex);
+      if (state->generation != job_gen) {
+        continue;
+      }
       if (view && !view->clusters.is_empty() && !view->pages_blob.is_empty()) {
         state->completed.push_back(std::move(view));
       }
@@ -65,8 +72,30 @@ VGPagedPool::~VGPagedPool()
   free_buffers();
 }
 
+void VGPagedPool::clear_cpu_and_cancel()
+{
+  if (async_state_) {
+    std::lock_guard<std::mutex> lock(async_state_->mutex);
+    async_state_->generation++;
+    async_state_->pending.clear();
+    async_state_->completed.clear();
+    async_state_->failed.clear();
+  }
+  cpu_cluster_words_.clear_and_shrink();
+  cpu_data_words_.clear_and_shrink();
+  entries_.clear();
+  failed_hashes_.clear();
+  in_flight_hashes_.clear();
+  gpu_dirty_ = false;
+  needs_evict_next_frame_ = false;
+  just_uploaded_auto_ = false;
+  pending_gpu_free_ = true;
+}
+
 void VGPagedPool::free_buffers()
 {
+  clear_cpu_and_cancel();
+  pending_gpu_free_ = false;
   if (clusters_ssbo_ != nullptr) {
     GPU_storagebuf_free(clusters_ssbo_);
     clusters_ssbo_ = nullptr;
@@ -93,8 +122,14 @@ const VGPoolEntry *VGPagedPool::ingest_view(uint64_t hash, const bke::vg::VGFile
   const size_t add_bytes = size_t(view.clusters.size()) * sizeof(bke::vg::VGClusterHeader) +
                            size_t(view.pages_blob.size()) * sizeof(uint32_t);
   if (used_bytes() + add_bytes > budget_bytes_) {
-    /* Defer pool reset to start of next frame so current frame instance offsets remain valid. */
-    needs_evict_next_frame_ = true;
+    /* Only schedule next-frame eviction if stale entries exist to reclaim; avoids wiping 100%
+     * of active meshes every single frame when a single scene exceeds the nominal pool budget. */
+    for (const auto &kv : entries_) {
+      if (kv.second.last_used_frame + 1 < frame_counter_) {
+        needs_evict_next_frame_ = true;
+        break;
+      }
+    }
     return nullptr;
   }
 
@@ -164,10 +199,47 @@ void VGPagedPool::begin_frame(size_t budget_bytes)
   budget_bytes_ = std::max<size_t>(budget_bytes, 64ull * 1024ull * 1024ull);
 
   if (needs_evict_next_frame_) {
-    entries_.clear();
-    cpu_cluster_words_.clear();
-    cpu_data_words_.clear();
-    gpu_dirty_ = true;
+    /* Compact only stale entries not used on the previous frame (true LRU compaction). */
+    Vector<uint32_t> new_clusters;
+    Vector<uint32_t> new_data;
+    std::map<uint64_t, VGPoolEntry> new_entries;
+    for (const auto &kv : entries_) {
+      const VGPoolEntry &old_e = kv.second;
+      if (old_e.last_used_frame + 1 < frame_counter_) {
+        continue;
+      }
+      VGPoolEntry e = old_e;
+      e.cluster_base = uint32_t(new_clusters.size() / VG_CLUSTER_U32_STRIDE);
+      e.data_word_base = uint32_t(new_data.size());
+      const int64_t d_delta = int64_t(e.data_word_base) - int64_t(old_e.data_word_base);
+      const size_t dst_c = new_clusters.size();
+      new_clusters.resize(dst_c + size_t(e.cluster_count) * VG_CLUSTER_U32_STRIDE);
+      for (uint32_t i = 0; i < e.cluster_count; i++) {
+        bke::vg::VGClusterHeader ch;
+        std::memcpy(&ch,
+                    cpu_cluster_words_.data() +
+                        size_t(old_e.cluster_base + i) * VG_CLUSTER_U32_STRIDE,
+                    sizeof(ch));
+        ch.pos_word_offset = uint32_t(int64_t(ch.pos_word_offset) + d_delta);
+        ch.attr_word_offset = uint32_t(int64_t(ch.attr_word_offset) + d_delta);
+        ch.index_word_offset = uint32_t(int64_t(ch.index_word_offset) + d_delta);
+        std::memcpy(new_clusters.data() + dst_c + size_t(i) * VG_CLUSTER_U32_STRIDE,
+                    &ch,
+                    sizeof(ch));
+      }
+      const size_t dst_d = new_data.size();
+      new_data.resize(dst_d + size_t(e.data_word_count));
+      std::memcpy(new_data.data() + dst_d,
+                  cpu_data_words_.data() + size_t(old_e.data_word_base),
+                  size_t(e.data_word_count) * sizeof(uint32_t));
+      new_entries.emplace(kv.first, e);
+    }
+    if (new_entries.size() < entries_.size()) {
+      entries_ = std::move(new_entries);
+      cpu_cluster_words_ = std::move(new_clusters);
+      cpu_data_words_ = std::move(new_data);
+      gpu_dirty_ = true;
+    }
     needs_evict_next_frame_ = false;
   }
 
@@ -322,3 +394,12 @@ VGPagedPool &vg_paged_pool_get()
 }
 
 }  // namespace blender::draw::vg
+
+namespace blender {
+
+void DRW_vg_pool_clear_cpu_and_cancel()
+{
+  draw::vg::vg_paged_pool_get().clear_cpu_and_cancel();
+}
+
+}  // namespace blender

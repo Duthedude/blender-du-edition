@@ -50,6 +50,12 @@ struct VGPoint {
   float4 tangent;
 };
 
+struct RTBakePoint {
+  float3 uv;
+  float3 orco;
+  float4 tangent;
+};
+
 struct VolumePoint {
   float3 lP;
   /* Default derived from local position. */

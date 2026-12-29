@@ -59,6 +59,7 @@ class VisualEnvironment {
   bool cloud_shadows_enabled_ = false;
   bool fog_enabled_ = false;
   bool vol_fog_enabled_ = false;
+  bool vol_fog_rt_enabled_ = false;
   bool vol_fog_tag_enabled_ = false;
   int sun_count_ = 0;
   bool prev_sun_active_ = false;
@@ -129,6 +130,20 @@ class VisualEnvironment {
   float prev_time_sec_ = 0.0f;
   bool has_prev_time_ = false;
 
+  /* Zero-copy ping-pong history for temporal half-res Volumetric Fog. */
+  draw::Texture vol_fog_hist_tx_[2] = {{"VE_VolFogHist0"}, {"VE_VolFogHist1"}};
+  draw::Texture vol_fog_depth_hist_tx_[2] = {{"VE_VolFogDepth0"}, {"VE_VolFogDepth1"}};
+  gpu::Texture *vol_fog_hist_read_ptr_ = nullptr;
+  gpu::Texture *vol_fog_hist_write_ptr_ = nullptr;
+  gpu::Texture *vol_fog_depth_read_ptr_ = nullptr;
+  gpu::Texture *vol_fog_depth_write_ptr_ = nullptr;
+  int vol_fog_hist_idx_ = 0;
+  int2 vol_fog_hist_extent_ = int2(0);
+  bool vol_fog_hist_valid_ = false;
+  uint64_t vol_fog_hash_ = 0;
+  uint64_t prev_vol_fog_hash_ = 0;
+  float4x4 vol_fog_history_persmat_ = float4x4::identity();
+
   PassSimple pbr_sky_pass_ = {"VisualEnvPbrSky"};
   PassSimple pbr_sky_probe_pass_ = {"VisualEnvPbrSkyProbe"};
   PassSimple clouds_probe_overlay_pass_ = {"VisualEnvCloudsProbeOverlay"};
@@ -141,11 +156,15 @@ class VisualEnvironment {
   PassSimple clouds_composite_pass_ = {"VisualEnvCloudsComposite"};
   PassSimple fog_pass_ = {"VisualEnvFog"};
   PassSimple vol_fog_trace_pass_ = {"VisualEnvVolFogTrace"};
+  PassSimple vol_fog_trace_rt_pass_ = {"VisualEnvVolFogTraceRT"};
+  PassSimple vol_fog_temporal_pass_ = {"VisualEnvVolFogTemporal"};
   PassSimple vol_fog_resolve_pass_ = {"VisualEnvVolFogResolve"};
   int3 dispatch_size_ = int3(1);
   int3 trace_dispatch_size_ = int3(1);
   int3 vol_fog_half_dispatch_size_ = int3(1);
   int3 vol_fog_tag_dispatch_size_ = int3(1);
+  int cloud_band_y_ = 0;
+  int vol_fog_band_y_ = 0;
 
   void collect_suns();
   void ensure_cloud_noise_textures();
@@ -182,6 +201,7 @@ class VisualEnvironment {
 
   void init();
   void sync();
+  void end_sync();
   void set_view(View &view, int2 extent);
   void disable_tag_for_probe()
   {
@@ -271,6 +291,14 @@ class VisualEnvironment {
   bool vol_fog_enabled() const
   {
     return vol_fog_enabled_;
+  }
+  bool vol_fog_rt_enabled() const
+  {
+    return vol_fog_rt_enabled_;
+  }
+  bool vol_fog_uses_vsm() const
+  {
+    return vol_fog_enabled_ && !vol_fog_rt_enabled_;
   }
   bool enabled() const
   {

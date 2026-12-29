@@ -272,8 +272,12 @@ ccl_device_inline float4 ccl_triplanar_sample_2d(KernelGlobals kg,
   const bool is_normal = (normal_mode > 0);
   const bool is_dx = (normal_mode == 2 || normal_mode == 4);
 
+  /* Wrap UV to [0, 1) while preserving explicit screen-space derivatives (dx, dy) so UDIM tile
+   * 1001 images tile seamlessly across arbitrary world/object coordinates without missing tiles. */
+  const float2 uv_wrap = make_float2(uv.x - floorf(uv.x), uv.y - floorf(uv.y));
+
   if (!anti_tile || anti_jitter <= 1e-5f) {
-    const float4 c = svm_image_texture(kg, sd, id, dual2(uv, dx, dy), img_flags, missing_rgba);
+    const float4 c = svm_image_texture(kg, sd, id, dual2(uv_wrap, dx, dy), img_flags, missing_rgba);
     if (is_normal) {
       float3 tn = make_float3(c.x, c.y, c.z) * 2.0f - make_float3(1.0f);
       if (is_dx) {
@@ -316,11 +320,14 @@ ccl_device_inline float4 ccl_triplanar_sample_2d(KernelGlobals kg,
   const float a2 = (h2.z * 2.0f - 1.0f) * M_PI_F * anti_jitter;
   const float a3 = (h3.z * 2.0f - 1.0f) * M_PI_F * anti_jitter;
 
+  const float2 u1 = ccl_triplanar_rot2d(uv, a1) + make_float2(h1.x, h1.y) * anti_jitter;
+  const float2 u2 = ccl_triplanar_rot2d(uv, a2) + make_float2(h2.x, h2.y) * anti_jitter;
+  const float2 u3 = ccl_triplanar_rot2d(uv, a3) + make_float2(h3.x, h3.y) * anti_jitter;
   const float4 s1 = svm_image_texture(
       kg,
       sd,
       id,
-      dual2(ccl_triplanar_rot2d(uv, a1) + make_float2(h1.x, h1.y) * anti_jitter,
+      dual2(make_float2(u1.x - floorf(u1.x), u1.y - floorf(u1.y)),
             ccl_triplanar_rot2d(dx, a1),
             ccl_triplanar_rot2d(dy, a1)),
       img_flags,
@@ -329,7 +336,7 @@ ccl_device_inline float4 ccl_triplanar_sample_2d(KernelGlobals kg,
       kg,
       sd,
       id,
-      dual2(ccl_triplanar_rot2d(uv, a2) + make_float2(h2.x, h2.y) * anti_jitter,
+      dual2(make_float2(u2.x - floorf(u2.x), u2.y - floorf(u2.y)),
             ccl_triplanar_rot2d(dx, a2),
             ccl_triplanar_rot2d(dy, a2)),
       img_flags,
@@ -338,7 +345,7 @@ ccl_device_inline float4 ccl_triplanar_sample_2d(KernelGlobals kg,
       kg,
       sd,
       id,
-      dual2(ccl_triplanar_rot2d(uv, a3) + make_float2(h3.x, h3.y) * anti_jitter,
+      dual2(make_float2(u3.x - floorf(u3.x), u3.y - floorf(u3.y)),
             ccl_triplanar_rot2d(dx, a3),
             ccl_triplanar_rot2d(dy, a3)),
       img_flags,
@@ -405,7 +412,20 @@ ccl_device_noinline void svm_node_triplanar_uv(
   const bool pos_linked = (node.flags & 8u) != 0u;
   const bool nor_linked = (node.flags & 16u) != 0u;
 
-  float3 P = pos_linked ? stack_load(stack, node.pos) : sd->P;
+  float3 P;
+  if (pos_linked) {
+    P = stack_load(stack, node.pos);
+  }
+  else {
+    dual3 P_dual = shading_position<dual3>(sd);
+    if (node.bump_offset == NODE_BUMP_OFFSET_DX) {
+      P_dual.val += P_dual.dx * node.bump_filter_width;
+    }
+    else if (node.bump_offset == NODE_BUMP_OFFSET_DY) {
+      P_dual.val += P_dual.dy * node.bump_filter_width;
+    }
+    P = P_dual.val;
+  }
   float3 N = nor_linked ? stack_load(stack, node.nor) : sd->N;
   if (obj_space) {
     if (!pos_linked) {
@@ -491,28 +511,48 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
 {
   const bool obj_space = (node.tri_flags & 1u) != 0u;
   const uint proj = (node.tri_flags >> 1u) & 3u;
-  const bool one_tap = (node.tri_flags & 8u) != 0u;
+  const bool one_tap = (node.tri_flags & 8u) != 0u &&
+                       (node.bump_offset == NODE_BUMP_OFFSET_CENTER);
   const bool anti_tile = (node.tri_flags & 16u) != 0u;
   const int normal_mode = int((node.tri_flags >> 5u) & 7u);
+  const bool pos_linked = (node.tri_flags & 256u) != 0u;
+  const bool nor_linked = (node.tri_flags & 512u) != 0u;
   const bool is_normal = (normal_mode > 0);
   const bool is_planar = (proj != 0u);
 
   const dual3 P_dual = shading_position<dual3>(sd);
-  float3 P = P_dual.val;
+  float3 P = pos_linked ? stack_load(stack, node.pos) : P_dual.val;
   float3 dPdx = P_dual.dx;
   float3 dPdy = P_dual.dy;
-  float3 N = sd->N;
+  if (!pos_linked) {
+    if (node.bump_offset == NODE_BUMP_OFFSET_DX) {
+      P += dPdx * node.bump_filter_width;
+    }
+    else if (node.bump_offset == NODE_BUMP_OFFSET_DY) {
+      P += dPdy * node.bump_filter_width;
+    }
+  }
+  float3 N = nor_linked ? stack_load(stack, node.nor) : sd->N;
   if (obj_space) {
-    object_inverse_position_transform(kg, sd, &P);
+    if (!pos_linked) {
+      object_inverse_position_transform(kg, sd, &P);
+    }
     object_inverse_dir_transform(kg, sd, &dPdx);
     object_inverse_dir_transform(kg, sd, &dPdy);
-    object_inverse_normal_transform(kg, sd, &N);
+    if (!nor_linked) {
+      object_inverse_normal_transform(kg, sd, &N);
+    }
   }
   N = safe_normalize(N);
 
-  const float3 tiling = make_float3(node.tiling.x, node.tiling.y, node.tiling.z);
-  const float3 offset = make_float3(node.offset.x, node.offset.y, node.offset.z);
-  const float3 rotation = make_float3(node.rotation.x, node.rotation.y, node.rotation.z);
+  const float3 tiling = stack_load(stack, node.tiling);
+  const float3 offset = stack_load(stack, node.offset);
+  const float3 rotation = stack_load(stack, node.rotation);
+  const float blend_val = stack_load(stack, node.blend);
+  const float height_mul_val = stack_load(stack, node.height_mul);
+  const float height_contrast_val = stack_load(stack, node.height_contrast);
+  const float anti_tile_scale_val = stack_load(stack, node.anti_tile_scale);
+  const float anti_tile_jitter_val = stack_load(stack, node.anti_tile_jitter);
   const float3 P_s = P * tiling;
   dPdx = dPdx * tiling;
   dPdy = dPdy * tiling;
@@ -558,8 +598,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                      dx_x,
                                      dy_x,
                                      anti_tile,
-                                     node.anti_tile_scale,
-                                     node.anti_tile_jitter,
+                                     anti_tile_scale_val,
+                                     anti_tile_jitter_val,
                                      normal_mode);
       T = make_float3(0.0f, 1.0f, 0.0f);
       B = make_float3(0.0f, 0.0f, 1.0f);
@@ -576,8 +616,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                      dx_y,
                                      dy_y,
                                      anti_tile,
-                                     node.anti_tile_scale,
-                                     node.anti_tile_jitter,
+                                     anti_tile_scale_val,
+                                     anti_tile_jitter_val,
                                      normal_mode);
       T = make_float3(1.0f, 0.0f, 0.0f);
       B = make_float3(0.0f, 0.0f, 1.0f);
@@ -594,8 +634,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                      dx_z,
                                      dy_z,
                                      anti_tile,
-                                     node.anti_tile_scale,
-                                     node.anti_tile_jitter,
+                                     anti_tile_scale_val,
+                                     anti_tile_jitter_val,
                                      normal_mode);
       T = make_float3(1.0f, 0.0f, 0.0f);
       B = make_float3(0.0f, 1.0f, 0.0f);
@@ -616,14 +656,14 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
     }
   }
   else {
-    const float exp_b = max(node.blend, 0.01f);
+    const float exp_b = max(blend_val, 0.01f);
     float3 w = make_float3(powf(max(fabsf(N.x), 1e-5f), exp_b),
                            powf(max(fabsf(N.y), 1e-5f), exp_b),
                            powf(max(fabsf(N.z), 1e-5f), exp_b));
     w /= max(w.x + w.y + w.z, 1e-6f);
 
-    const float h_contrast = max(node.height_contrast, 0.0f);
-    const float h_mul = max(node.height_mul, 0.0f);
+    const float h_contrast = max(height_contrast_val, 0.0f);
+    const float h_mul = max(height_mul_val, 0.0f);
     const bool use_height_ima = (node.height_id >= 0);
 
     if (h_contrast > 1e-4f && use_height_ima) {
@@ -637,8 +677,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                                                dx_x,
                                                                dy_x,
                                                                anti_tile,
-                                                               node.anti_tile_scale,
-                                                               node.anti_tile_jitter,
+                                                               anti_tile_scale_val,
+                                                               anti_tile_jitter_val,
                                                                0)
                                            .x :
                                        0.0f;
@@ -651,8 +691,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                                                dx_y,
                                                                dy_y,
                                                                anti_tile,
-                                                               node.anti_tile_scale,
-                                                               node.anti_tile_jitter,
+                                                               anti_tile_scale_val,
+                                                               anti_tile_jitter_val,
                                                                0)
                                            .x :
                                        0.0f;
@@ -665,8 +705,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                                                dx_z,
                                                                dy_z,
                                                                anti_tile,
-                                                               node.anti_tile_scale,
-                                                               node.anti_tile_jitter,
+                                                               anti_tile_scale_val,
+                                                               anti_tile_jitter_val,
                                                                0)
                                            .x :
                                        0.0f;
@@ -679,7 +719,10 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
     }
 
     if (one_tap) {
-      const float xi = hash_float3_to_float(sd->P * 4096.0f + make_float3(sd->ray_length * 131.0f));
+      /* Object-space stable hash with Cycles Bake (ray_length == 0) fallback. */
+      const float ray_jitter = (sd->ray_length > 0.0f) ? (sd->ray_length * 131.0f) :
+                                                         (sd->u * 997.0f + sd->v * 577.0f);
+      const float xi = hash_float3_to_float(P * 4096.0f + make_float3(ray_jitter));
       float4 samp;
       float3 T, B, pN;
       float p_rot;
@@ -693,8 +736,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_x,
                                        dy_x,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
         T = make_float3(0.0f, s.x, 0.0f);
         B = make_float3(0.0f, 0.0f, 1.0f);
@@ -711,8 +754,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_y,
                                        dy_y,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
         T = make_float3(-s.y, 0.0f, 0.0f);
         B = make_float3(0.0f, 0.0f, 1.0f);
@@ -729,8 +772,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_z,
                                        dy_z,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
         T = make_float3(1.0f, 0.0f, 0.0f);
         B = make_float3(0.0f, s.z, 0.0f);
@@ -764,8 +807,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_x,
                                        dy_x,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
       }
       if (w.y > 1e-4f) {
@@ -778,8 +821,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_y,
                                        dy_y,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
       }
       if (w.z > 1e-4f) {
@@ -792,8 +835,8 @@ ccl_device_noinline void svm_node_tex_image_triplanar(
                                        dx_z,
                                        dy_z,
                                        anti_tile,
-                                       node.anti_tile_scale,
-                                       node.anti_tile_jitter,
+                                       anti_tile_scale_val,
+                                       anti_tile_jitter_val,
                                        normal_mode);
       }
 

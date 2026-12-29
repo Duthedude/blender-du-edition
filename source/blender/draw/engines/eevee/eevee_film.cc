@@ -727,7 +727,8 @@ void Film::init_pass(PassSimple &pass, gpu::Shader *sh)
 
 void Film::end_sync()
 {
-  use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic();
+  use_reprojection_ = inst_.sampling.interactive_mode() && !inst_.camera.is_panoramic() &&
+                      !inst_.dlss_rr.enabled();
 
   /* Just bypass the reprojection and reset the accumulation. */
   if (inst_.is_viewport() && !use_reprojection_ && inst_.sampling.is_reset()) {
@@ -754,7 +755,7 @@ float2 Film::pixel_jitter_get() const
   float2 jitter = inst_.sampling.rng_2d_get(SAMPLING_FILTER_U);
 
   if (!use_box_filter && data_.filter_radius < M_SQRT1_2 && !inst_.camera.is_panoramic() &&
-      !inst_.sampling.use_custom_pixel_jitter_sample())
+      !inst_.sampling.use_custom_pixel_jitter_sample() && !inst_.dlss_rr.enabled())
   {
     /* For filter size less than a pixel, change sampling strategy and use a uniform disk
      * distribution covering the filter shape. This avoids putting samples in areas without any

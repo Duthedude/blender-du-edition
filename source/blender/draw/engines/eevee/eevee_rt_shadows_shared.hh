@@ -25,6 +25,8 @@ namespace blender::eevee {
 #define RTS_FLAG_VALID_HISTORY (1 << 2)
 #define RTS_FLAG_CULL_BACKFACES (1 << 3)
 #define RTS_FLAG_WRITE_LIN_DEPTH (1 << 4)
+#define RTS_FLAG_PROGRESSIVE (1 << 5)
+#define RTS_FLAG_STATIC_CAMERA (1 << 6)
 
 struct [[host_shared]] RTShadowsData {
   float4x4 history_persmat;
@@ -32,7 +34,7 @@ struct [[host_shared]] RTShadowsData {
   float4 params0;
   /* x: history_blend, yzw: unused */
   float4 params1;
-  /* x: full_w, y: full_h, z: frame_index, w: unused */
+  /* x: full_w, y: full_h, z: frame_index, w: progressive_count */
   int4 screen;
   /* x: sample_count, y: affect_mask, z: flags, w: unused */
   int4 config;

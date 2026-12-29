@@ -16,6 +16,7 @@
 #include <ole2.h> /* For drag-n-drop. */
 #include <windows.h>
 
+#include "GHOST_AppIdWin32.hh"
 #include "GHOST_System.hh"
 
 class GHOST_EventButton;

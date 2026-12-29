@@ -20,9 +20,9 @@ namespace blender::eevee {
 
 namespace {
 
-static const IDProperty *rtgi_get_pp_group(const Scene *scene)
+static const IDProperty *rtgi_get_pp_group(const Instance &inst)
 {
-  return DRW_post_process_get_effective_group(scene, false);
+  return DRW_post_process_get_effective_group(inst.scene, inst.is_image_render || inst.is_playback);
 }
 
 static bool rtgi_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -117,7 +117,7 @@ void RayTracedGI::init()
     return;
   }
 
-  const IDProperty *pp = rtgi_get_pp_group(inst_.scene);
+  const IDProperty *pp = rtgi_get_pp_group(inst_);
   if (pp == nullptr) {
     return;
   }
@@ -154,7 +154,7 @@ void RayTracedGI::sync()
 
   bypass_denoise_ = inst_.dlss_rr.bypass_rt_denoisers();
 
-  const IDProperty *pp = rtgi_get_pp_group(inst_.scene);
+  const IDProperty *pp = rtgi_get_pp_group(inst_);
   if (pp == nullptr) {
     enabled_ = false;
     return;
@@ -182,7 +182,7 @@ void RayTracedGI::sync()
     moments_tx_[1].free();
     history_extent_ = int2(0);
   }
-  const bool progressive = bypass_denoise_ ? false : rtgi_pp_bool(pp, "rtgi_progressive", false);
+  const bool progressive = bypass_denoise_ ? false : rtgi_pp_bool(pp, "rtgi_progressive", true);
   use_restir_ = rtgi_pp_bool(pp, "rtgi_restir", true);
   if (!use_restir_) {
     restir_valid_history_ = false;
@@ -278,6 +278,7 @@ void RayTracedGI::sync()
   trace_ps_.bind_texture("prev_res_pos_tx", &res_pos_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_rad_tx", &res_rad_prev_ptr_, nearest_clamp);
   trace_ps_.bind_texture("prev_res_meta_tx", &res_meta_prev_ptr_, nearest_clamp);
+  trace_ps_.bind_texture("vector_tx", &inst_.render_buffers.vector_tx, nearest_clamp);
   trace_ps_.bind_ubo("ve", &inst_.visual_env.ubo_data());
   trace_ps_.bind_texture("cloud_shadow_tx", inst_.visual_env.cloud_shadow_tx(), linear_clamp);
   trace_ps_.bind_tlas("scene_tlas", inst_.rt_scene.tlas());
@@ -285,6 +286,7 @@ void RayTracedGI::sync()
   trace_ps_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
   trace_ps_.bind_ssbo("rt_materials", &inst_.rt_scene.materials_buf());
   trace_ps_.bind_ssbo("rt_decals", &inst_.rt_scene.decals_buf());
+  trace_ps_.bind_ssbo("rt_mat_ops", &inst_.rt_scene.mat_ops_buf());
   trace_ps_.bind_resources(inst_.lights);
   trace_ps_.bind_resources(inst_.sphere_probes);
   trace_ps_.bind_resources(inst_.volume_probes);
@@ -312,6 +314,7 @@ void RayTracedGI::sync()
     restir_spatial_ps_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
     restir_spatial_ps_.bind_ssbo("rt_materials", &inst_.rt_scene.materials_buf());
     restir_spatial_ps_.bind_ssbo("rt_decals", &inst_.rt_scene.decals_buf());
+    restir_spatial_ps_.bind_ssbo("rt_mat_ops", &inst_.rt_scene.mat_ops_buf());
     inst_.gbuffer.bind_resources(restir_spatial_ps_);
     restir_spatial_ps_.bind_image("raw_rtgi_img", &raw_rtgi_tx_);
     restir_spatial_ps_.bind_image("out_res_pos_img", &res_pos_out_ptr_);
@@ -333,6 +336,7 @@ void RayTracedGI::sync()
     temporal_ps_.bind_texture("history_rtgi_tx", &hist_read_ptr_, linear_clamp);
     temporal_ps_.bind_texture("history_depth_tx", &depth_prev_ptr_, nearest_clamp);
     temporal_ps_.bind_texture("history_moments_tx", &mom_read_ptr_, linear_clamp);
+    temporal_ps_.bind_texture("vector_tx", &inst_.render_buffers.vector_tx, nearest_clamp);
     temporal_ps_.bind_image("accum_rtgi_img", &hist_write_ptr_);
     temporal_ps_.bind_image("out_lin_depth_img", &depth_curr_ptr_);
     temporal_ps_.bind_image("out_moments_img", &mom_write_ptr_);
@@ -414,10 +418,34 @@ void RayTracedGI::render(View &view, int2 extent, gpu::Texture *prev_radiance_tx
     }
   }
 
-  /* Compare unjittered camera persmat so TAA sub-pixel jitter does not reset Progressive count. */
+  /* Compare unjittered camera persmat so TAA sub-pixel jitter does not reset Progressive count,
+   * while resetting immediately whenever geometry, emissives, or lights change on a static cam. */
   const float4x4 curr_unjittered_persmat = inst_.camera.data_get().persmat;
   const float4x4 curr_persmat = view.persmat();
-  const bool is_static_cam = use_temporal_ && valid_history_ &&
+  const uint64_t cur_em_hash = inst_.rt_scene.emissive_hash();
+  const uint64_t cur_geom_hash = inst_.rt_scene.scene_geom_hash();
+  const uint64_t cur_light_hash = inst_.lights.state_hash();
+  bool scene_dynamic = false;
+  if (inst_.anim_cut_or_start()) {
+    valid_history_ = false;
+    restir_valid_history_ = false;
+    progressive_count_ = 0;
+  }
+  else if (has_scene_hashes_) {
+    if (cur_em_hash != last_emissive_hash_ || cur_light_hash != last_lights_hash_ ||
+        cur_geom_hash != last_scene_geom_hash_)
+    {
+      progressive_count_ = 0;
+      scene_dynamic = true;
+    }
+  }
+  last_emissive_hash_ = cur_em_hash;
+  last_scene_geom_hash_ = cur_geom_hash;
+  last_lights_hash_ = cur_light_hash;
+  has_scene_hashes_ = true;
+
+  const bool is_static_cam = use_temporal_ && valid_history_ && !scene_dynamic &&
+                             !inst_.depth_of_field.enabled() &&
                              matrices_close(history_unjittered_persmat_, curr_unjittered_persmat);
   if (!is_static_cam) {
     progressive_count_ = 0;
@@ -461,6 +489,12 @@ void RayTracedGI::render(View &view, int2 extent, gpu::Texture *prev_radiance_tx
   }
   else {
     data_.config.w &= ~RTGI_FLAG_STATIC_CAMERA;
+  }
+  if (scene_dynamic) {
+    data_.config.w |= RTGI_FLAG_SCENE_DYNAMIC;
+  }
+  else {
+    data_.config.w &= ~RTGI_FLAG_SCENE_DYNAMIC;
   }
   if (!bypass_denoise_ && inst_.rt_scene.claim_linear_depth_write()) {
     data_.config.w |= RTGI_FLAG_WRITE_LIN_DEPTH;
@@ -521,11 +555,15 @@ void RayTracedGI::render(View &view, int2 extent, gpu::Texture *prev_radiance_tx
   resolved_rtgi_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
 
   int eff_svgf_iters = svgf_iterations_;
+  const uint64_t total_taa = inst_.sampling.sample_count();
   if (!bypass_denoise_ && inst_.is_image_render && !inst_.is_viewport_image_render &&
       is_static_cam && use_temporal_ && svgf_iterations_ > 0)
   {
     const int rtgi_res_scale = math::max(data_.extra.x, 1);
-    if (progressive_count_ >= 48 && rtgi_res_scale == 1) {
+    if (total_taa >= 4 && !inst_.sampling.finished() && progressive_count_ >= 1) {
+      eff_svgf_iters = 1;
+    }
+    else if (progressive_count_ >= 48 && rtgi_res_scale == 1) {
       eff_svgf_iters = 0;
     }
     else if (progressive_count_ >= 24) {
@@ -628,6 +666,45 @@ void RayTracedGI::free_history()
   restir_meta_hist_[1].free();
   history_extent_ = int2(0);
   restir_extent_ = int2(0);
+}
+
+void RayTracedGI::swap_anim_history(AnimHistory &h)
+{
+  std::swap(valid_history_, h.valid_history);
+  std::swap(restir_valid_history_, h.restir_valid_history);
+  std::swap(hist_idx_, h.hist_idx);
+  std::swap(restir_hist_idx_, h.restir_hist_idx);
+  std::swap(history_extent_, h.history_extent);
+  std::swap(restir_extent_, h.restir_extent);
+  std::swap(frame_counter_, h.frame_counter);
+  std::swap(progressive_count_, h.progressive_count);
+  std::swap(has_scene_hashes_, h.has_scene_hashes);
+  std::swap(last_emissive_hash_, h.last_emissive_hash);
+  std::swap(last_scene_geom_hash_, h.last_scene_geom_hash);
+  std::swap(last_lights_hash_, h.last_lights_hash);
+  std::swap(history_persmat_, h.history_persmat);
+  std::swap(history_unjittered_persmat_, h.history_unjittered_persmat);
+  auto swap_tex = [](Texture &a, Texture &b) {
+    Texture tmp;
+    tmp = std::move(a);
+    a = std::move(b);
+    b = std::move(tmp);
+  };
+  for (int i = 0; i < 2; i++) {
+    swap_tex(history_tx_[i], h.history_tx[i]);
+    swap_tex(moments_tx_[i], h.moments_tx[i]);
+    swap_tex(restir_pos_hist_[i], h.restir_pos_hist[i]);
+    swap_tex(restir_rad_hist_[i], h.restir_rad_hist[i]);
+    swap_tex(restir_meta_hist_[i], h.restir_meta_hist[i]);
+  }
+}
+
+void RayTracedGI::reset_for_camera_cut()
+{
+  valid_history_ = false;
+  restir_valid_history_ = false;
+  has_scene_hashes_ = false;
+  progressive_count_ = 0;
 }
 
 }  // namespace blender::eevee

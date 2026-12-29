@@ -259,6 +259,10 @@ class ForwardPipeline {
                        PassMain::Sub *&r_material_subpass);
 
   bool use_colored_transparency() const;
+  bool is_empty() const
+  {
+    return !has_opaque_ && !has_transparent_;
+  }
 
   void render(View &view,
               gpu::Texture *depth_tx,
@@ -986,7 +990,10 @@ class PipelineModule {
 
       case MAT_PIPE_DECAL:
       case MAT_PIPE_DEFERRED_VG:
-        BLI_assert_msg(0, "Decal / VG shaders are registered directly in their dedicated passes.");
+      case MAT_PIPE_RT_DISP:
+      case MAT_PIPE_RT_BAKE:
+      case MAT_PIPE_EXTERNAL_AUX:
+        BLI_assert_msg(0, "Decal / VG / RT / Aux shaders are registered directly in their dedicated passes.");
         return nullptr;
     }
     return nullptr;

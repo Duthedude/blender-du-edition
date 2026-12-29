@@ -17,6 +17,7 @@
 
 #include <windows.h>
 
+#include "GHOST_AppIdWin32.hh"
 #include "GHOST_SystemPaths.hh"
 
 /**

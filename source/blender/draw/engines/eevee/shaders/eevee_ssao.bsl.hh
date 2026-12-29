@@ -120,6 +120,52 @@ float ssao_sample_depth_std(sampler2DDepth depth_tx,
   return textureLod(hiz_tx, sample_uv * hiz_uv_scale, mip).r;
 }
 
+/* Closed-form antiderivatives of the 3D spherical slice Bent Normal integral (Jimenez 2016 Eq. 10):
+ *   d/dt Fv(t) = cos(t) * cos(t - g) * sin(t)
+ *   d/dt Ft(t) = sin(t) * cos(t - g) * sin(t)
+ * Integrated with |sin(t)| Jacobian across [-pi, 0] and [0, +pi], recovering exact (2/3)*vNs
+ * with 0.0000 deg camera drift across all surface tilts when unoccluded. */
+float ssao_bent_Fv(float t, float cg, float sg)
+{
+  float c1 = cos(t);
+  float s1 = sin(t);
+  float c3 = cos(3.0f * t) * (1.0f / 3.0f);
+  float s3 = sin(3.0f * t) * (1.0f / 3.0f);
+  return 0.25f * (cg * (-c3 - c1) + sg * (s1 - s3));
+}
+
+float ssao_bent_Ft(float t, float cg, float sg)
+{
+  float c1 = cos(t);
+  float s1 = sin(t);
+  float c3 = cos(3.0f * t) * (1.0f / 3.0f);
+  float s3 = sin(3.0f * t) * (1.0f / 3.0f);
+  return 0.25f * (cg * (s1 - s3) + sg * (-3.0f * c1 + c3));
+}
+
+void ssao_eval_slice_bent(
+    float h1_in, float h2_in, float cg, float sg, float &r_bv, float &r_bt)
+{
+  float h1 = clamp(h1_in, -3.14159265f, 3.14159265f);
+  float h2 = clamp(max(h2_in, h1), -3.14159265f, 3.14159265f);
+  float bv = 0.0f;
+  float bt = 0.0f;
+  float a1 = min(h1, 0.0f);
+  float b1 = min(h2, 0.0f);
+  if (b1 > a1) {
+    bv -= (ssao_bent_Fv(b1, cg, sg) - ssao_bent_Fv(a1, cg, sg));
+    bt -= (ssao_bent_Ft(b1, cg, sg) - ssao_bent_Ft(a1, cg, sg));
+  }
+  float a2 = max(h1, 0.0f);
+  float b2 = max(h2, 0.0f);
+  if (b2 > a2) {
+    bv += (ssao_bent_Fv(b2, cg, sg) - ssao_bent_Fv(a2, cg, sg));
+    bt += (ssao_bent_Ft(b2, cg, sg) - ssao_bent_Ft(a2, cg, sg));
+  }
+  r_bv = bv;
+  r_bt = bt;
+}
+
 /* Map stratified [0, 1)^2 + face selector to a 3D unit direction on the 5-face Hemicube
  * along with its exact normalized Lambertian differential form-factor weight. */
 float3 ssao_sample_hemicube_dir(float2 xi,
@@ -263,7 +309,8 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
     float unocc_sum = 0.0f;
     float hit_sum = 0.0f;
     int hit_cnt = 0;
-    float3 bent_acc = float3(0.0f);
+    float3 bent_vis_acc = float3(0.0f);
+    float3 bent_occ_acc = float3(0.0f);
 
     for (int s = 0; s < dir_count; s++) {
       float phi = (3.14159265f / float(dir_count)) * (float(s) + r2_frame.x);
@@ -384,16 +431,30 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
         hit_cnt++;
       }
 
-      /* Analytical Bent Normal along bisector of unoccluded arc [h1, h2] in the slice plane. */
-      float mid_a = 0.5f * (h1 + h2);
-      float3 slice_bent = safe_normalize(vV * cos(mid_a) + ortho_dir_v * sin(mid_a));
-      bent_acc += slice_bent * max(slice_vis, 0.05f);
+      /* Exact Jimenez 2016 Eq. 10 closed-form cosine-weighted Bent Normal slice integral with
+       * control variate against exact analytical unoccluded (2/3)*vNs (0.0000 deg camera bias). */
+      float h1_unocc = clamp(gamma - 1.5707963f, -3.14159265f, 0.0f);
+      float h2_unocc = clamp(gamma + 1.5707963f, 0.0f, 3.14159265f);
+      float h1_vis = clamp(h1, h1_unocc, h2_unocc);
+      float h2_vis = clamp(max(h2, h1_vis), h1_unocc, h2_unocc);
+      float bv_vis = 0.0f, bt_vis = 0.0f;
+      float bv_unocc = 0.0f, bt_unocc = 0.0f;
+      ssao_eval_slice_bent(h1_vis, h2_vis, cos_g, sin_g, bv_vis, bt_vis);
+      ssao_eval_slice_bent(h1_unocc, h2_unocc, cos_g, sin_g, bv_unocc, bt_unocc);
+      float3 slice_b_vis = (vV * bv_vis + ortho_dir_v * bt_vis) * proj_n_len;
+      float3 slice_b_unocc = (vV * bv_unocc + ortho_dir_v * bt_unocc) * proj_n_len;
+      bent_vis_acc += slice_b_vis;
+      bent_occ_acc += (slice_b_unocc - slice_b_vis);
     }
 
     float raw_v = (unocc_sum > 1e-4f) ? clamp(vis_sum / unocc_sum, 0.0f, 1.0f) : 1.0f;
     visibility = pow(max(raw_v, 1e-4f), falloff_power);
     avg_hit_norm = (hit_cnt > 0) ? (hit_sum / float(hit_cnt)) : 1.0f;
-    bent_vs = (dot(bent_acc, bent_acc) > 1e-6f) ? safe_normalize(bent_acc) : vNs;
+    float inv_dir = 1.0f / float(max(dir_count, 1));
+    float3 b_vis_mean = bent_vis_acc * inv_dir;
+    float3 b_cv_mean = vNs * (2.0f / 3.0f) - bent_occ_acc * inv_dir;
+    float3 b_final = mix(b_vis_mean, b_cv_mean, raw_v * raw_v);
+    bent_vs = (dot(b_final, b_final) > 1e-6f) ? safe_normalize(b_final) : vNs;
   }
   else if (mode == SSAO_MODE_HBAO_PLUS) {
     /* -------------------------------------------------------------------- */
@@ -405,7 +466,8 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
     float occ_total = 0.0f;
     float hit_sum = 0.0f;
     int hit_cnt = 0;
-    float3 bent_acc = float3(0.0f);
+    float3 bent_vis_acc = float3(0.0f);
+    float3 bent_occ_acc = float3(0.0f);
 
     const float3 vP_biased = vP + vNg * normal_bias;
 
@@ -478,17 +540,36 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
         hit_cnt++;
       }
 
-      /* Unoccluded horizon cone midpoint between sin_h_max and zenith (+vV) gives Bent Normal. */
-      float mid_sin = clamp(0.5f * (sin_h_max + 1.0f), 0.0f, 1.0f);
-      float mid_cos = sqrt(max(1.0f - mid_sin * mid_sin, 0.0f));
-      float3 ray_bent = safe_normalize(t_dir * mid_cos + vV * mid_sin);
-      bent_acc += ray_bent * max(1.0f - ray_occ, 0.05f);
+      /* Exact half-slice cosine-weighted horizon Bent Normal integral in (vV, t_dir) half-plane:
+       * recovers exact vNs (0.0000 deg camera drift) when unoccluded. */
+      float nv_half = dot(vNs, vV);
+      float nt_half = dot(vNs, t_dir);
+      float plen_half = sqrt(nv_half * nv_half + nt_half * nt_half);
+      if (plen_half > 1e-5f) {
+        float cg_h = clamp(nv_half / plen_half, -1.0f, 1.0f);
+        float sg_h = nt_half / plen_half;
+        float gamma_h = ((sg_h >= 0.0f) ? 1.0f : -1.0f) * acos(cg_h);
+        float th_unocc = clamp(gamma_h + 1.5707963f, 0.0f, 3.14159265f);
+        float th_vis = ray_hit ? min(acos(clamp(sin_h_max, -1.0f, 1.0f)), th_unocc) : th_unocc;
+        float bv_v = 0.0f, bt_v = 0.0f;
+        float bv_u = 0.0f, bt_u = 0.0f;
+        ssao_eval_slice_bent(0.0f, th_vis, cg_h, sg_h, bv_v, bt_v);
+        ssao_eval_slice_bent(0.0f, th_unocc, cg_h, sg_h, bv_u, bt_u);
+        float3 hb_vis = (vV * bv_v + t_dir * bt_v) * plen_half;
+        float3 hb_unocc = (vV * bv_u + t_dir * bt_u) * plen_half;
+        bent_vis_acc += hb_vis;
+        bent_occ_acc += (hb_unocc - hb_vis);
+      }
     }
 
     float raw_v = clamp(1.0f - (occ_total / float(num_rays)), 0.0f, 1.0f);
     visibility = pow(max(raw_v, 1e-4f), falloff_power);
     avg_hit_norm = (hit_cnt > 0) ? (hit_sum / float(hit_cnt)) : 1.0f;
-    bent_vs = (dot(bent_acc, bent_acc) > 1e-6f) ? safe_normalize(bent_acc) : vNs;
+    float half_norm = 2.0f / float(max(num_rays, 1));
+    float3 b_vis_mean = bent_vis_acc * half_norm;
+    float3 b_cv_mean = vNs * (2.0f / 3.0f) - bent_occ_acc * half_norm;
+    float3 b_final = mix(b_vis_mean, b_cv_mean, raw_v * raw_v);
+    bent_vs = (dot(b_final, b_final) > 1e-6f) ? safe_normalize(b_final) : vNs;
   }
   else {
     /* -------------------------------------------------------------------- */
@@ -504,6 +585,7 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
     float hit_sum = 0.0f;
     int hit_cnt = 0;
     float3 bent_acc = float3(0.0f);
+    float3 occ_bent_acc = float3(0.0f);
 
     for (int r = 0; r < ray_count; r++) {
       int seq = (frame_idx % 128) * ray_count + r;
@@ -568,10 +650,12 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
         }
       }
 
-      float ray_vis = 1.0f - clamp(ray_occ, 0.0f, 1.0f);
+      float occ_clamped = clamp(ray_occ, 0.0f, 1.0f);
+      float ray_vis = 1.0f - occ_clamped;
       vis_wsum += ray_vis * ff_weight;
       form_sum += ff_weight;
-      bent_acc += dir_vs * (max(ray_vis, 0.03f) * ff_weight);
+      bent_acc += dir_vs * (max(ray_vis, 0.02f) * ff_weight);
+      occ_bent_acc += dir_vs * (occ_clamped * ff_weight);
       if (ray_occ > 1e-3f) {
         hit_sum += hit_t_norm;
         hit_cnt++;
@@ -580,7 +664,11 @@ void ssao_trace_comp([[resource_table]] const TraceResources &srt,
 
     visibility = (form_sum > 1e-5f) ? clamp(vis_wsum / form_sum, 0.0f, 1.0f) : 1.0f;
     avg_hit_norm = (hit_cnt > 0) ? (hit_sum / float(hit_cnt)) : 1.0f;
-    bent_vs = (dot(bent_acc, bent_acc) > 1e-6f) ? safe_normalize(bent_acc) : vNs;
+    float inv_form = 1.0f / max(form_sum, 1e-5f);
+    float3 b_vis_mean = bent_acc * inv_form;
+    float3 b_cv_mean = vNs * (2.0f / 3.0f) - occ_bent_acc * inv_form;
+    float3 b_final = mix(b_vis_mean, b_cv_mean, visibility * visibility);
+    bent_vs = (dot(b_final, b_final) > 1e-6f) ? safe_normalize(b_final) : vNs;
   }
 
   float3 N_bent_ws = safe_normalize(view.normal_view_to_world(bent_vs));

@@ -307,6 +307,8 @@
 #define VG_VIS_BUF_SLOT 4
 #define VG_MAT_MAP_BUF_SLOT 5
 #define VG_MAT_TILES_BUF_SLOT 13
+/* Only during GPU shader-displacement BLAS capture pass (slot 0 is free). */
+#define RT_DISP_OUT_BUF_SLOT 0
 /* Only during surface capture. */
 #define SURFEL_BUF_SLOT 4
 /* Only during surface capture. */

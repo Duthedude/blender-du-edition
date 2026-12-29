@@ -101,10 +101,12 @@ void Sampling::init(const Scene *scene)
   clamp_data_.direct_scale = scene->eevee.direct_light_intensity;
   clamp_data_.indirect_scale = scene->eevee.indirect_light_intensity;
 
-  /* Unity HDRP Indirect Lighting Controller override (stored in scene.post_processing). */
+  /* Unity HDRP Indirect Lighting Controller & Screen Space Bent Normals overrides. */
   clamp_data_.indirect_diffuse_scale = 1.0f;
   clamp_data_.reflection_lighting_scale = 1.0f;
   clamp_data_.reflection_probe_scale = 1.0f;
+  clamp_data_.bent_diffuse_amount = 0.0f;
+  clamp_data_.bent_specular_amount = 0.0f;
   {
     const IDProperty *pp = DRW_post_process_get_effective_group(scene, false);
     if (pp != nullptr && pp->type == IDP_GROUP) {
@@ -141,6 +143,30 @@ void Sampling::init(const Scene *scene)
             read_float("ilc_reflection_lighting_multiplier", 1.0f), 0.0f);
         clamp_data_.reflection_probe_scale = math::max(
             read_float("ilc_reflection_probe_intensity_multiplier", 1.0f), 0.0f);
+      }
+      if (!inst_.is_light_bake && read_bool("use_ssbn")) {
+        clamp_data_.bent_diffuse_amount = math::clamp(
+            read_float("ssbn_indirect_diffuse", 1.0f), 0.0f, 1.0f);
+        clamp_data_.bent_specular_amount = math::clamp(
+            read_float("ssbn_specular_probe", 0.8f), 0.0f, 1.0f);
+      }
+      if (inst_.is_viewport() && !read_bool("use_rtao") &&
+          !(read_bool("use_ssao") && read_float("ssao_intensity", 1.0f) > 1e-4f) &&
+          read_bool("use_ssbn") && read_bool("ssbn_progressive"))
+      {
+        const IDProperty *p_temp = IDP_GetPropertyFromGroup_null(pp, "ssbn_temporal_accumulation");
+        const bool temp_on = !p_temp || ((p_temp->type == IDP_BOOLEAN) ?
+                                             (IDP_bool_get(p_temp) != 0) :
+                                             ((p_temp->type == IDP_INT) ?
+                                                  (IDP_int_get(p_temp) != 0) :
+                                                  true));
+        if (temp_on) {
+          const IDProperty *p_max = IDP_GetPropertyFromGroup_null(pp, "ssbn_max_accum_samples");
+          const int max_s = (p_max && p_max->type == IDP_INT) ?
+                                math::clamp(IDP_int_get(p_max), 8, 512) :
+                                64;
+          sample_count_ = math::max(sample_count_, uint64_t(max_s));
+        }
       }
       if (inst_.is_viewport() && !read_bool("use_rtao") && read_bool("use_ssao") &&
           read_bool("ssao_progressive"))

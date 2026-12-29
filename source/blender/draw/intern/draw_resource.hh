@@ -107,8 +107,12 @@ inline void ObjectInfos::sync(const draw::ObjectRef ref,
   ob_color = ref.object->color;
   index = ref.object->index;
   decal_layer_mask = ref.object->decal_layer_mask;
-  decal_collection_bits = BKE_decal_object_collection_bits(ref.object,
-                                                           BKE_decal_get_active_collections());
+  const Span<const Collection *> active_decal_colls = BKE_decal_get_active_collections();
+  decal_collection_bits = BKE_decal_object_collection_bits(ref.object, active_decal_colls);
+  if (ref.dupli_parent() != nullptr) {
+    decal_collection_bits |= BKE_decal_object_collection_bits(ref.dupli_parent(),
+                                                              active_decal_colls);
+  }
   SET_FLAG_FROM_TEST(flag, is_active_object, eObjectInfoFlag::OBJECT_ACTIVE);
   SET_FLAG_FROM_TEST(
       flag, ref.object->base_flag & BASE_SELECTED, eObjectInfoFlag::OBJECT_SELECTED);

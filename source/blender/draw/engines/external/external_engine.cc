@@ -9,15 +9,20 @@
  * We use it for depth and non-mesh objects.
  */
 
+#include "BKE_material.hh"
+#include "BKE_node_runtime.hh"
 #include "BKE_paint.hh"
 #include "DEG_depsgraph_query.hh"
 #include "DRW_engine.hh"
 #include "DRW_render.hh"
 
+#include "BLI_map.hh"
 #include "BLI_string.hh"
 
 #include "BLT_translation.hh"
 
+#include "DNA_material_types.h"
+#include "DNA_node_types.h"
 #include "DNA_particle_types.h"
 #include "DNA_screen_types.h"
 #include "DNA_view3d_types.h"
@@ -28,11 +33,17 @@
 #include "ED_view3d.hh"
 
 #include "GPU_debug.hh"
+#include "GPU_material.hh"
 #include "GPU_matrix.hh"
 #include "GPU_state.hh"
 
 #include "RE_engine.h"
 #include "RE_pipeline.h"
+
+#include "../eevee/eevee_defines.hh"
+#include "../eevee/eevee_sampling_shared.hh"
+#include "../eevee/eevee_shader.hh"
+#include "../eevee/eevee_uniform_shared.hh"
 
 #include "draw_cache.hh"
 #include "draw_cache_impl.hh"
@@ -202,11 +213,44 @@ class Prepass {
   }
 };
 
+static bool aux_material_has_true_displacement(const blender::Material *mat)
+{
+  if (mat == nullptr || mat->nodetree == nullptr ||
+      mat->displacement_method == MA_DISPLACEMENT_BUMP)
+  {
+    return false;
+  }
+  mat->nodetree->ensure_topology_cache();
+  for (const bNode *node : mat->nodetree->all_nodes()) {
+    if (!node->is_type("ShaderNodeOutputMaterial"_ustr)) {
+      continue;
+    }
+    if ((node->flag & NODE_DO_OUTPUT) == 0) {
+      continue;
+    }
+    if (const bNodeSocket *disp_sock = bke::node_find_socket(
+            *const_cast<bNode *>(node), SOCK_IN, "Displacement"_ustr))
+    {
+      if (disp_sock->link != nullptr) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 class AuxPrepass {
  private:
   PassMain ps_ = {"cycles_aux_prepass"};
   PassMain::Sub *mesh_ps_ = nullptr;
+  Map<GPUMaterial *, PassMain::Sub *> disp_subs_;
   gpu::StaticShader aux_mesh_sh = {"draw_external_aux_prepass"};
+  draw::UniformBuffer<eevee::UniformData> dummy_uniform_;
+  draw::UniformBuffer<eevee::PipelineInfoData> dummy_pipeline_;
+  draw::UniformBuffer<eevee::RayTraceData> dummy_raytrace_;
+  draw::StorageBuffer<eevee::SamplingData> dummy_sampling_;
+  draw::StorageArrayBuffer<float4, 32> dummy_decal_ssbo_;
+  draw::Texture dummy_util_tx_ = {"cycles_aux_dummy_util_tx"};
   Framebuffer fb_ = {"cycles_aux_fb"};
   draw::Texture depth_tx_ = {"cycles_aux_depth_tx"};
   draw::Texture normal_tx_ = {"cycles_aux_normal_tx"};
@@ -215,13 +259,53 @@ class AuxPrepass {
   float4x4 cached_viewmat_ = float4x4::identity();
   float4x4 cached_winmat_ = float4x4::identity();
   uint64_t cached_deg_update_ = 0;
+  uint64_t cached_mat_compile_ts_ = 0;
+  int cached_frame_ = -1;
   bool cache_valid_ = false;
+  bool has_pending_disp_compile_ = false;
+  bool has_animated_disp_ = false;
 
  public:
-  void begin_sync()
+  void begin_sync(const DRWContext &draw_ctx)
   {
+    disp_subs_.clear();
+    has_pending_disp_compile_ = false;
+    has_animated_disp_ = false;
+
+    std::memset(dummy_uniform_.data(), 0, sizeof(eevee::UniformData));
+    std::memset(dummy_pipeline_.data(), 0, sizeof(eevee::PipelineInfoData));
+    std::memset(dummy_raytrace_.data(), 0, sizeof(eevee::RayTraceData));
+    std::memset(dummy_sampling_.data(), 0, sizeof(eevee::SamplingData));
+    if (draw_ctx.scene) {
+      const float cfra = float(draw_ctx.scene->r.cfra) + draw_ctx.scene->r.subframe;
+      const double fps = (draw_ctx.scene->r.frs_sec_base > 0.0f &&
+                          draw_ctx.scene->r.frs_sec > 0) ?
+                             (double(draw_ctx.scene->r.frs_sec) /
+                              double(draw_ctx.scene->r.frs_sec_base)) :
+                             24.0;
+      dummy_uniform_.scene.frame = cfra;
+      dummy_uniform_.scene.time = float(double(cfra) / fps);
+    }
+    dummy_uniform_.push_update();
+    dummy_pipeline_.ray_type = eevee::RAY_TYPE_CAMERA;
+    dummy_pipeline_.decal_cutout_head = -1;
+    dummy_pipeline_.push_update();
+    dummy_raytrace_.push_update();
+    dummy_sampling_.push_update();
+    dummy_decal_ssbo_.resize(32);
+    std::memset(dummy_decal_ssbo_.data(), 0, dummy_decal_ssbo_.size() * sizeof(float4));
+    dummy_decal_ssbo_.push_update();
+    dummy_util_tx_.ensure_2d_array(
+        gpu::TextureFormat::UNORM_8_8_8_8, int2(1), 1, GPU_TEXTURE_USAGE_SHADER_READ);
+
     ps_.init();
     ps_.state_set(DRW_STATE_WRITE_COLOR | DRW_STATE_WRITE_DEPTH | DRW_STATE_DEPTH_GREATER_EQUAL);
+    ps_.bind_ubo(UNIFORM_BUF_SLOT, &dummy_uniform_);
+    ps_.bind_ubo(PIPELINE_BUF_SLOT, &dummy_pipeline_);
+    ps_.bind_ubo(RAYTRACE_BUF_SLOT, &dummy_raytrace_);
+    ps_.bind_ssbo(SAMPLING_BUF_SLOT, &dummy_sampling_);
+    ps_.bind_ssbo(DECAL_BUF_SLOT, &dummy_decal_ssbo_);
+    ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, &dummy_util_tx_);
     auto &sub = ps_.sub("Mesh");
     sub.shader_set(aux_mesh_sh.get());
     mesh_ps_ = &sub;
@@ -244,10 +328,89 @@ class AuxPrepass {
       }
       return;
     }
-    gpu::Batch *geom = DRW_cache_mesh_surface_get(ob_ref.object);
-    if (geom) {
-      ResourceHandleRange res_handle = manager.unique_handle(ob_ref);
-      mesh_ps_->draw(geom, res_handle);
+
+    Object *ob = ob_ref.object;
+    const int materials_len = BKE_object_material_used_with_fallback_eval(*ob);
+    bool any_disp = false;
+    for (int i = 0; i < materials_len; i++) {
+      blender::Material *bl_mat = BKE_object_material_get_eval(ob, i + 1);
+      if (aux_material_has_true_displacement(bl_mat)) {
+        any_disp = true;
+        break;
+      }
+    }
+
+    if (!any_disp) {
+      gpu::Batch *geom = DRW_cache_mesh_surface_get(ob);
+      if (geom) {
+        ResourceHandleRange res_handle = manager.unique_handle(ob_ref);
+        mesh_ps_->draw(geom, res_handle);
+      }
+      return;
+    }
+
+    eevee::ShaderModule *sh_mod = eevee::ShaderModule::module_get();
+    Vector<const GPUMaterial *> slot_gpumats(materials_len, nullptr);
+    Vector<GPUMaterial *> slot_ready(materials_len, nullptr);
+    bool any_ready = false;
+
+    for (int i = 0; i < materials_len; i++) {
+      blender::Material *bl_mat = BKE_object_material_get_eval(ob, i + 1);
+      if (!aux_material_has_true_displacement(bl_mat) || sh_mod == nullptr) {
+        continue;
+      }
+      GPUMaterial *gm = sh_mod->material_shader_get(bl_mat,
+                                                    bl_mat->nodetree,
+                                                    eevee::MAT_PIPE_EXTERNAL_AUX,
+                                                    eevee::MAT_GEOM_MESH,
+                                                    true,
+                                                    nullptr);
+      if (gm == nullptr) {
+        continue;
+      }
+      const GPUMaterialStatus status = GPU_material_status(gm);
+      if (status == GPU_MAT_SUCCESS) {
+        manager.register_layer_attributes(gm);
+        slot_gpumats[i] = gm;
+        slot_ready[i] = gm;
+        any_ready = true;
+        if (GPU_material_flag_get(gm, GPU_MATFLAG_SCENE_TIME)) {
+          has_animated_disp_ = true;
+        }
+      }
+      else if (status == GPU_MAT_QUEUED) {
+        has_pending_disp_compile_ = true;
+      }
+    }
+
+    if (!any_ready) {
+      gpu::Batch *geom = DRW_cache_mesh_surface_get(ob);
+      if (geom) {
+        ResourceHandleRange res_handle = manager.unique_handle(ob_ref);
+        mesh_ps_->draw(geom, res_handle);
+      }
+      return;
+    }
+
+    Span<gpu::Batch *> batches = DRW_cache_mesh_surface_shaded_get(ob, slot_gpumats);
+    ResourceHandleRange res_handle = manager.unique_handle(ob_ref);
+    for (int i : batches.index_range()) {
+      gpu::Batch *batch = batches[i];
+      if (batch == nullptr) {
+        continue;
+      }
+      GPUMaterial *gm = (i < slot_ready.size()) ? slot_ready[i] : nullptr;
+      if (gm != nullptr) {
+        PassMain::Sub *disp_sub = disp_subs_.lookup_or_add_cb(gm, [&]() {
+          auto &sub = ps_.sub(GPU_material_get_name(gm));
+          sub.material_set(manager, gm, false);
+          return &sub;
+        });
+        disp_sub->draw(batch, res_handle);
+      }
+      else {
+        mesh_ps_->draw(batch, res_handle);
+      }
     }
   }
 
@@ -268,6 +431,8 @@ class AuxPrepass {
     const uint64_t cur_deg_update = draw_ctx.depsgraph ?
                                         DEG_get_update_count(draw_ctx.depsgraph) :
                                         0ULL;
+    const uint64_t cur_mat_compile_ts = GPU_pass_global_compilation_count();
+    const int cur_frame = draw_ctx.scene ? draw_ctx.scene->r.cfra : 1;
 
     const bool resized = depth_tx_.ensure_2d(
                              gpu::TextureFormat::SFLOAT_32_DEPTH,
@@ -282,13 +447,23 @@ class AuxPrepass {
                              extent,
                              GPU_TEXTURE_USAGE_SHADER_READ | GPU_TEXTURE_USAGE_ATTACHMENT);
 
-    const bool cache_hit = !resized && cache_valid_ && cached_extent_ == extent &&
-                           cached_deg_update_ == cur_deg_update &&
+    const bool cache_hit = !resized && cache_valid_ && !has_pending_disp_compile_ &&
+                           !(has_animated_disp_ && cur_frame != cached_frame_) &&
+                           cached_extent_ == extent && cached_deg_update_ == cur_deg_update &&
+                           cached_mat_compile_ts_ == cur_mat_compile_ts &&
                            std::memcmp(cached_viewmat_.ptr(), viewmat.ptr(), sizeof(float4x4)) ==
                                0 &&
                            std::memcmp(cached_winmat_.ptr(), winmat.ptr(), sizeof(float4x4)) == 0;
 
     if (!cache_hit) {
+      dummy_uniform_.camera.viewmat = viewmat;
+      dummy_uniform_.camera.viewinv = viewinv;
+      dummy_uniform_.camera.winmat = winmat;
+      dummy_uniform_.camera.wininv = wininv;
+      dummy_uniform_.camera.shading_viewmat = viewmat;
+      dummy_uniform_.camera.shading_viewinv = viewinv;
+      dummy_uniform_.push_update();
+
       fb_.ensure(GPU_ATTACHMENT_TEXTURE(depth_tx_),
                  GPU_ATTACHMENT_TEXTURE(normal_tx_),
                  GPU_ATTACHMENT_TEXTURE(id_tx_));
@@ -303,6 +478,8 @@ class AuxPrepass {
       cached_viewmat_ = viewmat;
       cached_winmat_ = winmat;
       cached_deg_update_ = cur_deg_update;
+      cached_mat_compile_ts_ = cur_mat_compile_ts;
+      cached_frame_ = cur_frame;
       cache_valid_ = true;
     }
 
@@ -361,6 +538,18 @@ class AuxPrepass {
           extent.x,
           extent.y);
       aux.ed_ao_shadow_tx = reinterpret_cast<DuGpuTexture *>(as_tx);
+    }
+
+    if (du_core_host::has_active_cycles_ve_fog(draw_ctx.scene)) {
+      du_core_host::apply_cycles_ve_fog(draw_ctx.depsgraph,
+                                        draw_ctx.scene,
+                                        txl->color,
+                                        static_cast<gpu::Texture *>(depth_tx_),
+                                        aux.winmat,
+                                        aux.viewmat,
+                                        aux.viewinv,
+                                        extent.x,
+                                        extent.y);
     }
 
     if (du_core_host::has_active_perf_volumetrics(draw_ctx.scene, draw_ctx.depsgraph)) {
@@ -435,7 +624,7 @@ class Instance : public DrawEngine {
       prepass.begin_sync();
     }
     if (do_aux_prepass) {
-      aux_prepass.begin_sync();
+      aux_prepass.begin_sync(*draw_ctx);
     }
   }
 

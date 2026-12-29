@@ -390,6 +390,12 @@ Object *add_type(bContext *C,
                  unsigned short local_view_bits) ATTR_NONNULL(1) ATTR_RETURNS_NONNULL;
 
 /**
+ * Assign the shared built-in Proto_GridBox Triplanar prototype material to a newly created mesh
+ * object when it has no materials and UserDef::USER_DEFAULT_MESH_MATERIAL is enabled.
+ */
+void assign_default_mesh_material(Main *bmain, Object *ob);
+
+/**
  * Not an especially efficient function, only added so the single user button can be functional.
  */
 void object_single_user_make(Main *bmain, Scene *scene, Object *ob);

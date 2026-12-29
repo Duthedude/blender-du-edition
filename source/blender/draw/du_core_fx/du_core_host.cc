@@ -258,6 +258,7 @@ static const char *pp_override_toggle_name(const std::string &ov)
   if (ov == "VIRTUAL_GEOMETRY") return "use_virtual_geometry";
   if (ov == "INDIRECT_LIGHTING_CONTROLLER") return "use_indirect_lighting_controller";
   if (ov == "SCREEN_SPACE_AMBIENT_OCCLUSION") return "use_ssao";
+  if (ov == "SCREEN_SPACE_BENT_NORMALS") return "use_ssbn";
   if (ov == "SCREEN_SPACE_REFLECTIONS") return "use_ssr";
   if (ov == "RT_SETTINGS") return "use_rt_settings";
   if (ov == "RT_AMBIENT_OCCLUSION") return "use_rtao";
@@ -311,6 +312,7 @@ static bool pp_prop_belongs_to_override(const char *prop_name, const std::string
   if (ov == "VIRTUAL_GEOMETRY") return pp_str_starts_with(prop_name, "vg_");
   if (ov == "INDIRECT_LIGHTING_CONTROLLER") return pp_str_starts_with(prop_name, "ilc_");
   if (ov == "SCREEN_SPACE_AMBIENT_OCCLUSION") return pp_str_starts_with(prop_name, "ssao_");
+  if (ov == "SCREEN_SPACE_BENT_NORMALS") return pp_str_starts_with(prop_name, "ssbn_");
   if (ov == "SCREEN_SPACE_REFLECTIONS") return pp_str_starts_with(prop_name, "ssr_");
   if (ov == "RT_SETTINGS") return pp_str_starts_with(prop_name, "rt_");
   if (ov == "RT_AMBIENT_OCCLUSION") return pp_str_starts_with(prop_name, "rtao_");
@@ -345,7 +347,9 @@ static bool pp_prop_is_zero_neutral(const char *prop_name)
          STREQ(prop_name, "wb_temperature") || STREQ(prop_name, "wb_tint") ||
          STREQ(prop_name, "ed_intensity") || STREQ(prop_name, "ed_ao_opacity") ||
          STREQ(prop_name, "ed_shadow_opacity") || STREQ(prop_name, "rtao_intensity") ||
-         STREQ(prop_name, "ssao_intensity") || STREQ(prop_name, "rtgi_intensity") ||
+         STREQ(prop_name, "ssao_intensity") || STREQ(prop_name, "ssbn_indirect_diffuse") ||
+         STREQ(prop_name, "ssbn_specular_probe") || STREQ(prop_name, "ssbn_specular_occlusion") ||
+         STREQ(prop_name, "ssbn_direct_micro_shadows") || STREQ(prop_name, "rtgi_intensity") ||
          STREQ(prop_name, "rtr_intensity") || STREQ(prop_name, "ssr_intensity") ||
          STREQ(prop_name, "rtdi_intensity") || STREQ(prop_name, "lgg_lift_w") ||
          STREQ(prop_name, "lgg_gamma_w") || STREQ(prop_name, "lgg_gain_w") ||
@@ -1799,12 +1803,30 @@ bool is_ed_ao_shadow_needed(const Scene *scene, bool use_evaluated)
   return use_ao || use_shd || use_se;
 }
 
+bool has_active_cycles_ve_fog(const Scene *scene)
+{
+  if (scene == nullptr || scene->world == nullptr) {
+    return false;
+  }
+  const WorldVisualEnv &ve = scene->world->visual_env;
+  const bool fog_on = (ve.override_flags & WO_VE_OV_FOG) != 0 &&
+                      (ve.flags & WO_VE_EN_FOG) != 0 && (ve.lfog_opacity > 1e-4f);
+  if (!fog_on) {
+    return false;
+  }
+  if (ve.fog_mode == WO_VE_FOG_VOLUMETRIC) {
+    return ve.fog_density > 1e-5f;
+  }
+  return ve.fog_mode == WO_VE_FOG_MIST || ve.fog_mode == WO_VE_FOG_LINEAR;
+}
+
 bool needs_cycles_aux_buffers(const Scene *scene, bool use_evaluated)
 {
   if (is_pass_debug_enabled(scene, use_evaluated) ||
       is_edge_detection_enabled(scene, use_evaluated) ||
       has_active_motion_blur_volumes(scene, nullptr) ||
-      has_active_perf_volumetrics(scene, nullptr))
+      has_active_perf_volumetrics(scene, nullptr) ||
+      has_active_cycles_ve_fog(scene))
   {
     return true;
   }
@@ -4034,13 +4056,37 @@ void apply_static_motion_blur(Depsgraph *depsgraph,
       GPU_uniformbuf_bind(mask_ubo, 0);
       GPU_texture_bind_ex(depth_tx, mask_samp_near, 0);
 
-      BKE_decal_refresh_collection_lookup(mbv_collections);
+      /* Build an isolated per-pass object -> MBV collection bitmask map so we never clobber the
+       * global decal collection cache (BKE_decal_refresh_collection_lookup). */
+      blender::Map<const Object *, uint32_t> mbv_obj_bits;
+      std::function<void(const Collection *, uint32_t, int)> collect_mbv_bits =
+          [&](const Collection *coll, uint32_t bit, int depth) {
+            if (!coll || depth > 16) {
+              return;
+            }
+            for (const CollectionObject &cob : coll->gobject) {
+              if (cob.ob) {
+                mbv_obj_bits.lookup_or_add(cob.ob, 0u) |= bit;
+                mbv_obj_bits.lookup_or_add(DEG_get_original(cob.ob), 0u) |= bit;
+                if (cob.ob->instance_collection) {
+                  collect_mbv_bits(cob.ob->instance_collection, bit, depth + 1);
+                }
+              }
+            }
+            for (const CollectionChild &child : coll->children) {
+              collect_mbv_bits(child.collection, bit, depth + 1);
+            }
+          };
+      for (int ci = 0; ci < mbv_collections.size() && ci < 32; ci++) {
+        collect_mbv_bits(mbv_collections[ci], (1u << uint32_t(ci)), 0);
+      }
 
       DEG_OBJECT_ITER_BEGIN (&deg_settings, ob) {
         if (ob->type != OB_MESH || (ob->visibility_flag & OB_HIDE_CAMERA) != 0) {
           continue;
         }
-        const uint32_t bits = BKE_decal_object_collection_bits(ob, mbv_collections);
+        const uint32_t bits = mbv_obj_bits.lookup_default(ob, 0u) |
+                              mbv_obj_bits.lookup_default(DEG_get_original(ob), 0u);
         /* In EEVEE (use_drw_cache), mbv_mask_sh already depth-tests against the scene depth_tx,
          * so meshes not belonging to any MBV receiver collection (bits == 0) write 0 onto an
          * already-cleared 0 buffer and never need to be rasterized. */
@@ -5121,10 +5167,759 @@ void main() {
   if (any(isnan(out_rgb)) || any(isinf(out_rgb))) {
     return;
   }
-  float out_a = 1.0 - (1.0 - clamp(src.a, 0.0, 1.0)) * vol.w;
+  /* Preserve additive volumetric light beams on Transparent Film (R_ALPHAPREMUL) sky pixels. */
+  float beam_peak = max(max(vol.x, vol.y), vol.z);
+  float beam_a = clamp(beam_peak / (1.0 + beam_peak), 0.0, 1.0);
+  float ext_a = 1.0 - (1.0 - clamp(src.a, 0.0, 1.0)) * vol.w;
+  float out_a = clamp(max(ext_a, beam_a), 0.0, 1.0);
   imageStore(pv_out_img, pc, vec4(max(out_rgb, vec3(0.0)), out_a));
 }
 )GLSL";
+
+struct alignas(16) CycVEFogUBO {
+  float wininv[16];
+  float viewinv[16];
+  float cam_pos[4];
+  int screen_mode[4]; /* x=w, y=h, z=fog_mode, w=flags (bit0:affect_sky, bit1:use_pbs, bit2:has_sun) */
+  int counts[4];      /* x=local_light_count, y=mist_type, z=0, w=0 */
+  float fog_col_dens[4];
+  float fog_dist_aniso[4];
+  float fog_height_op[4]; /* x=base_h, y=max_h, z=sun_inscatter, w=fog_opacity */
+  float sun_dir_energy[4];
+  float sun_col_vol[4];   /* rgb=eff_sun_col, w=primary_sun_vol_fac */
+  float sky_amb_z[4];
+  float sky_amb_px[4];
+  float sky_amb_nx[4];
+  float sky_amb_py[4];
+  float sky_amb_ny[4];
+  float local_lights[64][4]; /* Up to 16 local lights x 4 vec4s */
+};
+
+static gpu::Shader *g_cyc_ve_fog_sh = nullptr;
+
+static constexpr const char *kCycVEFogGLSL = R"GLSL(
+float vef_hg(float cos_t, float g) {
+  float g2 = g * g;
+  float denom = 1.0 + g2 - 2.0 * g * cos_t;
+  return (1.0 / 12.5663706) * (1.0 - g2) / max(0.0001, denom * sqrt(max(0.0001, denom)));
+}
+
+float vef_dual_phase(float cos_t, float anisotropy) {
+  float g_fwd = clamp(anisotropy, -0.85, 0.85);
+  float g_wide = -0.25 * abs(g_fwd);
+  float p_fwd = vef_hg(cos_t, g_fwd);
+  float p_wide = vef_hg(cos_t, g_wide);
+  return min(mix(p_wide, p_fwd, 0.72), 1.8);
+}
+
+void vef_step_params(float t0, float seg_len, int k_steps, float u, out float r_t, out float r_dt) {
+  float near_s = max(2.0, seg_len * 0.015);
+  float log_k = log(1.0 + seg_len / near_s);
+  float exp_lu = exp(log_k * u);
+  r_t = t0 + near_s * (exp_lu - 1.0);
+  r_dt = (near_s * log_k * exp_lu) / float(k_steps);
+}
+
+vec3 vef_sky_ambient(vec3 ray_dir) {
+  bool use_pbs = (vef.screen_mode.w & 2) != 0;
+  if (!use_pbs) {
+    return max(vef.sky_amb_z.rgb, vec3(0.02));
+  }
+  vec2 hxy = ray_dir.xy;
+  float hlen2 = dot(hxy, hxy);
+  vec3 sky_h;
+  if (hlen2 > 1e-6) {
+    hxy *= inversesqrt(hlen2);
+    vec3 sx = (hxy.x >= 0.0) ? vef.sky_amb_px.rgb : vef.sky_amb_nx.rgb;
+    vec3 sy = (hxy.y >= 0.0) ? vef.sky_amb_py.rgb : vef.sky_amb_ny.rgb;
+    sky_h = sx * (hxy.x * hxy.x) + sy * (hxy.y * hxy.y);
+  }
+  else {
+    sky_h = 0.25 * (vef.sky_amb_px.rgb + vef.sky_amb_nx.rgb + vef.sky_amb_py.rgb +
+                    vef.sky_amb_ny.rgb);
+  }
+  return max((vef.sky_amb_z.rgb * 0.42 + sky_h * 0.58) * 0.48, vec3(0.004));
+}
+
+void main() {
+  ivec2 pc = ivec2(gl_GlobalInvocationID.xy);
+  int w = vef.screen_mode.x;
+  int h = vef.screen_mode.y;
+  if (pc.x >= w || pc.y >= h) {
+    return;
+  }
+
+  float raw_d = texelFetch(vef_depth_tx, pc, 0).r;
+  float d_std = 1.0 - raw_d;
+  bool is_sky = (d_std >= 0.999999);
+  int fog_mode = vef.screen_mode.z;
+  int flags = vef.screen_mode.w;
+  bool affect_sky = (flags & 1) != 0;
+  bool has_sun = (flags & 4) != 0;
+
+  float fog_opacity = clamp(vef.fog_height_op.w, 0.0, 1.0);
+  if (fog_opacity <= 1e-4 || (is_sky && !affect_sky)) {
+    return;
+  }
+
+  vec2 uv = (vec2(pc) + 0.5) / vec2(max(w, 1), max(h, 1));
+  vec2 ndc = uv * 2.0 - 1.0;
+  vec3 cam_pos = vef.cam_pos.xyz;
+  bool is_persp = (vef.cam_pos.w > 0.5);
+  vec4 vpos4 = vef.wininv * vec4(ndc, min(d_std, 0.99999) * 2.0 - 1.0, 1.0);
+  vec3 view_pos = vpos4.xyz / ((abs(vpos4.w) < 1e-6) ? 1e-6 : vpos4.w);
+  vec3 world_pos = (vef.viewinv * vec4(view_pos, 1.0)).xyz;
+  vec3 ray_dir = is_persp ? normalize((vef.viewinv * vec4(view_pos, 0.0)).xyz) :
+                            -normalize(vef.viewinv[2].xyz);
+  float scene_dist = is_sky ? 1e6 :
+                              (is_persp ? max(length(view_pos), 0.001) : max(-view_pos.z, 0.001));
+
+  vec4 src = imageLoad(vef_color_img, pc);
+  vec3 col = src.rgb;
+  float out_a = clamp(src.a, 0.0, 1.0);
+
+  if (fog_mode == 0) {
+    /* Volumetric Fog matching EEVEE vol_fog_trace_comp. */
+    float dens = max(vef.fog_col_dens.w, 0.0);
+    float t0 = max(vef.fog_dist_aniso.x, 0.0);
+    float max_d = max(vef.fog_dist_aniso.z, t0 + 1.0);
+    float t1 = is_sky ? max_d : min(scene_dist, max_d);
+    if (dens <= 1e-5 || t1 <= t0 + 1e-3) {
+      return;
+    }
+    float seg_len = t1 - t0;
+    vec3 fog_albedo = vef.fog_col_dens.rgb;
+    float aniso = clamp(vef.fog_dist_aniso.w, -0.9, 0.9);
+    float base_h = vef.fog_height_op.x;
+    float height_span = max(vef.fog_height_op.y - base_h, 0.5);
+    float inv_h_span = 2.5 / height_span;
+    vec3 sky_amb = vef_sky_ambient(ray_dir);
+
+    vec3 sun_dir = normalize(vef.sun_dir_energy.xyz);
+    float sun_energy = min(max(vef.sun_dir_energy.w, 0.0), 500.0);
+    float sun_inscatter = max(vef.fog_height_op.z, 0.0);
+    float sun_vol_fac = max(vef.sun_col_vol.w, 0.0);
+    bool active_sun = has_sun && (sun_energy > 1e-4) && (sun_inscatter > 1e-4) &&
+                      (sun_vol_fac > 1e-5);
+    float sun_phase = vef_dual_phase(dot(ray_dir, sun_dir), aniso);
+    vec3 sun_base = active_sun ?
+                        (vef.sun_col_vol.rgb *
+                         (sun_energy * sun_vol_fac * 1.5 * sun_phase * sun_inscatter)) :
+                        vec3(0.0);
+
+    int loc_count = vef.counts.x;
+    int kSteps = 48;
+    vec3 inscatter = vec3(0.0);
+    float trans = 1.0;
+
+    for (int s = 0; s < kSteps; s++) {
+      float u = (float(s) + 0.5) / float(kSteps);
+      float t;
+      float dt;
+      vef_step_params(t0, seg_len, kSteps, u, t, dt);
+      vec3 P = cam_pos + ray_dir * t;
+      float h_above = max(P.z - base_h, 0.0);
+      float sigma = dens * exp(-h_above * inv_h_span);
+      if (sigma <= 1e-6) {
+        continue;
+      }
+
+      vec3 step_light = sky_amb + sun_base;
+      if (loc_count > 0) {
+        vec3 loc_sum = vec3(0.0);
+        for (int li = 0; li < loc_count; li++) {
+          int lb = li * 4;
+          vec3 lp = vef.local_lights[lb + 0].xyz;
+          float lrng = vef.local_lights[lb + 0].w;
+          vec3 to_l = lp - P;
+          float d_sq = dot(to_l, to_l);
+          float dist = sqrt(max(d_sq, 1e-8));
+          if (lrng > 0.0 && dist >= lrng) {
+            continue;
+          }
+          vec3 L = to_l / dist;
+          vec3 z_axis = vef.local_lights[lb + 1].xyz;
+          int lt = int(vef.local_lights[lb + 1].w + 0.5);
+          float atten = 1.0;
+          if (lrng > 0.0) {
+            float nd = clamp(dist / lrng, 0.0, 1.0);
+            float win = 1.0 - nd * nd;
+            atten = win * win;
+          }
+          if (lt == 2) {
+            float cos_outer = vef.local_lights[lb + 3].x;
+            float cos_inner = vef.local_lights[lb + 3].y;
+            float ca = dot(z_axis, L);
+            if (ca <= cos_outer) {
+              continue;
+            }
+            atten *= (cos_inner > cos_outer + 1e-4) ?
+                         smoothstep(cos_outer, cos_inner, ca) :
+                         1.0;
+          }
+          float r_sq = vef.local_lights[lb + 3].z;
+          float geom_pow = 2.0 / max(1e-4, d_sq + r_sq + dist * sqrt(d_sq + r_sq));
+          if (lt == 3) {
+            geom_pow *= clamp(dot(z_axis, L), 0.0, 1.0);
+          }
+          float ph = vef_dual_phase(dot(ray_dir, L), aniso);
+          loc_sum += vef.local_lights[lb + 2].rgb * (geom_pow * atten * ph);
+        }
+        step_light += loc_sum;
+      }
+
+      float step_trans = exp(-sigma * dt);
+      inscatter += trans * (fog_albedo * step_light) * (1.0 - step_trans);
+      trans *= step_trans;
+      if (trans < 0.005) {
+        trans = 0.0;
+        break;
+      }
+    }
+
+    inscatter *= fog_opacity;
+    trans = mix(1.0, trans, fog_opacity);
+    col = col * trans + inscatter;
+    out_a = 1.0 - (1.0 - out_a) * trans;
+  }
+  else {
+    /* Pure Linear / Mist matching EEVEE fog_comp (eevee_visual_env.bsl.hh:3000-3050). */
+    float f_start = vef.fog_dist_aniso.x;
+    float f_end = max(vef.fog_dist_aniso.y, f_start + 0.001);
+    float base_h = vef.fog_height_op.x;
+    float max_h = max(vef.fog_height_op.y, base_h + 0.5);
+
+    float t = is_sky ? 1.0 : clamp((scene_dist - f_start) / (f_end - f_start), 0.0, 1.0);
+    float fog_fac = t;
+    if (fog_mode == 1) {
+      int mtype = vef.counts.y;
+      if (mtype == 0) {
+        fog_fac = t * t;
+      }
+      else if (mtype == 2) {
+        fog_fac = sqrt(t);
+      }
+    }
+
+    if (is_sky) {
+      fog_fac *= exp(-max(ray_dir.z, 0.0) * 4.5);
+    }
+    else {
+      float h_above = max(world_pos.z - base_h, 0.0);
+      fog_fac *= exp(-2.0 * h_above / (max_h - base_h));
+    }
+
+    fog_fac = clamp(fog_fac * fog_opacity, 0.0, 1.0);
+
+    vec3 sun_col = has_sun ? vef.sun_col_vol.rgb : vec3(0.0);
+    vec3 sun_dir = normalize(vef.sun_dir_energy.xyz);
+    float sun_energy = min(max(vef.sun_dir_energy.w, 0.0), 25.0);
+    float sun_dot = max(dot(ray_dir, sun_dir), 0.0);
+    float inscatter_amt = vef.fog_height_op.z * pow(sun_dot, 6.0) * min(sun_energy * 0.25, 2.0);
+    vec3 f_col = vef.fog_col_dens.rgb + sun_col * inscatter_amt;
+
+    col = mix(col, f_col, fog_fac);
+    out_a = 1.0 - (1.0 - out_a) * (1.0 - fog_fac);
+  }
+
+  if (!any(isnan(col)) && !any(isinf(col))) {
+    imageStore(vef_color_img, pc, vec4(max(col, vec3(0.0)), clamp(out_a, 0.0, 1.0)));
+  }
+}
+)GLSL";
+
+static bool ensure_cyc_ve_fog_shader()
+{
+  if (g_cyc_ve_fog_sh) {
+    return true;
+  }
+  static constexpr const char *kUboSrc =
+      "struct CycVEFogUBO {\n"
+      "  mat4 wininv;\n"
+      "  mat4 viewinv;\n"
+      "  vec4 cam_pos;\n"
+      "  ivec4 screen_mode;\n"
+      "  ivec4 counts;\n"
+      "  vec4 fog_col_dens;\n"
+      "  vec4 fog_dist_aniso;\n"
+      "  vec4 fog_height_op;\n"
+      "  vec4 sun_dir_energy;\n"
+      "  vec4 sun_col_vol;\n"
+      "  vec4 sky_amb_z;\n"
+      "  vec4 sky_amb_px;\n"
+      "  vec4 sky_amb_nx;\n"
+      "  vec4 sky_amb_py;\n"
+      "  vec4 sky_amb_ny;\n"
+      "  vec4 local_lights[64];\n"
+      "};\n";
+  using namespace blender::gpu::shader;
+  ShaderCreateInfo info("pyGPU_Shader");
+  info.local_group_size(8, 8, 1);
+  info.typedef_source_generated = kUboSrc;
+  info.uniform_buf(0, "CycVEFogUBO", "vef");
+  info.sampler(0, ImageType::Depth2D, "vef_depth_tx");
+  info.image(0,
+             gpu::TextureFormat::SFLOAT_16_16_16_16,
+             Qualifier::read_write,
+             ImageReadWriteType::Float2D,
+             "vef_color_img");
+  info.compute_source_generated = kCycVEFogGLSL;
+  g_cyc_ve_fog_sh = GPU_shader_create_from_info_python(
+      reinterpret_cast<const GPUShaderCreateInfo *>(&info));
+  return g_cyc_ve_fog_sh != nullptr;
+}
+
+struct CycPbsSunEntry {
+  float3 dir;
+  float energy;
+  float3 color;
+  float vol_fac;
+};
+
+static float3 eval_pbs_sky_dir_cpu(const WorldVisualEnv &ve,
+                                   const WorldPbsAtmCoeffs &atm,
+                                   const CycPbsSunEntry *suns,
+                                   int sun_count,
+                                   const float3 V_in)
+{
+  constexpr float kPi = 3.14159265359f;
+  constexpr float kPlanetRadius = 6378100.0f;
+  constexpr float kOzoneMinAlt = 20000.0f;
+  constexpr float kOzoneWidth = 20000.0f;
+  constexpr float kOzoneStart = 6398100.0f;
+  constexpr float kOzoneEnd = 6418100.0f;
+  constexpr float kIsoPhase = 0.07957747154f;
+
+  const float v_len2 = math::length_squared(V_in);
+  const float3 V = (v_len2 > 1e-10f) ? (V_in / std::sqrt(v_len2)) : float3(0.0f, 0.0f, 1.0f);
+  const float3 up(0.0f, 0.0f, 1.0f);
+
+  const float air_falloff = 1.0f / std::max(atm.air_scale_h, 10.0f);
+  const float aer_falloff = 1.0f / std::max(atm.aer_scale_h, 10.0f);
+  const float aer_g = std::clamp(atm.aer_anisotropy, -0.95f, 0.95f);
+  const float aer_phase_const = (3.0f / (8.0f * kPi)) * (1.0f - aer_g * aer_g) /
+                                (2.0f + aer_g * aer_g);
+  const float3 air_ext(atm.air_ext[0], atm.air_ext[1], atm.air_ext[2]);
+  const float3 air_scat(atm.air_scat[0], atm.air_scat[1], atm.air_scat[2]);
+  const float3 aer_scat(atm.aer_scat[0], atm.aer_scat[1], atm.aer_scat[2]);
+  const float3 ozone_ext(atm.ozone_ext[0], atm.ozone_ext[1], atm.ozone_ext[2]);
+  const float atm_radius = std::max(atm.atm_radius, kPlanetRadius + 1000.0f);
+
+  auto intersect_sphere = [](float sphere_r, float cos_chi, float radial_dist) -> float2 {
+    const float ratio = sphere_r / std::max(radial_dist, 1.0f);
+    const float d = ratio * ratio - std::clamp(1.0f - cos_chi * cos_chi, 0.0f, 1.0f);
+    if (d < 0.0f) {
+      return float2(-1.0f, -1.0f);
+    }
+    const float sd = std::sqrt(d);
+    return float2(radial_dist * (-cos_chi - sd), radial_dist * (-cos_chi + sd));
+  };
+  auto cos_horizon = [](float r) -> float {
+    const float sin_hor = std::min(kPlanetRadius / std::max(r, kPlanetRadius), 1.0f);
+    return -std::sqrt(std::max(1.0f - sin_hor * sin_hor, 0.0f));
+  };
+  auto chapman_upper = [](float z, float c) -> float {
+    const float n = 0.761643f * ((1.0f + 2.0f * z) - (c * c * z));
+    const float d = c * z + std::sqrt(std::max(z * (1.47721f + 0.273828f * (c * c * z)), 1e-6f));
+    return 0.5f * c + (n / std::max(d, 1e-6f));
+  };
+  auto chapman_horiz = [](float z) -> float {
+    const float inv_sqrt_z = 1.0f / std::sqrt(std::max(z, 1e-6f));
+    const float s = z * inv_sqrt_z;
+    return 0.626657f * (inv_sqrt_z + 2.0f * s);
+  };
+  auto ozone_density = [](float h) -> float {
+    const float s = 2.0f / kOzoneWidth;
+    const float o = -2.0f * kOzoneMinAlt / kOzoneWidth - 1.0f;
+    return std::clamp(1.0f - std::fabs(h * s + o), 0.0f, 1.0f);
+  };
+  auto sun_transmittance = [&](float cos_theta, float r) -> float3 {
+    if (cos_theta < cos_horizon(r)) {
+      return float3(0.0f);
+    }
+    const float zx = air_falloff * r;
+    const float zy = aer_falloff * r;
+    const float Zx = air_falloff * kPlanetRadius;
+    const float Zy = aer_falloff * kPlanetRadius;
+    const float sin_theta = std::sqrt(std::clamp(1.0f - cos_theta * cos_theta, 0.0f, 1.0f));
+    float chx = chapman_upper(zx, std::fabs(cos_theta)) * std::exp(std::min(Zx - zx, 40.0f));
+    float chy = chapman_upper(zy, std::fabs(cos_theta)) * std::exp(std::min(Zy - zy, 40.0f));
+    if (cos_theta < 0.0f) {
+      const float z0x = zx * sin_theta;
+      const float z0y = zy * sin_theta;
+      chx = std::max(2.0f * chapman_horiz(z0x) * std::exp(std::min(Zx - z0x, 40.0f)) - chx, 0.0f);
+      chy = std::max(2.0f * chapman_horiz(z0y) * std::exp(std::min(Zy - z0y, 40.0f)) - chy, 0.0f);
+    }
+    const float2 t_in = intersect_sphere(kOzoneStart, cos_theta, r);
+    const float2 t_out = intersect_sphere(kOzoneEnd, cos_theta, r);
+    float te1, tx1, te2, tx2;
+    if (t_in.x < 0.0f && t_in.y >= 0.0f) {
+      te1 = t_in.y;
+      tx2 = std::max(t_out.y, te1);
+      te2 = tx1 = (tx2 - te1) * 0.5f;
+    }
+    else {
+      te1 = std::max(t_out.x, 0.0f);
+      tx1 = (t_in.x >= 0.0f) ? t_in.x : std::max(t_out.y, 0.0f);
+      if (t_in.x >= 0.0f && t_out.y > t_in.y) {
+        te2 = t_in.y;
+        tx2 = t_out.y;
+      }
+      else {
+        tx2 = tx1;
+        te2 = tx1 = (tx2 - te1) * 0.5f;
+      }
+    }
+    float oz = 0.0f;
+    const float dt1 = std::max(tx1 - te1, 0.0f) * 0.5f;
+    const float dt2 = std::max(tx2 - te2, 0.0f) * 0.5f;
+    for (int i = 0; i < 2; i++) {
+      const float f = (float(i) + 0.5f) * 0.5f;
+      const float t1 = te1 + (tx1 - te1) * f;
+      const float t2 = te2 + (tx2 - te2) * f;
+      const float h1 = std::sqrt(std::max(r * r + t1 * (2.0f * r * cos_theta + t1), 0.0f)) -
+                       kPlanetRadius;
+      const float h2 = std::sqrt(std::max(r * r + t2 * (2.0f * r * cos_theta + t2), 0.0f)) -
+                       kPlanetRadius;
+      oz += ozone_density(h1) * dt1 + ozone_density(h2) * dt2;
+    }
+    oz *= 0.6f;
+    const float3 od = air_ext * (chx * atm.air_scale_h) + float3(atm.aer_ext * (chy * atm.aer_scale_h)) +
+                      ozone_ext * oz;
+    return float3(std::exp(-od.x), std::exp(-od.y), std::exp(-od.z));
+  };
+
+  const float cam_alt = std::max(ve.pbs_altitude, 1.0f);
+  const float r0 = kPlanetRadius + cam_alt;
+  const float3 O = up * r0;
+  const float cos_chi = math::dot(up, V);
+  const float cos_hor = cos_horizon(r0);
+  const float2 t_atm = intersect_sphere(atm_radius, cos_chi, r0);
+  float t_exit = std::max(t_atm.y, 0.0f);
+  float3 ground_rad(0.0f);
+
+  float3 sun_cols[4] = {};
+  float sun_ray_phase[4] = {};
+  float sun_mie_phase[4] = {};
+  for (int li = 0; li < sun_count && li < 4; li++) {
+    const float ldv = math::dot(suns[li].dir, V);
+    sun_cols[li] = suns[li].color * suns[li].energy;
+    sun_ray_phase[li] = (3.0f / (16.0f * kPi)) * (1.0f + ldv * ldv);
+    const float denom = std::max(1.0f + aer_g * aer_g - 2.0f * aer_g * ldv, 1e-4f);
+    sun_mie_phase[li] = aer_phase_const * ((1.0f + ldv * ldv) / (denom * std::sqrt(denom)));
+  }
+
+  float3 sky_color(0.0f);
+  float3 trans(1.0f);
+  const float3 g_alb(ve.pbs_ground_color[0], ve.pbs_ground_color[1], ve.pbs_ground_color[2]);
+
+  if (sun_count > 0) {
+    constexpr int kSamples = 24;
+    for (int s = 0; s < kSamples; s++) {
+      const float f0 = float(s) / float(kSamples);
+      const float f1 = float(s + 1) / float(kSamples);
+      const float t0 = f0 * f0 * t_exit;
+      const float t1 = f1 * f1 * t_exit;
+      const float t = 0.5f * (t0 + t1);
+      const float dt = t1 - t0;
+
+      const float3 P = O + V * t;
+      const float r = std::max(math::length(P), kPlanetRadius);
+      const float3 N = P / r;
+      const float height = r - kPlanetRadius;
+
+      const float d_air = std::exp(-height * air_falloff);
+      const float d_aer = std::exp(-height * aer_falloff);
+      const float3 air_s = air_scat * d_air;
+      const float3 aer_s = aer_scat * d_aer;
+      const float3 scat_ms = air_s + aer_s;
+      const float3 sigma_e = air_ext * d_air + float3(atm.aer_ext * d_aer) +
+                             ozone_ext * ozone_density(height);
+      const float3 seg_t(
+          std::exp(-sigma_e.x * dt), std::exp(-sigma_e.y * dt), std::exp(-sigma_e.z * dt));
+
+      float3 S(0.0f);
+      const float3 ray_frac(air_s.x / std::max(sigma_e.x, 1e-12f),
+                            air_s.y / std::max(sigma_e.y, 1e-12f),
+                            air_s.z / std::max(sigma_e.z, 1e-12f));
+      for (int li = 0; li < sun_count && li < 4; li++) {
+        const float cos_sun = math::dot(N, suns[li].dir);
+        const float3 sun_t = sun_transmittance(cos_sun, r);
+        const float3 single_s = sun_t * (air_s * sun_ray_phase[li] + aer_s * sun_mie_phase[li]);
+        const float ms_elev = std::max(cos_sun, 0.0f);
+        const float3 ms_lum = (sun_t * (ray_frac * 0.22f + g_alb * (0.08f * ms_elev)) +
+                               ray_frac * (0.04f * std::max(cos_sun + 0.2f, 0.0f))) *
+                              kIsoPhase;
+        S += sun_cols[li] * (single_s + ms_lum * scat_ms * 1.4f);
+      }
+
+      const float3 s_int((S.x - S.x * seg_t.x) / std::max(sigma_e.x, 1e-12f),
+                         (S.y - S.y * seg_t.y) / std::max(sigma_e.y, 1e-12f),
+                         (S.z - S.z * seg_t.z) / std::max(sigma_e.z, 1e-12f));
+      sky_color += trans * s_int;
+      trans *= seg_t;
+    }
+  }
+
+  float3 out_col = sky_color + ground_rad * trans;
+  const float lum = 0.2126f * out_col.x + 0.7152f * out_col.y + 0.0722f * out_col.z;
+  out_col = float3(lum + (out_col.x - lum) * atm.color_sat,
+                   lum + (out_col.y - lum) * atm.color_sat,
+                   lum + (out_col.z - lum) * atm.color_sat);
+
+  const float hor_angle = std::acos(std::clamp(cos_hor, -1.0f, 1.0f));
+  const float chi_angle = std::acos(std::clamp(cos_chi, -1.0f, 1.0f));
+  const float nrm_angle = std::clamp((hor_angle - chi_angle) / std::max(hor_angle, 1e-4f), 0.0f, 1.0f);
+  const float lt = std::clamp(std::exp(atm.hz_x * nrm_angle) * atm.hz_y - atm.hz_y, 0.0f, 1.0f);
+  out_col *= float3(ve.pbs_horizon_tint[0] + (ve.pbs_zenith_tint[0] - ve.pbs_horizon_tint[0]) * lt,
+                    ve.pbs_horizon_tint[1] + (ve.pbs_zenith_tint[1] - ve.pbs_horizon_tint[1]) * lt,
+                    ve.pbs_horizon_tint[2] + (ve.pbs_zenith_tint[2] - ve.pbs_horizon_tint[2]) * lt);
+  out_col *= std::pow(2.0f, ve.pbs_exposure);
+  return out_col;
+}
+
+void apply_cycles_ve_fog(Depsgraph *depsgraph,
+                         const Scene *scene,
+                         gpu::Texture *color_tx,
+                         gpu::Texture *depth_tx,
+                         const float winmat_arr[16],
+                         const float /*viewmat_arr*/[16],
+                         const float viewinv_arr[16],
+                         int width,
+                         int height)
+{
+  if (!scene || !scene->world || !color_tx || !depth_tx || width < 1 || height < 1 ||
+      !has_active_cycles_ve_fog(scene) || !ensure_cyc_ve_fog_shader())
+  {
+    return;
+  }
+
+  const World *world = scene->world;
+  const WorldVisualEnv &ve = world->visual_env;
+  const bool pbr_sky_enabled = (ve.override_flags & WO_VE_OV_VISUAL_ENV) != 0 &&
+                               (ve.flags & WO_VE_EN_VISUAL_ENV) != 0 &&
+                               ve.sky_type == WO_VE_SKY_PHYSICALLY_BASED;
+  const int hide_flag = (depsgraph != nullptr && DEG_get_mode(depsgraph) == DAG_EVAL_RENDER) ?
+                            OB_HIDE_RENDER :
+                            OB_HIDE_VIEWPORT;
+
+  float4x4 winmat(reinterpret_cast<const float(*)[4]>(winmat_arr));
+  float4x4 viewinv(reinterpret_cast<const float(*)[4]>(viewinv_arr));
+  float4x4 wininv = math::invert(winmat);
+  const float3 cam_pos = viewinv.location();
+
+  CycVEFogUBO u{};
+  std::memcpy(u.wininv, wininv.base_ptr(), sizeof(u.wininv));
+  std::memcpy(u.viewinv, viewinv_arr, sizeof(u.viewinv));
+  u.cam_pos[0] = cam_pos.x;
+  u.cam_pos[1] = cam_pos.y;
+  u.cam_pos[2] = cam_pos.z;
+  u.cam_pos[3] = (winmat[3][3] == 0.0f) ? 1.0f : 0.0f;
+
+  CycPbsSunEntry suns[4] = {};
+  int sun_count = 0;
+  int loc_count = 0;
+  constexpr int kMaxLocalLights = 16;
+
+  if (depsgraph != nullptr) {
+    DEGObjectIterSettings deg_settings = {nullptr};
+    deg_settings.depsgraph = depsgraph;
+    deg_settings.flags = DEG_OBJECT_ITER_FOR_RENDER_ENGINE_FLAGS;
+    DEG_OBJECT_ITER_BEGIN (&deg_settings, ob) {
+      if (ob == nullptr || ob->type != OB_LAMP || ob->data == nullptr) {
+        continue;
+      }
+      if ((ob->visibility_flag & hide_flag) != 0) {
+        continue;
+      }
+      const blender::Light *la = id_cast<const blender::Light *>(ob->data);
+      const float power = BKE_light_power(*la);
+      if (power <= 1e-5f) {
+        continue;
+      }
+      const float4x4 &m = ob->object_to_world();
+      if (la->type == LA_SUN) {
+        const float3 dir_raw(m[2][0], m[2][1], m[2][2]);
+        const float dir_len = math::length(dir_raw);
+        if (dir_len < 1e-6f) {
+          continue;
+        }
+        const CycPbsSunEntry entry = {
+            dir_raw / dir_len,
+            power,
+            BKE_light_color(*la),
+            std::max(la->volume_fac, 0.0f),
+        };
+        if (sun_count < 4) {
+          int pos = sun_count++;
+          while (pos > 0 && suns[pos - 1].energy < entry.energy) {
+            suns[pos] = suns[pos - 1];
+            pos--;
+          }
+          suns[pos] = entry;
+        }
+        else if (entry.energy > suns[3].energy) {
+          int pos = 3;
+          while (pos > 0 && suns[pos - 1].energy < entry.energy) {
+            suns[pos] = suns[pos - 1];
+            pos--;
+          }
+          suns[pos] = entry;
+        }
+      }
+      else if (ve.fog_mode == WO_VE_FOG_VOLUMETRIC && loc_count < kMaxLocalLights) {
+        const float vol_fac = std::max(la->volume_fac, 0.0f);
+        if (vol_fac <= 1e-5f) {
+          continue;
+        }
+        const float3 pos_ws = m.location();
+        float3 z_axis = math::normalize(m.z.xyz());
+        if (math::length_squared(z_axis) < 1e-8f) {
+          z_axis = float3(0.0f, 0.0f, 1.0f);
+        }
+        const float rng = (la->mode & LA_CUSTOM_ATTENUATION) ?
+                              std::max(0.5f, la->att_dist) :
+                              -1.0f;
+        const int lt = (la->type == LA_SPOT) ? 2 : ((la->type == LA_AREA) ? 3 : 1);
+        float rad = std::max(la->radius, 0.01f);
+        float p_val = power * (0.25f / float(M_PI)) * vol_fac;
+        float cos_outer = 0.0f;
+        float cos_inner = 0.0f;
+        if (la->type == LA_SPOT) {
+          const float half_ang = std::clamp(la->spotsize * 0.5f, 0.01f, 1.55f);
+          cos_outer = std::cos(half_ang);
+          cos_inner = std::cos(std::clamp(half_ang * (1.0f - la->spotblend), 0.0f, half_ang));
+        }
+        else if (la->type == LA_AREA) {
+          const float sx = std::max(la->area_size, 0.01f);
+          const float sy = (la->area_shape == LA_AREA_SQUARE || la->area_shape == LA_AREA_DISK) ?
+                               sx :
+                               std::max(la->area_sizey, 0.01f);
+          float area = sx * sy;
+          if (la->area_shape == LA_AREA_DISK || la->area_shape == LA_AREA_ELLIPSE) {
+            area *= float(M_PI) * 0.25f;
+          }
+          rad = std::max(sx, sy) * 0.5f;
+          p_val = power * (1.0f / (float(M_PI) * std::max(area, 1e-4f))) * vol_fac;
+        }
+        const float3 col = BKE_light_color(*la);
+        const int lb = loc_count * 4;
+        u.local_lights[lb + 0][0] = pos_ws.x;
+        u.local_lights[lb + 0][1] = pos_ws.y;
+        u.local_lights[lb + 0][2] = pos_ws.z;
+        u.local_lights[lb + 0][3] = rng;
+        u.local_lights[lb + 1][0] = z_axis.x;
+        u.local_lights[lb + 1][1] = z_axis.y;
+        u.local_lights[lb + 1][2] = z_axis.z;
+        u.local_lights[lb + 1][3] = float(lt);
+        u.local_lights[lb + 2][0] = col.x * p_val;
+        u.local_lights[lb + 2][1] = col.y * p_val;
+        u.local_lights[lb + 2][2] = col.z * p_val;
+        u.local_lights[lb + 2][3] = 0.0f;
+        u.local_lights[lb + 3][0] = cos_outer;
+        u.local_lights[lb + 3][1] = cos_inner;
+        u.local_lights[lb + 3][2] = rad * rad;
+        u.local_lights[lb + 3][3] = 0.0f;
+        loc_count++;
+      }
+    }
+    DEG_OBJECT_ITER_END;
+  }
+
+  const float3 primary_sun_dir = (sun_count > 0) ? suns[0].dir : float3(0.0f, 0.0f, 1.0f);
+  const float primary_sun_energy = (sun_count > 0) ? suns[0].energy : 0.0f;
+  const float primary_sun_vol_fac = (sun_count > 0) ? suns[0].vol_fac : 0.0f;
+  float3 eff_sun_col(0.0f);
+  if (sun_count > 0) {
+    float sun_tint[3] = {1.0f, 1.0f, 1.0f};
+    if (pbr_sky_enabled && (ve.flags & WO_VE_PBS_TINT_SUN_FROM_SKY) != 0) {
+      BKE_world_pbs_eval_sun_tint(ve, primary_sun_dir.z, sun_tint);
+    }
+    eff_sun_col = float3(suns[0].color.x * sun_tint[0],
+                         suns[0].color.y * sun_tint[1],
+                         suns[0].color.z * sun_tint[2]);
+  }
+
+  int flags = 0;
+  if ((ve.flags & WO_VE_LFOG_AFFECT_SKY) != 0) flags |= 1;
+  if (pbr_sky_enabled) flags |= 2;
+  if (sun_count > 0) flags |= 4;
+  u.screen_mode[0] = width;
+  u.screen_mode[1] = height;
+  u.screen_mode[2] = ve.fog_mode;
+  u.screen_mode[3] = flags;
+  u.counts[0] = loc_count;
+  u.counts[1] = int(world->mistype);
+  u.counts[2] = 0;
+  u.counts[3] = 0;
+
+  u.fog_col_dens[0] = ve.fog_color[0];
+  u.fog_col_dens[1] = ve.fog_color[1];
+  u.fog_col_dens[2] = ve.fog_color[2];
+  u.fog_col_dens[3] = ve.fog_density;
+
+  const float f_start = (ve.fog_mode == WO_VE_FOG_MIST) ? world->miststa : ve.fog_start;
+  const float f_end = (ve.fog_mode == WO_VE_FOG_MIST) ? (world->miststa + world->mistdist) :
+                                                        ve.fog_end;
+  u.fog_dist_aniso[0] = f_start;
+  u.fog_dist_aniso[1] = f_end;
+  u.fog_dist_aniso[2] = ve.fog_max_distance;
+  u.fog_dist_aniso[3] = ve.fog_anisotropy;
+
+  u.fog_height_op[0] = ve.fog_base_height;
+  u.fog_height_op[1] = ve.fog_max_height;
+  u.fog_height_op[2] = ve.fog_sun_inscatter;
+  u.fog_height_op[3] = std::clamp(ve.lfog_opacity, 0.0f, 1.0f);
+
+  u.sun_dir_energy[0] = primary_sun_dir.x;
+  u.sun_dir_energy[1] = primary_sun_dir.y;
+  u.sun_dir_energy[2] = primary_sun_dir.z;
+  u.sun_dir_energy[3] = primary_sun_energy;
+
+  u.sun_col_vol[0] = eff_sun_col.x;
+  u.sun_col_vol[1] = eff_sun_col.y;
+  u.sun_col_vol[2] = eff_sun_col.z;
+  u.sun_col_vol[3] = primary_sun_vol_fac;
+
+  auto store_v3 = [](float dst[4], const float3 &v) {
+    dst[0] = v.x;
+    dst[1] = v.y;
+    dst[2] = v.z;
+    dst[3] = 0.0f;
+  };
+  if (ve.fog_mode == WO_VE_FOG_VOLUMETRIC) {
+    if (pbr_sky_enabled) {
+      const WorldPbsAtmCoeffs atm = BKE_world_pbs_compute_atm(ve);
+      store_v3(u.sky_amb_z, eval_pbs_sky_dir_cpu(ve, atm, suns, sun_count, float3(0.0f, 0.0f, 1.0f)));
+      store_v3(u.sky_amb_px, eval_pbs_sky_dir_cpu(ve, atm, suns, sun_count, float3(1.0f, 0.0f, 0.14f)));
+      store_v3(u.sky_amb_nx, eval_pbs_sky_dir_cpu(ve, atm, suns, sun_count, float3(-1.0f, 0.0f, 0.14f)));
+      store_v3(u.sky_amb_py, eval_pbs_sky_dir_cpu(ve, atm, suns, sun_count, float3(0.0f, 1.0f, 0.14f)));
+      store_v3(u.sky_amb_ny, eval_pbs_sky_dir_cpu(ve, atm, suns, sun_count, float3(0.0f, -1.0f, 0.14f)));
+    }
+    else {
+      const float3 hor(std::max(world->horr, 0.02f),
+                       std::max(world->horg, 0.02f),
+                       std::max(world->horb, 0.02f));
+      store_v3(u.sky_amb_z, hor);
+      store_v3(u.sky_amb_px, hor);
+      store_v3(u.sky_amb_nx, hor);
+      store_v3(u.sky_amb_py, hor);
+      store_v3(u.sky_amb_ny, hor);
+    }
+  }
+
+  gpu::UniformBuf *ubo = GPU_uniformbuf_create_ex(sizeof(u), &u, "du_cyc_vef_ubo");
+  GPU_debug_group_begin("Cycles Visual Env Fog");
+  GPU_shader_bind(g_cyc_ve_fog_sh);
+  GPU_uniformbuf_bind(ubo, 0);
+  GPU_texture_bind_ex(depth_tx, GPUSamplerState::default_sampler(), 0);
+  GPU_texture_image_bind(color_tx, 0);
+  GPU_compute_dispatch(g_cyc_ve_fog_sh, (width + 7) / 8, (height + 7) / 8, 1);
+  GPU_memory_barrier(GPU_BARRIER_SHADER_IMAGE_ACCESS | GPU_BARRIER_TEXTURE_FETCH);
+  GPU_shader_unbind();
+  GPU_debug_group_end();
+  GPU_uniformbuf_free(ubo);
+}
 
 static bool ensure_cyc_pv_shader()
 {
@@ -5766,6 +6561,7 @@ void DRW_du_run_cycles_f12_fx(Depsgraph *depsgraph,
         width,
         height);
     aux.decal_albedo_tx = reinterpret_cast<DuGpuTexture *>(da_tx);
+    GPU_flush();
   }
 
   gpu::Texture *ao_pass_tx = nullptr;
@@ -5810,6 +6606,20 @@ void DRW_du_run_cycles_f12_fx(Depsgraph *depsgraph,
                                                                    diff_dir_tx,
                                                                    diff_col_tx);
     aux.ed_ao_shadow_tx = reinterpret_cast<DuGpuTexture *>(as_tx);
+    GPU_flush();
+  }
+
+  if (du_core_host::has_active_cycles_ve_fog(scene) && depth_revz_tx) {
+    du_core_host::apply_cycles_ve_fog(depsgraph,
+                                      scene,
+                                      color_tx,
+                                      depth_revz_tx,
+                                      aux.winmat,
+                                      aux.viewmat,
+                                      aux.viewinv,
+                                      width,
+                                      height);
+    GPU_flush();
   }
 
   if (du_core_host::has_active_perf_volumetrics(scene, depsgraph) && depth_revz_tx) {
@@ -5822,6 +6632,7 @@ void DRW_du_run_cycles_f12_fx(Depsgraph *depsgraph,
                                                 aux.viewinv,
                                                 width,
                                                 height);
+    GPU_flush();
   }
 
   if (du_core_host::has_active_motion_blur_volumes(scene, depsgraph) && depth_revz_tx) {
@@ -5835,11 +6646,14 @@ void DRW_du_run_cycles_f12_fx(Depsgraph *depsgraph,
                                            width,
                                            height,
                                            false);
+    GPU_flush();
   }
 
   du_core_host::run_cycles_custom_passes(scene, color_tx, &aux);
+  GPU_flush();
   du_core_host::set_active_frame_aux(&aux);
   DRW_post_process_apply_texture(scene, color_tx, true);
+  GPU_flush();
   du_core_host::clear_active_frame_aux();
 
   if (ao_pass_tx) GPU_texture_free(ao_pass_tx);

@@ -664,7 +664,8 @@ bool outliner_tree_traverse(const SpaceOutliner *space_outliner,
                             int filter_tselem_flag,
                             TreeTraversalFunc func,
                             void *customdata);
-float outliner_right_columns_width(const SpaceOutliner *space_outliner);
+bool outliner_scene_vg_enabled(const Scene *scene);
+float outliner_right_columns_width(const SpaceOutliner *space_outliner, const Scene *scene);
 /**
  * Find first tree element in tree with matching tree-store flag.
  */

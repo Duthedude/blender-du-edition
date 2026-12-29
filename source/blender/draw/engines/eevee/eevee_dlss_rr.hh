@@ -57,10 +57,25 @@ class DLSSRayReconstruction {
   int3 output_dispatch_ = int3(1);
 
  public:
+  struct AnimHistory {
+    bool valid_history = false;
+    int last_reset_counter = 0;
+    int2 last_render_extent = int2(0);
+    int2 last_output_extent = int2(0);
+    float4x4 prev_persmat = float4x4::identity();
+    double last_time_sec = 0.0;
+    void reset()
+    {
+      *this = AnimHistory();
+    }
+  };
+
   DLSSRayReconstruction(Instance &inst) : inst_(inst) {}
 
   void init();
   void sync();
+  void swap_anim_history(AnimHistory &h);
+  void reset_history();
 
   /* Native 1:1 DLAA path: pack guides, evaluate DLSS-RR, compose back into combined_tx. */
   void render_native(View &view, int2 extent, gpu::Texture *combined_tx);
@@ -72,6 +87,7 @@ class DLSSRayReconstruction {
                                  int2 output_extent,
                                  gpu::Texture *src_color_tx);
   void release_frame();
+  void release_f12_feature();
 
   bool enabled() const
   {

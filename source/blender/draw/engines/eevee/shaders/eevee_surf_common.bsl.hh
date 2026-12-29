@@ -29,6 +29,8 @@ struct VertOutCommon {
   [[smooth]] float3 N;
   /* Resource ID. */
   [[flat]] uint resource_id_raw;
+  /* Inward vertex displacement depth (meters) evaluated at undisplaced vertex position. */
+  [[smooth]] float disp_inward;
 };
 
 struct VertOutShadow {
@@ -171,6 +173,7 @@ void init_interface(VertOutCommon &interp, uint resource_id_raw)
   interp.P = float3(0.0f);
   interp.N = float3(0.0f);
   interp.resource_id_raw = resource_id_raw;
+  interp.disp_inward = 0.0f;
 }
 
 float3 gsplat_amend_transmittance([[maybe_unused]] const VertOutGSplat &gsplat_interp,
@@ -179,6 +182,26 @@ float3 gsplat_amend_transmittance([[maybe_unused]] const VertOutGSplat &gsplat_i
   float alpha = draw::gsplat::evaluate_gaussian(gsplat_interp.billboard_co, gsplat_interp.opacity);
   alpha = saturate(alpha * (256.0f / 255.0f));
   return float3(1.0f) - alpha * saturate(float3(1.0f) - transmittance);
+}
+
+float decal_cutout_extract_alpha(const float4 samp, const bool use_custom, const int ch)
+{
+  if (!use_custom) {
+    return samp.a;
+  }
+  if (ch == 1) {
+    return samp.g;
+  }
+  if (ch == 2) {
+    return samp.b;
+  }
+  if (ch == 3) {
+    return samp.a;
+  }
+  if (ch == 4) {
+    return dot(samp.rgb, float3(0.2126729f, 0.7151522f, 0.0721750f));
+  }
+  return samp.r;
 }
 
 /**
@@ -245,6 +268,13 @@ bool decal_cutout_should_discard(const Uniform &uni,
         decal_uv_ds = (p_local.xy + wrap_off) / sz.xy + 0.5f;
       }
 
+      if (!is_tri && (decal_uv_ds.x <= 0.0f || decal_uv_ds.x >= 1.0f || decal_uv_ds.y <= 0.0f ||
+                      decal_uv_ds.y >= 1.0f))
+      {
+        slot = next_slot;
+        continue;
+      }
+
       float fade = d.size_opacity.w;
       const float edge_fade = d.pivot_edge_fade.w;
       if (edge_fade > 1e-4f) {
@@ -276,11 +306,13 @@ bool decal_cutout_should_discard(const Uniform &uni,
       }
 
       if (fade > 1e-4f) {
+        /* Textureless cutout projector punches a solid box hole (opacity * alpha >= threshold). */
         float raw_a = 1.0f;
         if (tex_slot != 0xFFFF) {
           const float2 uv_scale = d.uv_scale_bias.xy;
           const float2 uv_bias = d.uv_scale_bias.zw;
-          float2 uv = decal_uv_ds * uv_scale + uv_bias;
+          const bool use_custom = (d.flags0 & (1 << 3)) != 0 && (d.tex_flags & (1u << 1u)) != 0u;
+          const int alpha_ch = d.custom_alpha_channel;
           if (is_tri) {
             float2 tri_tiling = float2(d.proj_params0.w, d.proj_params1.x);
             if (tri_tiling.x == 0.0f && tri_tiling.y == 0.0f) {
@@ -291,39 +323,25 @@ bool decal_cutout_should_discard(const Uniform &uni,
             const float3 n_loc = float3(dot(geom_n, safe_normalize(d.normal_to_world[0].xyz)),
                                         dot(geom_n, safe_normalize(d.normal_to_world[1].xyz)),
                                         dot(geom_n, d_back));
-            const float3 an = abs(is_ws ? geom_n : n_loc);
-            if (an.x >= an.y && an.x >= an.z) {
-              uv = (tri_co.zy * uv_scale) * tri_tiling + uv_bias;
-            }
-            else if (an.y >= an.z) {
-              uv = (tri_co.xz * uv_scale) * tri_tiling + uv_bias;
-            }
-            else {
-              uv = (tri_co.xy * uv_scale) * tri_tiling + uv_bias;
-            }
-          }
-          const float4 samp = du_bindless_sample(tex_slot, uv, 0.0f);
-          const bool use_custom = (d.flags0 & (1 << 3)) != 0 && (d.tex_flags & (1u << 1u)) != 0u;
-          if (use_custom) {
-            const int ch = d.custom_alpha_channel;
-            if (ch == 1) {
-              raw_a = samp.g;
-            }
-            else if (ch == 2) {
-              raw_a = samp.b;
-            }
-            else if (ch == 3) {
-              raw_a = samp.a;
-            }
-            else if (ch == 4) {
-              raw_a = dot(samp.rgb, float3(0.2126729f, 0.7151522f, 0.0721750f));
-            }
-            else {
-              raw_a = samp.r;
-            }
+            const float3 tri_norm = is_ws ? geom_n : n_loc;
+            float3 tri_w = pow(max(abs(tri_norm), float3(1e-4f)),
+                               float3(max(d.proj_params0.z, 1e-2f)));
+            tri_w /= (tri_w.x + tri_w.y + tri_w.z + 1e-5f);
+            const float2 uv_x = (tri_co.zy * uv_scale) * tri_tiling + uv_bias;
+            const float2 uv_y = (tri_co.xz * uv_scale) * tri_tiling + uv_bias;
+            const float2 uv_z = (tri_co.xy * uv_scale) * tri_tiling + uv_bias;
+            const float ax = decal_cutout_extract_alpha(
+                du_bindless_sample(tex_slot, uv_x, 0.0f), use_custom, alpha_ch);
+            const float ay = decal_cutout_extract_alpha(
+                du_bindless_sample(tex_slot, uv_y, 0.0f), use_custom, alpha_ch);
+            const float az = decal_cutout_extract_alpha(
+                du_bindless_sample(tex_slot, uv_z, 0.0f), use_custom, alpha_ch);
+            raw_a = ax * tri_w.x + ay * tri_w.y + az * tri_w.z;
           }
           else {
-            raw_a = samp.a;
+            const float2 uv = decal_uv_ds * uv_scale + uv_bias;
+            raw_a = decal_cutout_extract_alpha(
+                du_bindless_sample(tex_slot, uv, 0.0f), use_custom, alpha_ch);
           }
         }
         float active_a = saturate(raw_a * d.base_color.a * d.alpha_params.x);

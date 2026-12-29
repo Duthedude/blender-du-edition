@@ -183,8 +183,11 @@ class Manager {
    */
   ResourceHandle resource_handle_for_psys(const ObjectRef &ref, const float4x4 &model_matrix);
 
-  /** Update the bounds of an already created handle. */
+  /** Update the bounds of an already created handle (supports single and instanced ranges). */
   void update_handle_bounds(ResourceHandle handle,
+                            const ObjectRef &ref,
+                            float inflate_bounds = 0.0f);
+  void update_handle_bounds(ResourceHandleRange handle,
                             const ObjectRef &ref,
                             float inflate_bounds = 0.0f);
 
@@ -485,6 +488,15 @@ inline void Manager::update_handle_bounds(ResourceHandle handle,
                                           float inflate_bounds)
 {
   bounds_buf.current()[handle.index()].sync(*ref.object, inflate_bounds);
+}
+
+inline void Manager::update_handle_bounds(ResourceHandleRange handle,
+                                          const ObjectRef &ref,
+                                          float inflate_bounds)
+{
+  for (ResourceID resource_id : handle.id_range()) {
+    bounds_buf.current()[resource_id.index()].sync(*ref.object, inflate_bounds);
+  }
 }
 
 inline void Manager::extract_object_attributes(ResourceHandleRange handle,

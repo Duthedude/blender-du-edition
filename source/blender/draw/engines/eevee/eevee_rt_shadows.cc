@@ -17,9 +17,9 @@ namespace blender::eevee {
 
 namespace {
 
-static const IDProperty *rts_get_pp_group(const Scene *scene)
+static const IDProperty *rts_get_pp_group(const Instance &inst)
 {
-  return DRW_post_process_get_effective_group(scene, false);
+  return DRW_post_process_get_effective_group(inst.scene, inst.is_image_render || inst.is_playback);
 }
 
 static bool rts_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -85,7 +85,7 @@ void RayTracedShadows::init()
 
   bypass_denoise_ = inst_.dlss_rr.bypass_rt_denoisers();
 
-  const IDProperty *pp = rts_get_pp_group(inst_.scene);
+  const IDProperty *pp = rts_get_pp_group(inst_);
   if (pp == nullptr) {
     return;
   }
@@ -128,7 +128,7 @@ void RayTracedShadows::sync()
 
   bypass_denoise_ = inst_.dlss_rr.bypass_rt_denoisers();
 
-  const IDProperty *pp = rts_get_pp_group(inst_.scene);
+  const IDProperty *pp = rts_get_pp_group(inst_);
   if (pp == nullptr) {
     enabled_ = false;
     affect_mask_ = 0;
@@ -141,9 +141,11 @@ void RayTracedShadows::sync()
   const bool denoise = bypass_denoise_ ? false : rts_pp_bool(pp, "rts_denoise", true);
   const float denoiser_rad = math::clamp(rts_pp_float(pp, "rts_denoiser_radius", 0.6f), 0.0f, 2.0f);
   const bool temporal = bypass_denoise_ ? false : rts_pp_bool(pp, "rts_temporal_accumulation", true);
+  const bool progressive = bypass_denoise_ ? false : rts_pp_bool(pp, "rts_progressive", true);
   use_temporal_ = temporal;
   if (!use_temporal_ || bypass_denoise_) {
     valid_history_ = false;
+    progressive_count_ = 0;
     history_tx_[0].free();
     history_tx_[1].free();
     history_extent_ = int2(0);
@@ -165,6 +167,9 @@ void RayTracedShadows::sync()
   }
   if (cull_back) {
     flags |= RTS_FLAG_CULL_BACKFACES;
+  }
+  if (progressive) {
+    flags |= RTS_FLAG_PROGRESSIVE;
   }
 
   data_.params0 = float4(radius_scale, normal_bias, max_dist, denoiser_rad);
@@ -197,6 +202,7 @@ void RayTracedShadows::sync()
   trace_ps_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
   trace_ps_.bind_ssbo("rt_materials", &inst_.rt_scene.materials_buf());
   trace_ps_.bind_ssbo("rt_decals", &inst_.rt_scene.decals_buf());
+  trace_ps_.bind_ssbo("rt_mat_ops", &inst_.rt_scene.mat_ops_buf());
   trace_ps_.bind_image("raw_shadow_img", &raw_shadow_tx_);
   trace_ps_.bind_ssbo("rts_primary_light_buf", &primary_light_buf_);
   trace_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS |
@@ -241,6 +247,37 @@ void RayTracedShadows::render(View &view, int2 extent)
   constexpr eGPUTextureUsage rw_usage = GPU_TEXTURE_USAGE_SHADER_READ |
                                         GPU_TEXTURE_USAGE_SHADER_WRITE;
 
+  const float4x4 curr_unjittered_persmat = inst_.camera.data_get().persmat;
+  const uint64_t cur_geom_hash = inst_.rt_scene.scene_geom_hash();
+  const uint64_t cur_light_hash = inst_.lights.state_hash();
+  bool scene_dynamic = false;
+  if (has_scene_hashes_) {
+    if (cur_light_hash != last_lights_hash_) {
+      valid_history_ = false;
+      progressive_count_ = 0;
+      scene_dynamic = true;
+    }
+    if (cur_geom_hash != last_scene_geom_hash_) {
+      progressive_count_ = 0;
+      scene_dynamic = true;
+    }
+  }
+  last_scene_geom_hash_ = cur_geom_hash;
+  last_lights_hash_ = cur_light_hash;
+  has_scene_hashes_ = true;
+
+  auto matrices_close = [](const float4x4 &a, const float4x4 &b) -> bool {
+    for (int c = 0; c < 4; c++) {
+      for (int r = 0; r < 4; r++) {
+        if (std::abs(a[c][r] - b[c][r]) > 1e-4f) {
+          return false;
+        }
+      }
+    }
+    return true;
+  };
+
+  bool is_static_cam = false;
   if (use_temporal_) {
     const bool r0 = history_tx_[0].ensure_2d(gpu::TextureFormat::SFLOAT_16_16, extent, rw_usage);
     const bool r1 = history_tx_[1].ensure_2d(gpu::TextureFormat::SFLOAT_16_16, extent, rw_usage);
@@ -248,7 +285,14 @@ void RayTracedShadows::render(View &view, int2 extent)
       history_tx_[0].clear(float4(1.0f));
       history_tx_[1].clear(float4(1.0f));
       valid_history_ = false;
+      progressive_count_ = 0;
       history_extent_ = extent;
+    }
+
+    is_static_cam = valid_history_ && !scene_dynamic && !inst_.depth_of_field.enabled() &&
+                    matrices_close(history_unjittered_persmat_, curr_unjittered_persmat);
+    if (!is_static_cam) {
+      progressive_count_ = 0;
     }
 
     hist_read_ptr_ = history_tx_[hist_idx_];
@@ -262,6 +306,12 @@ void RayTracedShadows::render(View &view, int2 extent)
     else {
       data_.config.z &= ~RTS_FLAG_VALID_HISTORY;
     }
+    if (is_static_cam) {
+      data_.config.z |= RTS_FLAG_STATIC_CAMERA;
+    }
+    else {
+      data_.config.z &= ~RTS_FLAG_STATIC_CAMERA;
+    }
     if (inst_.rt_scene.claim_linear_depth_write()) {
       data_.config.z |= RTS_FLAG_WRITE_LIN_DEPTH;
     }
@@ -270,12 +320,14 @@ void RayTracedShadows::render(View &view, int2 extent)
     }
   }
   else {
+    progressive_count_ = 0;
     hist_read_ptr_ = dummy_rw_tx_;
     hist_write_ptr_ = dummy_rw_tx_;
-    data_.config.z &= ~(RTS_FLAG_VALID_HISTORY | RTS_FLAG_WRITE_LIN_DEPTH);
+    data_.config.z &=
+        ~(RTS_FLAG_VALID_HISTORY | RTS_FLAG_WRITE_LIN_DEPTH | RTS_FLAG_STATIC_CAMERA);
   }
-  data_.history_persmat = history_persmat_;
-  data_.screen = int4(extent.x, extent.y, int(frame_counter_++), 0);
+  data_.history_persmat = history_unjittered_persmat_;
+  data_.screen = int4(extent.x, extent.y, int(frame_counter_++), progressive_count_);
   data_.push_update();
 
   full_dispatch_ = int3(math::divide_ceil(extent, int2(8)), 1);
@@ -290,12 +342,16 @@ void RayTracedShadows::render(View &view, int2 extent)
     inst_.manager->submit(temporal_ps_, view);
     hist_idx_ ^= 1;
     valid_history_ = true;
+    if (is_static_cam && (data_.config.z & RTS_FLAG_PROGRESSIVE) != 0) {
+      progressive_count_ = math::min(progressive_count_ + 1, 512);
+    }
   }
   inst_.manager->submit(spatial_ps_, view);
 
   raw_shadow_tx_.release();
 
   history_persmat_ = view.persmat();
+  history_unjittered_persmat_ = curr_unjittered_persmat;
   GPU_debug_group_end();
 }
 
@@ -304,6 +360,15 @@ void RayTracedShadows::release_frame()
   if (resolved_shadow_tx_.is_valid()) {
     resolved_shadow_tx_.release();
   }
+}
+
+void RayTracedShadows::free_history()
+{
+  history_tx_[0].free();
+  history_tx_[1].free();
+  history_extent_ = int2(0);
+  valid_history_ = false;
+  progressive_count_ = 0;
 }
 
 }  // namespace blender::eevee

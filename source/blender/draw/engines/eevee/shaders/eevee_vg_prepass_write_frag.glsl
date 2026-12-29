@@ -152,15 +152,39 @@ void main()
     wn = -wn;
   }
 
-  /* Motion vector (current NDC - previous NDC in [0..1] screen UV space). */
-  float4 prev_clip = vg_u.prev_persmat * (inst.prev_obmat * float4(lpos, 1.0));
-  float2 prev_uv = (prev_clip.w > 1e-6) ? ((prev_clip.xy / prev_clip.w) * 0.5 + 0.5) :
-                                          (gl_FragCoord.xy * vg_u.screen_params.zw);
-  float2 curr_uv = gl_FragCoord.xy * vg_u.screen_params.zw;
-  float2 vel_prev = prev_uv - curr_uv;
+  /* Jitter-free EEVEE-packed motion vectors (matches eevee_velocity.bsl.hh):
+   * - Static VG instances write VELOCITY_INVALID (512.0) when camera moves (resolved accurately
+   *   via depth reprojection in CameraVelocity::resolve_local) or 0.0 when camera is static.
+   * - Moving VG instances project through unjittered VelocityModule camera matrices and pack
+   *   with * 0.01 (velocity::pack). */
+  float4 packed_vel;
+  if ((inst.cluster_info.w & VG_INST_FLAG_HAS_MOTION) == 0u) {
+    packed_vel = ((vg_u.pool_params.w & VG_UNIFORM_FLAG_CAM_MOTION) != 0u) ? float4(512.0) :
+                                                                              float4(0.0);
+  }
+  else {
+    float3 wpos_prev = (inst.prev_obmat * float4(lpos, 1.0)).xyz;
+    float3 wpos_next = (inst.next_obmat * float4(lpos, 1.0)).xyz;
+    float4 c_curr = vg_u.vel_cam_curr_persmat * float4(wpos, 1.0);
+    float4 c_prev = vg_u.vel_cam_prev_persmat * float4(wpos_prev, 1.0);
+    float4 c_next = vg_u.vel_cam_next_persmat * float4(wpos_next, 1.0);
+    float2 ndc_curr = (abs(c_curr.w) > 1e-6) ? (c_curr.xy / c_curr.w) : float2(0.0);
+    float2 ndc_prev = (abs(c_prev.w) > 1e-6) ? (c_prev.xy / c_prev.w) : ndc_curr;
+    float2 ndc_next = (abs(c_next.w) > 1e-6) ? (c_next.xy / c_next.w) : ndc_curr;
+    if (any(isnan(ndc_prev)) || any(isinf(ndc_prev))) {
+      ndc_prev = ndc_curr;
+    }
+    if (any(isnan(ndc_next)) || any(isinf(ndc_next))) {
+      ndc_next = ndc_curr;
+    }
+    float4 motion = float4(ndc_prev - ndc_curr, ndc_curr - ndc_next) * 0.5;
+    packed_vel = motion * 0.01;
+  }
 
   gl_FragDepth = clamp(depth_f, 1e-7, 1.0);
-  out_normal = float4(wn * 0.5 + 0.5, 1.0);
+  /* Pack world-space VG cluster LOD error into .a so HW RT shaders offset rays past LOD-0 BLAS. */
+  float vg_lod_err = max(ch.lod_and_cone.x * uintBitsToFloat(inst.mat_info.w), 0.0);
+  out_normal = float4(wn * 0.5 + 0.5, vg_lod_err);
   out_object_id = inst.cluster_info.z & 0xFFFFu;
-  out_velocity = float4(vel_prev, 0.0, 0.0);
+  out_velocity = packed_vel;
 }

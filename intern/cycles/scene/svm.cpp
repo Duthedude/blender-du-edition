@@ -383,6 +383,41 @@ void SVMCompiler::stack_link(ShaderInput *input, ShaderOutput *output)
   }
 }
 
+static bool triplanar_has_undone_image_consumer(const ShaderNode *tri_node,
+                                                const ShaderNode *closing_node,
+                                                const ShaderNodeSet &done,
+                                                int depth = 0)
+{
+  if (depth > 4 || tri_node == nullptr) {
+    return false;
+  }
+  const ShaderOutput *out = (depth == 0) ? const_cast<ShaderNode *>(tri_node)->output("Vector") :
+                                           tri_node->outputs[0];
+  if (out == nullptr) {
+    return false;
+  }
+  for (const ShaderInput *in : out->links) {
+    ShaderNode *dst = in->parent;
+    if (dst == nullptr || dst == closing_node || done.contains(dst)) {
+      continue;
+    }
+    if (dst->type == ImageTextureNode::get_node_type() &&
+        static_cast<const ImageTextureNode *>(dst)->is_triplanar_source())
+    {
+      return true;
+    }
+    if ((dst->special_type == SHADER_SPECIAL_TYPE_AUTOCONVERT ||
+         dst->special_type == SHADER_SPECIAL_TYPE_PROXY) &&
+        !dst->outputs.empty())
+    {
+      if (triplanar_has_undone_image_consumer(dst, closing_node, done, depth + 1)) {
+        return true;
+      }
+    }
+  }
+  return false;
+}
+
 bool SVMCompiler::is_sole_user(const ShaderNode *node,
                                const ShaderOutput *output,
                                const ShaderNodeSet &done)
@@ -393,6 +428,11 @@ bool SVMCompiler::is_sole_user(const ShaderNode *node,
   /* optimization we should add: verify if in->parent is actually used */
   for (const ShaderInput *in : output->links) {
     if (in->parent != node && !done.contains(in->parent)) {
+      return false;
+    }
+    if (in->parent != nullptr && in->parent->type == TriplanarNode::get_node_type() &&
+        triplanar_has_undone_image_consumer(in->parent, node, done))
+    {
       return false;
     }
   }
@@ -416,6 +456,26 @@ void SVMCompiler::stack_clear_users(ShaderNode *node, ShaderNodeSet &done)
 
       for (ShaderInput *in : output->links) {
         in->stack_offset = SVM_STACK_INVALID;
+      }
+    }
+  }
+
+  /* Release linked inputs of an upstream TriplanarNode once its final ImageTextureNode finishes. */
+  if (node->type == ImageTextureNode::get_node_type()) {
+    const TriplanarNode *tri = TriplanarNode::resolve_source(node->input("Vector"));
+    if (tri != nullptr) {
+      for (ShaderInput *tri_in : const_cast<TriplanarNode *>(tri)->inputs) {
+        ShaderOutput *output = tri_in->link;
+        if (output && output->stack_offset != SVM_STACK_INVALID &&
+            is_sole_user(node, output, done))
+        {
+          stack_clear_offset(output, output->stack_offset);
+          output->stack_offset = SVM_STACK_INVALID;
+
+          for (ShaderInput *in : output->links) {
+            in->stack_offset = SVM_STACK_INVALID;
+          }
+        }
       }
     }
   }

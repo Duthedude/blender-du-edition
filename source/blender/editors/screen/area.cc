@@ -4683,6 +4683,14 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
   const bool search_filter_active = (search_filter != nullptr && search_filter[0] != '\0');
   ui::view2d_view_ortho(v2d);
 
+  bool sort_changed = false;
+  auto set_sort_order = [&](Panel *p, const int order) {
+    if (p != nullptr && p->sortorder != order) {
+      p->sortorder = order;
+      sort_changed = true;
+    }
+  };
+
   /* Pin compact Sort / +Category / Manage toolbar at the very top. */
   {
     PanelType *tb_pt = get_addons_toolbar_panel_type();
@@ -4708,7 +4716,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
                   nullptr,
                   wm::OpCallContext::InvokeRegionWin);
     if (Panel *placed_tb = ui::panel_find_by_type(&region->panels, tb_pt)) {
-      placed_tb->sortorder = 0;
+      set_sort_order(placed_tb, 0);
     }
   }
 
@@ -4779,9 +4787,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
                       v3d_win);
         only_pt->flag = prev_flag;
         if (sort_active) {
-          if (Panel *placed = ui::panel_find_by_type(&region->panels, only_pt)) {
-            placed->sortorder = top_sort_order++;
-          }
+          set_sort_order(ui::panel_find_by_type(&region->panels, only_pt), top_sort_order++);
         }
         continue;
       }
@@ -4818,9 +4824,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
                     search_filter,
                     wm::OpCallContext::InvokeRegionWin);
       if (sort_active) {
-        if (Panel *placed = ui::panel_find_by_type(&region->panels, cat_pt)) {
-          placed->sortorder = top_sort_order++;
-        }
+        set_sort_order(ui::panel_find_by_type(&region->panels, cat_pt), top_sort_order++);
       }
       continue;
     }
@@ -4831,7 +4835,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
     cat_panel->runtime->layout_panels.clear();
     cat_panel->labelofs = 0;
     if (sort_active) {
-      cat_panel->sortorder = top_sort_order++;
+      set_sort_order(cat_panel, top_sort_order++);
     }
     if (search_filter_active) {
       block_apply_search_filter(block, search_filter);
@@ -4874,9 +4878,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
           STRNCPY_UTF8(pt->label, saved_label);
         }
         if (sort_active) {
-          if (Panel *placed_child = ui::panel_find_by_type(&cat_panel->children, pt)) {
-            placed_child->sortorder = child_sort_order++;
-          }
+          set_sort_order(ui::panel_find_by_type(&cat_panel->children, pt), child_sort_order++);
         }
       }
     }
@@ -4885,7 +4887,7 @@ void ED_region_panels_layout_view3d_addons(const bContext *C, ARegion *region)
   }
 
   int x, y;
-  ui::panels_end(C, region, &x, &y);
+  ui::panels_end(C, region, &x, &y, sort_changed);
 
   if (v2d->cur.ymax < -FLT_EPSILON) {
     if (v2d->tot.ymin < -v2d->winy) {

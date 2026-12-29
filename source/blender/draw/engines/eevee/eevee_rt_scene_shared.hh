@@ -86,7 +86,7 @@ struct [[host_shared]] RTTriangleData {
   uint4 packed_uv01_tangent;
 };
 
-/* Physical material parameters + Vulkan 1.2 bindless texture slots (208 bytes). */
+/* Physical material parameters + Vulkan 1.2 bindless texture slots (224 bytes). */
 struct [[host_shared]] RTMaterialData {
   /* rgb: base_color (linear factor/tint), a: perceptual_roughness */
   float4 albedo_roughness;
@@ -101,12 +101,16 @@ struct [[host_shared]] RTMaterialData {
   /* xy: alpha uv_scale, zw: alpha uv_offset */
   float4 uv_transform_alpha;
   /* x: normal_tex_id (-1 = none), y: normal_strength,
-   * z: packed channel/invert flags (bits 0..1: rough_ch, bit 2: rough_inv, bits 3..4: met_ch),
+   * z: packed channel/invert flags (bits 0..1: rough_ch, bit 2: rough_inv, bits 3..4: met_ch,
+   *    bit 5: normal_is_dx),
    * w: packed base/normal/alpha mapping types (bits 0..1: base, 2..3: nrm, 4..5: alpha;
    *    0 = POINT, 1 = TEXTURE_INV, 2 = VECTOR) */
   float4 normal_params;
-  /* x: alpha_tex_id (-1 = none), y: alpha_cutoff (default 0.5), z: alpha_const (default 1.0),
-   * w: packed alpha flags (bits 0..1: alpha_ch, bit 2: alpha_inv) */
+  /* x: alpha_tex_id (-1 = none), y: alpha_cutoff (default 0.5),
+   * z: alpha_const (when alpha_tex_id < 0) or alpha_scale (when alpha_tex_id >= 0, default 1.0),
+   * w: packed alpha flags (bits 0..1: alpha_ch, bit 2: alpha_inv, bit 3: disable_decals,
+   *    bit 4: opaque_shadow when MA_BL_TRANSPARENT_SHADOW is off,
+   *    bit 5: binary_cutoff for explicit Math Greater/Less Than clip, bit 6: refractive) */
   float4 alpha_params;
   /* x: base cos(rz), y: base sin(rz), z: nrm cos(rz), w: nrm sin(rz) */
   float4 uv_rot_base_nrm;
@@ -122,6 +126,32 @@ struct [[host_shared]] RTMaterialData {
   float4 triplanar_params1;
   /* x: anti_tile_jitter, y: height_contrast, z: height_mul, w: height_tex_id (-1 = none) */
   float4 triplanar_params2;
+  /* x: base color op range ((off<<8)|cnt), y: rough op range, z: metal op range,
+   * w: extra flags (bit0: baked packed normal/rough/metal in normal_params.x,
+   *                 bit1: baked raw UV (bypass uv_transform)) */
+  uint4 color_ops;
+};
+
+#define RT_MAT_FLAG_BAKED_PACKED_NRM_RM (1u << 0)
+#define RT_MAT_FLAG_BAKED_USE_RAW_UV (1u << 1)
+
+#define RT_COLOR_OP_MIX 1
+#define RT_COLOR_OP_HSV 2
+#define RT_COLOR_OP_BRIGHT_CONTRAST 3
+#define RT_COLOR_OP_GAMMA 4
+#define RT_COLOR_OP_INVERT 5
+#define RT_COLOR_OP_MAP_RANGE 6
+#define RT_COLOR_OP_CLAMP 7
+#define RT_COLOR_OP_MATH 8
+#define RT_COLOR_OP_COLOR_RAMP 9
+
+/* Compact post-sample node-graph color/math op for Triplanar & hybrid RT shading (48 bytes). */
+struct [[host_shared]] RTMatColorOp {
+  /* x: op_type, y: mode/blend_type, z: flags (bit0: clamp_res, bit1: swap_ab, bit2: tex_b),
+   * w: aux_tex_id (-1 = none) */
+  int4 header;
+  float4 p0;
+  float4 p1;
 };
 
 #define RT_MAX_EMISSIVE_TRIS 32768

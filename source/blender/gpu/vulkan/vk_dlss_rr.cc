@@ -178,7 +178,13 @@ class VKDLSSRayReconstructionState {
     }
 
     if (NVSDK_NGX_FAILED(api.AllocateParameters(&params)) || params == nullptr) {
-      api.Shutdown1(device.vk_handle());
+      unsigned int n_devices_left = 0;
+      if (api.Shutdown1 != nullptr) {
+        api.Shutdown1(device.vk_handle(), &n_devices_left);
+      }
+      else if (api.Shutdown != nullptr) {
+        api.Shutdown();
+      }
       status = "Unavailable (NGX AllocateParameters failed)";
       return false;
     }
@@ -289,6 +295,9 @@ class VKDLSSRayReconstructionState {
   {
     std::lock_guard<std::mutex> lock(mutex);
     if (initialized && (device == nullptr || vk_device == device->vk_handle())) {
+      if (device != nullptr && device->vk_handle() != VK_NULL_HANDLE) {
+        device->wait_queue_idle();
+      }
       if (handle != nullptr) {
         api.ReleaseFeature(handle);
         handle = nullptr;
@@ -297,7 +306,16 @@ class VKDLSSRayReconstructionState {
         api.DestroyParameters(params);
         params = nullptr;
       }
-      api.Shutdown1(vk_device);
+      unsigned int n_devices_left = 0;
+      if (api.Shutdown1 != nullptr) {
+        const NVSDK_NGX_Result res = api.Shutdown1(vk_device, &n_devices_left);
+        if (NVSDK_NGX_SUCCEED(res) && n_devices_left == 0) {
+          api.Shutdown1(VK_NULL_HANDLE, &n_devices_left);
+        }
+      }
+      else if (api.Shutdown != nullptr) {
+        api.Shutdown();
+      }
     }
     api.unload();
     vk_device = VK_NULL_HANDLE;
@@ -314,28 +332,34 @@ class VKDLSSRayReconstructionState {
   }
 };
 
-static VKDLSSRayReconstructionState g_dlss_rr;
+/* Intentional leak-on-exit singleton so CRT atexit destructors never race with _nvngx.dll. */
+static VKDLSSRayReconstructionState &dlss_rr_state()
+{
+  static VKDLSSRayReconstructionState *s = new VKDLSSRayReconstructionState();
+  return *s;
+}
 
 static void dlss_rr_eval_callback(VkCommandBuffer cmd_buf, void *user_data)
 {
   std::unique_ptr<NgxEvalPayload> payload(static_cast<NgxEvalPayload *>(user_data));
-  if (!payload || !g_dlss_rr.initialized || !g_dlss_rr.params) {
+  VKDLSSRayReconstructionState &st = dlss_rr_state();
+  if (!payload || !st.initialized || !st.params) {
     return;
   }
 
-  std::lock_guard<std::mutex> lock(g_dlss_rr.mutex);
-  g_dlss_rr.ensure_feature_on_cmd(cmd_buf,
-                                  payload->render_width,
-                                  payload->render_height,
-                                  payload->out_width,
-                                  payload->out_height,
-                                  payload->quality,
-                                  payload->preset);
-  if (g_dlss_rr.handle == nullptr) {
+  std::lock_guard<std::mutex> lock(st.mutex);
+  st.ensure_feature_on_cmd(cmd_buf,
+                           payload->render_width,
+                           payload->render_height,
+                           payload->out_width,
+                           payload->out_height,
+                           payload->quality,
+                           payload->preset);
+  if (st.handle == nullptr) {
     return;
   }
 
-  NVSDK_NGX_Parameter *p = g_dlss_rr.params;
+  NVSDK_NGX_Parameter *p = st.params;
   p->Set(NVSDK_NGX_Parameter_Color, static_cast<void *>(&payload->color_in));
   p->Set(NVSDK_NGX_Parameter_Output, static_cast<void *>(&payload->color_out));
   p->Set(NVSDK_NGX_Parameter_DiffuseAlbedo, static_cast<void *>(&payload->diff_albedo));
@@ -379,10 +403,9 @@ static void dlss_rr_eval_callback(VkCommandBuffer cmd_buf, void *user_data)
   p->Set(NVSDK_NGX_Parameter_DLSS_Render_Subrect_Dimensions_Height,
          static_cast<unsigned int>(payload->render_height));
 
-  const NVSDK_NGX_Result res = g_dlss_rr.api.EvaluateFeature(
-      cmd_buf, g_dlss_rr.handle, p, nullptr);
+  const NVSDK_NGX_Result res = st.api.EvaluateFeature(cmd_buf, st.handle, p, nullptr);
   if (NVSDK_NGX_FAILED(res)) {
-    g_dlss_rr.status = "Error: DLSS-RR EvaluateFeature failed";
+    st.status = "Error: DLSS-RR EvaluateFeature failed";
   }
 }
 
@@ -394,12 +417,12 @@ bool vk_dlss_rr_is_supported()
   if (!device.is_initialized()) {
     return false;
   }
-  return g_dlss_rr.ensure_init(device);
+  return dlss_rr_state().ensure_init(device);
 }
 
 const char *vk_dlss_rr_status_string()
 {
-  return g_dlss_rr.status.c_str();
+  return dlss_rr_state().status.c_str();
 }
 
 bool vk_dlss_rr_evaluate(const GPUDLSSRREvalDesc &desc)
@@ -416,7 +439,8 @@ bool vk_dlss_rr_evaluate(const GPUDLSSRREvalDesc &desc)
   }
 
   VKDevice &device = VKBackend::get().device;
-  if (!device.is_initialized() || !g_dlss_rr.ensure_init(device)) {
+  VKDLSSRayReconstructionState &st = dlss_rr_state();
+  if (!device.is_initialized() || !st.ensure_init(device)) {
     return false;
   }
 
@@ -477,14 +501,13 @@ bool vk_dlss_rr_evaluate(const GPUDLSSRREvalDesc &desc)
 
   /* Wait for idle before recreating feature on resize/quality/preset change. */
   {
-    std::lock_guard<std::mutex> lock(g_dlss_rr.mutex);
-    if (g_dlss_rr.handle != nullptr &&
-        (g_dlss_rr.feat_render_width != uint32_t(desc.render_extent.x) ||
-         g_dlss_rr.feat_render_height != uint32_t(desc.render_extent.y) ||
-         g_dlss_rr.feat_out_width != uint32_t(desc.output_extent.x) ||
-         g_dlss_rr.feat_out_height != uint32_t(desc.output_extent.y) ||
-         g_dlss_rr.feat_quality != int(desc.quality) ||
-         g_dlss_rr.feat_preset != int(desc.preset)))
+    std::lock_guard<std::mutex> lock(st.mutex);
+    if (st.handle != nullptr &&
+        (st.feat_render_width != uint32_t(desc.render_extent.x) ||
+         st.feat_render_height != uint32_t(desc.render_extent.y) ||
+         st.feat_out_width != uint32_t(desc.output_extent.x) ||
+         st.feat_out_height != uint32_t(desc.output_extent.y) ||
+         st.feat_quality != int(desc.quality) || st.feat_preset != int(desc.preset)))
     {
       context->flush_render_graph(RenderGraphFlushFlags::SUBMIT |
                                   RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
@@ -498,29 +521,30 @@ bool vk_dlss_rr_evaluate(const GPUDLSSRREvalDesc &desc)
 
 void vk_dlss_rr_release_feature()
 {
-  std::lock_guard<std::mutex> lock(g_dlss_rr.mutex);
-  if (g_dlss_rr.initialized && g_dlss_rr.handle != nullptr) {
+  VKDLSSRayReconstructionState &st = dlss_rr_state();
+  std::lock_guard<std::mutex> lock(st.mutex);
+  if (st.initialized && st.handle != nullptr) {
     if (VKContext *context = VKContext::get()) {
       context->flush_render_graph(RenderGraphFlushFlags::SUBMIT |
                                   RenderGraphFlushFlags::RENEW_RENDER_GRAPH);
     }
     VKDevice &device = VKBackend::get().device;
     device.wait_queue_idle();
-    g_dlss_rr.api.ReleaseFeature(g_dlss_rr.handle);
-    g_dlss_rr.handle = nullptr;
-    g_dlss_rr.feat_render_width = 0;
-    g_dlss_rr.feat_render_height = 0;
-    g_dlss_rr.feat_out_width = 0;
-    g_dlss_rr.feat_out_height = 0;
-    g_dlss_rr.feat_quality = -1;
-    g_dlss_rr.feat_preset = -1;
-    g_dlss_rr.status = "NVIDIA DLSS-RR Ready";
+    st.api.ReleaseFeature(st.handle);
+    st.handle = nullptr;
+    st.feat_render_width = 0;
+    st.feat_render_height = 0;
+    st.feat_out_width = 0;
+    st.feat_out_height = 0;
+    st.feat_quality = -1;
+    st.feat_preset = -1;
+    st.status = "NVIDIA DLSS-RR Ready";
   }
 }
 
 void vk_dlss_rr_shutdown(VKDevice *device)
 {
-  g_dlss_rr.shutdown(device);
+  dlss_rr_state().shutdown(device);
 }
 
 }  // namespace blender::gpu

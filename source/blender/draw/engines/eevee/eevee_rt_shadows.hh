@@ -28,7 +28,12 @@ class RayTracedShadows {
   int affect_mask_ = 0;
   int2 history_extent_ = int2(0);
   uint32_t frame_counter_ = 0;
+  int progressive_count_ = 0;
+  uint64_t last_scene_geom_hash_ = 0;
+  uint64_t last_lights_hash_ = 0;
+  bool has_scene_hashes_ = false;
   float4x4 history_persmat_ = float4x4::identity();
+  float4x4 history_unjittered_persmat_ = float4x4::identity();
 
   RTShadowsDataBuf data_;
   draw::StorageBuffer<int4> primary_light_buf_ = {"RTS_PrimaryLight"};
@@ -65,6 +70,7 @@ class RayTracedShadows {
   void sync();
   void render(View &view, int2 extent);
   void release_frame();
+  void free_history();
 
   void set_bypass_denoise(bool bypass)
   {

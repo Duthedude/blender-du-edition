@@ -428,6 +428,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_attributes_volume_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_decal_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_vg_lib.bsl.hh
+  engines/eevee/shaders/eevee_attributes_rt_bake_lib.bsl.hh
   engines/eevee/shaders/eevee_attributes_world_lib.bsl.hh
   engines/eevee/shaders/eevee_bxdf.bsl.hh
   engines/eevee/shaders/eevee_bxdf_diffuse.bsl.hh
@@ -459,6 +460,7 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_depth_of_field_tiles.bsl.hh
   engines/eevee/shaders/eevee_edge_detection.bsl.hh
   engines/eevee/shaders/eevee_rt_light_loop.bsl.hh
+  engines/eevee/shaders/eevee_rt_disp_normals.bsl.hh
   engines/eevee/shaders/eevee_rt_shadows.bsl.hh
   engines/eevee/shaders/eevee_rtao.bsl.hh
   engines/eevee/shaders/eevee_ssao.bsl.hh
@@ -499,6 +501,8 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_geom_volume.bsl.hh
   engines/eevee/shaders/eevee_geom_decal.bsl.hh
   engines/eevee/shaders/eevee_geom_vg.bsl.hh
+  engines/eevee/shaders/eevee_geom_rt_disp.bsl.hh
+  engines/eevee/shaders/eevee_geom_rt_bake.bsl.hh
   engines/eevee/shaders/eevee_geom_world.bsl.hh
   engines/eevee/shaders/eevee_hiz.bsl.hh
   engines/eevee/shaders/eevee_hiz_update.bsl.hh
@@ -574,6 +578,9 @@ set(SHADER_SRC_EEVEE
   engines/eevee/shaders/eevee_surf_volume.bsl.hh
   engines/eevee/shaders/eevee_surf_decal.bsl.hh
   engines/eevee/shaders/eevee_surf_vg_deferred.bsl.hh
+  engines/eevee/shaders/eevee_surf_rt_disp.bsl.hh
+  engines/eevee/shaders/eevee_surf_rt_bake.bsl.hh
+  engines/eevee/shaders/eevee_surf_external_aux.bsl.hh
   engines/eevee/shaders/eevee_surf_world.bsl.hh
   engines/eevee/shaders/eevee_surfel.bsl.hh
   engines/eevee/shaders/eevee_surfel_cluster.bsl.hh

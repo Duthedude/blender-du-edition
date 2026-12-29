@@ -440,6 +440,11 @@ static void rna_Material_is_decal_set(PointerRNA *ptr, bool value)
   }
 }
 
+static std::optional<std::string> rna_DecalMaterial_path(const PointerRNA * /*ptr*/)
+{
+  return "decal_settings";
+}
+
 static void rna_DecalMaterial_update(Main * /*bmain*/, Scene * /*scene*/, PointerRNA *ptr)
 {
   Material *ma = id_cast<Material *>(ptr->owner_id);
@@ -1068,7 +1073,9 @@ static void rna_def_material_decal(BlenderRNA *brna)
   srna = RNA_def_struct(brna, "DecalMaterialSettings", nullptr);
   RNA_def_struct_sdna(srna, "DecalMaterialSettings");
   RNA_def_struct_nested(brna, srna, "Material");
+  RNA_def_struct_path_func(srna, "rna_DecalMaterial_path");
   RNA_def_struct_ui_text(srna, "Decal Material Settings", "Parameters for native decal materials");
+  RNA_define_lib_overridable(true);
 
   /* Affected channels */
   prop = RNA_def_property(srna, "affect_albedo", PROP_BOOLEAN, PROP_NONE);
@@ -1429,6 +1436,8 @@ static void rna_def_material_decal(BlenderRNA *brna)
   RNA_def_property_ui_range(prop, 0.0f, 20.0f, 1.0f, 2);
   RNA_def_property_ui_text(prop, "Emission Strength", "Multiplier for decal emission");
   RNA_def_property_update(prop, NC_MATERIAL | ND_SHADING, "rna_DecalMaterial_update");
+
+  RNA_define_lib_overridable(false);
 }
 
 static void rna_def_material_lineart(BlenderRNA *brna)

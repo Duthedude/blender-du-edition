@@ -57,6 +57,12 @@ void DRW_post_process_apply_texture(const Scene *scene,
                                     bool use_evaluated);
 
 /**
+ * Cancels pending Virtual Geometry async builds and frees CPU cluster pool memory safely
+ * without requiring an active GPU context (GPU SSBOs are freed on next draw).
+ */
+void DRW_vg_pool_clear_cpu_and_cancel();
+
+/**
  * Releases cached post-processing GPU shaders. Called from DRW_shaders_free().
  */
 void DRW_post_process_free();

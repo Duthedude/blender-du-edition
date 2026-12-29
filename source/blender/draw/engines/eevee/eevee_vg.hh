@@ -72,7 +72,6 @@ class VirtualGeometryModule {
   Vector<uint32_t> cpu_mat_map_;
   Vector<VGMatBin> cpu_mat_bins_;
   std::map<const blender::Material *, uint32_t> mat_ptr_to_id_;
-  std::map<const void *, float4x4> prev_obmats_;
 
   UniformBuffer<VGCullUniforms> uniforms_;
   UniformBuffer<VGCullUniforms> uniforms_post_;
@@ -147,10 +146,9 @@ class VirtualGeometryModule {
   void init();
   void begin_sync();
   /** Returns true if this object was captured by Virtual Geometry (skip normal prepass/gbuffer). */
-  bool sync_object(Object *ob,
+  bool sync_object(const ObjectHandle &ob_handle,
+                   int inst_i,
                    Mesh *mesh,
-                   uint32_t resource_id,
-                   const float4x4 &obmat,
                    bool allow_auto,
                    bool force_vg = false);
   void end_sync();

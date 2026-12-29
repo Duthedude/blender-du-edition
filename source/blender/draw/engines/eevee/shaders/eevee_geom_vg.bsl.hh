@@ -33,6 +33,7 @@ namespace eevee {
   interp.P = float3(0.0f);
   interp.N = float3(0.0f, 0.0f, 1.0f);
   interp.resource_id_raw = 0u;
+  interp.disp_inward = 0.0f;
 }
 
 }  // namespace eevee

@@ -22,10 +22,12 @@
 #include "BKE_image_gpu.hh"
 #include "BKE_material.hh"
 #include "BKE_mesh.hh"
+#include "BKE_mesh_wrapper.hh"
 #include "BKE_node.hh"
 #include "BKE_node_legacy_types.hh"
 #include "BKE_node_runtime.hh"
 #include "BKE_object.hh"
+#include "BKE_subdiv_modifier.hh"
 
 #include "IMB_imbuf_types.hh"
 
@@ -37,14 +39,20 @@
 
 #include "DEG_depsgraph_query.hh"
 
+#include "DNA_color_types.h"
 #include "DNA_image_types.h"
 #include "DNA_material_types.h"
 #include "DNA_mesh_types.h"
 #include "DNA_node_types.h"
 #include "DNA_scene_types.h"
+#include "DNA_texture_types.h"
 
 #include "GPU_capabilities.hh"
+#include "GPU_debug.hh"
 #include "GPU_ray_tracing.hh"
+#include "GPU_state.hh"
+#include "GPU_texture.hh"
+#include "GPU_vertex_format.hh"
 
 #include "draw_cache.hh"
 
@@ -56,11 +64,11 @@ namespace blender::eevee {
 
 namespace {
 
-constexpr uint32_t RT_MAX_TRIANGLES = 1500000u;
+constexpr uint32_t RT_MAX_TRIANGLES = 8000000u;
 
-static const IDProperty *rt_get_pp_group(const Scene *scene)
+static const IDProperty *rt_get_pp_group(const Instance &inst)
 {
-  return DRW_post_process_get_effective_group(scene, false);
+  return DRW_post_process_get_effective_group(inst.scene, inst.is_image_render || inst.is_playback);
 }
 
 static bool rt_pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -502,6 +510,78 @@ static bool eval_socket_float(const bNodeSocket *sock,
   return false;
 }
 
+static float eval_tex_alpha_scale(const bNodeSocket *sock, int depth, const bNode *outer_group)
+{
+  if (!sock || !sock->link || !sock->link->fromnode || depth > 8) {
+    return 1.0f;
+  }
+  const bNode *from = sock->link->fromnode;
+  const bNodeSocket *from_sock = sock->link->fromsock;
+
+  if (from->is_reroute() || (from->flag & NODE_MUTED)) {
+    for (const bNodeSocket *in_s : from->input_sockets()) {
+      if (in_s->link) {
+        return eval_tex_alpha_scale(in_s, depth + 1, outer_group);
+      }
+    }
+    return 1.0f;
+  }
+
+  if (from->is_group_input() && outer_group != nullptr && from_sock != nullptr) {
+    const bNodeSocket *ext = bke::node_find_socket(
+        *const_cast<bNode *>(outer_group), SOCK_IN, from_sock->identifier_ustr());
+    return ext ? eval_tex_alpha_scale(ext, depth + 1, nullptr) : 1.0f;
+  }
+
+  if (from->type_legacy == SH_NODE_CLAMP) {
+    const bNodeSocket *val_s = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Value"_ustr);
+    float cmax = 1.0f;
+    eval_socket_float(bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Max"_ustr),
+                      depth + 1,
+                      outer_group,
+                      cmax);
+    return math::clamp(eval_tex_alpha_scale(val_s, depth + 1, outer_group), 0.0f, math::max(cmax, 0.0f));
+  }
+
+  if (from->type_legacy == SH_NODE_MATH && int(from->custom1) == NODE_MATH_MULTIPLY) {
+    const auto inputs = from->input_sockets();
+    if (inputs.size() >= 2) {
+      float scale = 1.0f;
+      if (inputs[0]->link && !inputs[1]->link) {
+        eval_socket_float(inputs[1], depth + 1, outer_group, scale);
+        return math::clamp(eval_tex_alpha_scale(inputs[0], depth + 1, outer_group) * scale, 0.0f, 1.0f);
+      }
+      if (inputs[1]->link && !inputs[0]->link) {
+        eval_socket_float(inputs[0], depth + 1, outer_group, scale);
+        return math::clamp(eval_tex_alpha_scale(inputs[1], depth + 1, outer_group) * scale, 0.0f, 1.0f);
+      }
+    }
+    return 1.0f;
+  }
+
+  if (from->type_legacy == SH_NODE_MAP_RANGE) {
+    float tmin = 0.0f;
+    float tmax = 1.0f;
+    eval_socket_float(bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "To Min"_ustr),
+                      depth + 1,
+                      outer_group,
+                      tmin);
+    eval_socket_float(bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "To Max"_ustr),
+                      depth + 1,
+                      outer_group,
+                      tmax);
+    if (std::abs(tmin) <= 1e-4f && tmax >= 0.0f && tmax <= 1.0f) {
+      const bNodeSocket *val_s = bke::node_find_socket(
+          *const_cast<bNode *>(from), SOCK_IN, "Value"_ustr);
+      return math::clamp(eval_tex_alpha_scale(val_s, depth + 1, outer_group) * tmax, 0.0f, 1.0f);
+    }
+    return 1.0f;
+  }
+
+  return 1.0f;
+}
+
 static bool eval_socket_rgba(const bNodeSocket *sock,
                              int depth,
                              const bNode *outer_group,
@@ -614,6 +694,7 @@ struct UpstreamTexInfo {
   float normal_strength = 1.0f;
   bool normal_is_dx = false;
   float alpha_cutoff = 0.5f;
+  bool has_alpha_cutoff = false;
   bool is_triplanar = false;
   int tri_space = 0;
   int tri_proj = 0;
@@ -787,6 +868,7 @@ static bool find_upstream_image_texture(const bNodeSocket *sock, int depth, Upst
     if ((op == NODE_MATH_GREATER_THAN || op == NODE_MATH_LESS_THAN) &&
         from->input_sockets().size() >= 2)
     {
+      r_info.has_alpha_cutoff = true;
       if (op == NODE_MATH_LESS_THAN) {
         r_info.invert = !r_info.invert;
       }
@@ -888,6 +970,625 @@ static int acquire_bindless_slot(Instance &inst, blender::Image *ima, bool repea
   return GPU_bindless_texture_register(gpu_tex.texture, repeat);
 }
 
+static bool material_has_vertex_displacement(const blender::Material *bl_mat)
+{
+  if (bl_mat == nullptr || bl_mat->nodetree == nullptr ||
+      bl_mat->displacement_method == MA_DISPLACEMENT_BUMP)
+  {
+    return false;
+  }
+  const bNodeTree &ntree = *bl_mat->nodetree;
+  ntree.ensure_topology_cache();
+  for (const bNode *node : ntree.all_nodes()) {
+    if (node->type_legacy == SH_NODE_OUTPUT_MATERIAL && (node->flag & NODE_DO_OUTPUT)) {
+      const bNodeSocket *disp_sock = bke::node_find_socket(
+          *const_cast<bNode *>(node), SOCK_IN, "Displacement"_ustr);
+      return disp_sock != nullptr && disp_sock->link != nullptr &&
+             disp_sock->link->fromnode != nullptr;
+    }
+  }
+  return false;
+}
+
+static uint64_t hash_material_nodetree_deep(const blender::Material *bl_mat)
+{
+  uint64_t h = 1469598103934665603ULL;
+  if (bl_mat == nullptr) {
+    return h;
+  }
+  h = hash_bytes(h, &bl_mat->displacement_method, sizeof(bl_mat->displacement_method));
+  h = hash_bytes(h, &bl_mat->blend_flag, sizeof(bl_mat->blend_flag));
+  h = hash_bytes(h, &bl_mat->decal_flag, sizeof(bl_mat->decal_flag));
+  h = hash_bytes(h, &bl_mat->r, sizeof(float) * 3);
+  h = hash_bytes(h, &bl_mat->roughness, sizeof(float));
+  h = hash_bytes(h, &bl_mat->metallic, sizeof(float));
+  if (bl_mat->nodetree == nullptr) {
+    return h;
+  }
+  std::function<void(const bNodeTree *, int)> hash_tree = [&](const bNodeTree *nt, int depth) {
+    if (nt == nullptr || depth > 4) {
+      return;
+    }
+    nt->ensure_topology_cache();
+    const uint32_t nc = uint32_t(nt->all_nodes().size());
+    const uint32_t lc = uint32_t(nt->all_links().size());
+    h = hash_bytes(h, &nc, sizeof(nc));
+    h = hash_bytes(h, &lc, sizeof(lc));
+    for (const bNode *node : nt->all_nodes()) {
+      h = hash_bytes(h, &node->type_legacy, sizeof(node->type_legacy));
+      h = hash_bytes(h, &node->custom1, sizeof(node->custom1));
+      h = hash_bytes(h, &node->custom2, sizeof(node->custom2));
+      h = hash_bytes(h, &node->flag, sizeof(node->flag));
+      if (node->id != nullptr) {
+        const uintptr_t id_ptr = uintptr_t(node->id);
+        h = hash_bytes(h, &id_ptr, sizeof(id_ptr));
+        if (node->type_legacy == SH_NODE_TEX_IMAGE) {
+          const auto *ima = reinterpret_cast<const blender::Image *>(node->id);
+          h = hash_bytes(h, &ima->id.session_uid, sizeof(ima->id.session_uid));
+          h = hash_bytes(h, &ima->colorspace_settings.name, 32);
+        }
+        else if (node->is_group()) {
+          hash_tree(reinterpret_cast<const bNodeTree *>(node->id), depth + 1);
+        }
+      }
+      if (node->storage != nullptr) {
+        if (node->type_legacy == SH_NODE_MIX) {
+          const auto *ms = static_cast<const NodeShaderMix *>(node->storage);
+          h = hash_bytes(h, ms, sizeof(NodeShaderMix));
+        }
+        else if (node->type_legacy == SH_NODE_VALTORGB) {
+          const auto *cb = static_cast<const ColorBand *>(node->storage);
+          h = hash_bytes(h, &cb->tot, sizeof(cb->tot));
+          h = hash_bytes(h, &cb->ipotype, sizeof(cb->ipotype));
+          for (int i = 0; i < math::clamp(int(cb->tot), 0, int(ARRAY_SIZE(cb->data))); i++) {
+            h = hash_bytes(h, &cb->data[i], sizeof(CBData));
+          }
+        }
+        else if (node->type_legacy == SH_NODE_CURVE_RGB) {
+          const auto *cm = static_cast<const CurveMapping *>(node->storage);
+          for (int c = 0; c < 4; c++) {
+            const int tp = math::clamp(int(cm->cm[c].totpoint), 0, 64);
+            h = hash_bytes(h, &tp, sizeof(tp));
+            if (cm->cm[c].curve != nullptr) {
+              h = hash_bytes(h, cm->cm[c].curve, size_t(tp) * sizeof(CurveMapPoint));
+            }
+          }
+        }
+        else if (node->type_legacy == SH_NODE_TEX_IMAGE) {
+          const auto *ti = static_cast<const NodeTexImage *>(node->storage);
+          h = hash_bytes(h, &ti->extension, sizeof(ti->extension));
+          h = hash_bytes(h, &ti->projection, sizeof(ti->projection));
+        }
+        else if (node->type_legacy == SH_NODE_TRIPLANAR) {
+          h = hash_bytes(h, node->storage, sizeof(NodeShaderTriplanar));
+        }
+      }
+      for (const bNodeSocket *s : node->input_sockets()) {
+        const uint8_t linked = (s->link != nullptr) ? 1u : 0u;
+        h = hash_bytes(h, &linked, sizeof(linked));
+        if (!linked && s->default_value != nullptr) {
+          if (s->type == SOCK_FLOAT) {
+            h = hash_bytes(
+                h, &static_cast<const bNodeSocketValueFloat *>(s->default_value)->value, 4);
+          }
+          else if (s->type == SOCK_RGBA) {
+            h = hash_bytes(
+                h, static_cast<const bNodeSocketValueRGBA *>(s->default_value)->value, 16);
+          }
+          else if (s->type == SOCK_VECTOR) {
+            h = hash_bytes(
+                h, static_cast<const bNodeSocketValueVector *>(s->default_value)->value, 12);
+          }
+          else if (s->type == SOCK_INT) {
+            h = hash_bytes(
+                h, &static_cast<const bNodeSocketValueInt *>(s->default_value)->value, 4);
+          }
+          else if (s->type == SOCK_BOOLEAN) {
+            h = hash_bytes(
+                h, &static_cast<const bNodeSocketValueBoolean *>(s->default_value)->value, 1);
+          }
+        }
+      }
+    }
+    for (const bNodeLink *lnk : nt->all_links()) {
+      const uint64_t lsig = (uint64_t(uint32_t(lnk->fromnode ? lnk->fromnode->identifier : 0))
+                             << 32) |
+                            uint64_t(uint32_t(lnk->tonode ? lnk->tonode->identifier : 0));
+      h = hash_bytes(h, &lsig, sizeof(lsig));
+    }
+  };
+  hash_tree(bl_mat->nodetree, 0);
+  return h;
+}
+
+struct RTBakeClassifyInfo {
+  bool should_bake = false;
+  bool is_proc_3d = false;
+  int res = 512;
+  float proc_scale = 1.0f;
+};
+
+static RTBakeClassifyInfo classify_material_for_rt_bake(const blender::Material *bl_mat,
+                                                        const RTMaterialData &cpu_md)
+{
+  RTBakeClassifyInfo info{};
+  if (bl_mat == nullptr || bl_mat->nodetree == nullptr || !GPU_bindless_textures_support()) {
+    return info;
+  }
+  const bool uses_triplanar = (int(cpu_md.triplanar_params0.x + 0.5f) & 1) != 0;
+  bool has_complex_node = false;
+  bool has_triplanar_node = uses_triplanar;
+  bool has_image_tex = false;
+  bool has_procedural = false;
+  bool has_explicit_uv = false;
+  bool has_only_simple_glass_or_transp = false;
+
+  std::function<void(const bNodeTree *, int)> scan_tree = [&](const bNodeTree *nt, int depth) {
+    if (nt == nullptr || depth > 4) {
+      return;
+    }
+    nt->ensure_topology_cache();
+    for (const bNode *node : nt->all_nodes()) {
+      if (node->flag & NODE_MUTED) {
+        continue;
+      }
+      switch (node->type_legacy) {
+        case SH_NODE_TRIPLANAR:
+          has_triplanar_node = true;
+          break;
+        case SH_NODE_TEX_IMAGE:
+          has_image_tex = true;
+          break;
+        case SH_NODE_UVMAP:
+          has_explicit_uv = true;
+          break;
+        case SH_NODE_TEX_COORD: {
+          const bNodeSocket *uv_out = bke::node_find_socket(
+              *const_cast<bNode *>(node), SOCK_OUT, "UV"_ustr);
+          if (uv_out && uv_out->is_directly_linked()) {
+            has_explicit_uv = true;
+          }
+          break;
+        }
+        case SH_NODE_TEX_NOISE:
+        case SH_NODE_TEX_VORONOI:
+        case SH_NODE_TEX_WAVE:
+        case SH_NODE_TEX_CHECKER:
+        case SH_NODE_TEX_BRICK:
+        case SH_NODE_TEX_GRADIENT:
+        case SH_NODE_TEX_MAGIC:
+        case SH_NODE_TEX_GABOR:
+          has_procedural = true;
+          has_complex_node = true;
+          break;
+        case SH_NODE_MIX:
+        case SH_NODE_MIX_RGB_LEGACY:
+        case SH_NODE_HUE_SAT:
+        case SH_NODE_BRIGHTCONTRAST:
+        case SH_NODE_GAMMA:
+        case SH_NODE_VALTORGB:
+        case SH_NODE_CURVE_RGB:
+        case SH_NODE_MAP_RANGE:
+        case SH_NODE_CLAMP:
+        case SH_NODE_MATH:
+        case SH_NODE_VECTOR_MATH:
+        case SH_NODE_BUMP:
+        case SH_NODE_MIX_SHADER:
+        case SH_NODE_ADD_SHADER:
+        case SH_NODE_COMBINE_COLOR:
+        case SH_NODE_SEPARATE_COLOR:
+        case SH_NODE_RGBTOBW:
+        case SH_NODE_VECTOR_ROTATE:
+        case SH_NODE_INVERT:
+          has_complex_node = true;
+          break;
+        default:
+          if (node->is_group() && node->id != nullptr) {
+            has_complex_node = true;
+            scan_tree(reinterpret_cast<const bNodeTree *>(node->id), depth + 1);
+          }
+          break;
+      }
+    }
+  };
+  scan_tree(bl_mat->nodetree, 0);
+
+  /* Do not bake Triplanar Image-Texture materials into a 2D UV map (would break 3D world/object
+   * projection); those use native 3-tap Triplanar + Tier 2 RTMatColorOp chain instead! */
+  if (has_triplanar_node && has_image_tex) {
+    return info;
+  }
+  /* Skip pure un-textured refractive glass or pure Transparent BSDF. */
+  const int aflags = int(cpu_md.alpha_params.w + 0.5f);
+  if ((aflags & 64) != 0 && !has_image_tex && !has_procedural) {
+    has_only_simple_glass_or_transp = true;
+  }
+  if (!has_complex_node || has_only_simple_glass_or_transp) {
+    return info;
+  }
+  info.should_bake = true;
+  info.is_proc_3d = has_procedural && !has_image_tex && !has_explicit_uv;
+  info.proc_scale = info.is_proc_3d ? 2.0f : 1.0f;
+  const float max_uv_scale = math::max(std::abs(cpu_md.uv_transform.x),
+                                       std::abs(cpu_md.uv_transform.y));
+  info.res = (!info.is_proc_3d && max_uv_scale > 2.0f) ? 1024 : 512;
+  return info;
+}
+
+static int math_op_to_rt_op(int blender_op)
+{
+  switch (blender_op) {
+    case NODE_MATH_ADD:
+      return 0;
+    case NODE_MATH_SUBTRACT:
+      return 1;
+    case NODE_MATH_MULTIPLY:
+      return 2;
+    case NODE_MATH_DIVIDE:
+      return 3;
+    case NODE_MATH_POWER:
+      return 4;
+    case NODE_MATH_MINIMUM:
+      return 5;
+    case NODE_MATH_MAXIMUM:
+      return 6;
+    case NODE_MATH_MULTIPLY_ADD:
+      return 7;
+    case NODE_MATH_ABSOLUTE:
+      return 8;
+    case NODE_MATH_SQRT:
+      return 9;
+    case NODE_MATH_GREATER_THAN:
+      return 10;
+    case NODE_MATH_LESS_THAN:
+      return 11;
+    default:
+      return -1;
+  }
+}
+
+/* Extracts post-sample Color/Math node ops between a Principled socket and its upstream Image
+ * Texture so Triplanar materials (which cannot be baked to 2D UV) still execute Mix Color (all
+ * blend modes), Hue/Sat/Val, Bright/Contrast, Gamma, Invert, Map Range, Clamp, Math, and
+ * ColorRamp accurately in Hardware RT shaders! */
+static bool extract_socket_color_ops(Instance &inst,
+                                     const bNodeSocket *sock,
+                                     int depth,
+                                     const bNode *outer_group,
+                                     std::vector<RTMatColorOp> &r_ops,
+                                     std::vector<std::pair<blender::Image *, bool>> &r_aux_refs)
+{
+  if (!sock || !sock->link || !sock->link->fromnode || depth > 10 || r_ops.size() >= 12) {
+    return false;
+  }
+  const bNode *from = sock->link->fromnode;
+  const bNodeSocket *from_sock = sock->link->fromsock;
+
+  if (from->type_legacy == SH_NODE_TEX_IMAGE) {
+    return true;
+  }
+  if (from->is_reroute() || (from->flag & NODE_MUTED)) {
+    for (const bNodeSocket *in_s : from->input_sockets()) {
+      if (in_s->link &&
+          extract_socket_color_ops(inst, in_s, depth + 1, outer_group, r_ops, r_aux_refs))
+      {
+        return true;
+      }
+    }
+    return false;
+  }
+  if (from->is_group_input() && outer_group != nullptr && from_sock != nullptr) {
+    const bNodeSocket *ext = bke::node_find_socket(
+        *const_cast<bNode *>(outer_group), SOCK_IN, from_sock->identifier_ustr());
+    return ext && extract_socket_color_ops(inst, ext, depth + 1, nullptr, r_ops, r_aux_refs);
+  }
+  if (ELEM(from->type_legacy, SH_NODE_SEPARATE_COLOR, SH_NODE_SEPRGB_LEGACY, SH_NODE_RGBTOBW)) {
+    const bNodeSocket *in_s = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
+    if (!in_s && !from->input_sockets().is_empty()) {
+      in_s = from->input_sockets()[0];
+    }
+    return in_s && extract_socket_color_ops(inst, in_s, depth + 1, outer_group, r_ops, r_aux_refs);
+  }
+
+  auto push_op = [&](const RTMatColorOp &op, blender::Image *aux_img = nullptr, bool rep = true) {
+    if (r_ops.size() < 12) {
+      r_ops.push_back(op);
+      r_aux_refs.push_back({aux_img, rep});
+    }
+  };
+
+  if (from->type_legacy == SH_NODE_MIX && from->storage != nullptr) {
+    const auto *ms = static_cast<const NodeShaderMix *>(from->storage);
+    if (ms->data_type == SOCK_RGBA) {
+      const bNodeSocket *sa = bke::node_find_socket(
+          *const_cast<bNode *>(from), SOCK_IN, "A_Color"_ustr);
+      const bNodeSocket *sb = bke::node_find_socket(
+          *const_cast<bNode *>(from), SOCK_IN, "B_Color"_ustr);
+      const bNodeSocket *sf = bke::node_find_socket(
+          *const_cast<bNode *>(from), SOCK_IN, "Factor_Float"_ustr);
+      float fac = 0.5f;
+      eval_socket_float(sf, 0, outer_group, fac);
+      const size_t mark = r_ops.size();
+      const bool a_has_tex = sa && sa->link &&
+                             extract_socket_color_ops(
+                                 inst, sa, depth + 1, outer_group, r_ops, r_aux_refs);
+      bool swapped = false;
+      const bNodeSocket *other_s = sb;
+      if (!a_has_tex) {
+        r_ops.resize(mark);
+        r_aux_refs.resize(mark);
+        if (sb && sb->link &&
+            extract_socket_color_ops(inst, sb, depth + 1, outer_group, r_ops, r_aux_refs))
+        {
+          swapped = true;
+          other_s = sa;
+        }
+        else {
+          return false;
+        }
+      }
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_MIX,
+                       int(ms->blend_type),
+                       (ms->clamp_result ? 1 : 0) | (swapped ? 2 : 0),
+                       -1);
+      float4 other_col(0.5f);
+      eval_socket_rgba(other_s, 0, outer_group, other_col);
+      blender::Image *aux_img = nullptr;
+      bool aux_rep = true;
+      if (other_s && other_s->link) {
+        UpstreamTexInfo oti{};
+        if (find_upstream_image_texture(other_s, 0, oti) && oti.image != nullptr) {
+          const int slot = acquire_bindless_slot(inst, oti.image, oti.repeat);
+          if (slot >= 0) {
+            op.header.z |= 4;
+            op.header.w = slot;
+            aux_img = oti.image;
+            aux_rep = oti.repeat;
+          }
+        }
+      }
+      op.p0 = float4(other_col.x, other_col.y, other_col.z, fac);
+      push_op(op, aux_img, aux_rep);
+      return true;
+    }
+  }
+
+  if (from->type_legacy == SH_NODE_HUE_SAT) {
+    const bNodeSocket *sc = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
+    if (sc && sc->link &&
+        extract_socket_color_ops(inst, sc, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float hue = 0.5f, sat = 1.0f, val = 1.0f, fac = 1.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Hue"_ustr),
+          0,
+          outer_group,
+          hue);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Saturation"_ustr),
+          0,
+          outer_group,
+          sat);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Value"_ustr),
+          0,
+          outer_group,
+          val);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Fac"_ustr),
+          0,
+          outer_group,
+          fac);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_HSV, 0, 0, -1);
+      op.p0 = float4(hue, sat, val, fac);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_BRIGHTCONTRAST) {
+    const bNodeSocket *sc = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
+    if (sc && sc->link &&
+        extract_socket_color_ops(inst, sc, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float br = 0.0f, co = 0.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Bright"_ustr),
+          0,
+          outer_group,
+          br);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Contrast"_ustr),
+          0,
+          outer_group,
+          co);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_BRIGHT_CONTRAST, 0, 0, -1);
+      op.p0 = float4(br, co, 0.0f, 0.0f);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_GAMMA) {
+    const bNodeSocket *sc = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
+    if (sc && sc->link &&
+        extract_socket_color_ops(inst, sc, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float g = 1.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Gamma"_ustr),
+          0,
+          outer_group,
+          g);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_GAMMA, 0, 0, -1);
+      op.p0 = float4(g, 0.0f, 0.0f, 0.0f);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_INVERT) {
+    const bNodeSocket *sc = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Color"_ustr);
+    if (sc && sc->link &&
+        extract_socket_color_ops(inst, sc, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float fac = 1.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Fac"_ustr),
+          0,
+          outer_group,
+          fac);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_INVERT, 0, 0, -1);
+      op.p0 = float4(fac, 0.0f, 0.0f, 0.0f);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_MAP_RANGE) {
+    const bNodeSocket *sv = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Value"_ustr);
+    if (sv && sv->link &&
+        extract_socket_color_ops(inst, sv, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float fmin = 0.0f, fmax = 1.0f, tmin = 0.0f, tmax = 1.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "From Min"_ustr),
+          0,
+          outer_group,
+          fmin);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "From Max"_ustr),
+          0,
+          outer_group,
+          fmax);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "To Min"_ustr),
+          0,
+          outer_group,
+          tmin);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "To Max"_ustr),
+          0,
+          outer_group,
+          tmax);
+      const auto *mr = static_cast<const NodeMapRange *>(from->storage);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_MAP_RANGE, 0, (mr && mr->clamp) ? 1 : 0, -1);
+      op.p0 = float4(fmin, fmax, tmin, tmax);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_CLAMP) {
+    const bNodeSocket *sv = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Value"_ustr);
+    if (sv && sv->link &&
+        extract_socket_color_ops(inst, sv, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      float mn = 0.0f, mx = 1.0f;
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Min"_ustr),
+          0,
+          outer_group,
+          mn);
+      eval_socket_float(
+          bke::node_find_socket(*const_cast<bNode *>(from), SOCK_IN, "Max"_ustr),
+          0,
+          outer_group,
+          mx);
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_CLAMP, 0, 0, -1);
+      op.p0 = float4(mn, mx, 0.0f, 0.0f);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_MATH) {
+    const int rtop = math_op_to_rt_op(int(from->custom1));
+    const auto inputs = from->input_sockets();
+    if (rtop >= 0 && inputs.size() >= 2) {
+      const size_t mark = r_ops.size();
+      const bool in0 = inputs[0]->link &&
+                       extract_socket_color_ops(
+                           inst, inputs[0], depth + 1, outer_group, r_ops, r_aux_refs);
+      bool swapped = false;
+      float other_v = 0.0f;
+      float c_v = 0.0f;
+      if (in0) {
+        eval_socket_float(inputs[1], 0, outer_group, other_v);
+      }
+      else {
+        r_ops.resize(mark);
+        r_aux_refs.resize(mark);
+        if (inputs[1]->link &&
+            extract_socket_color_ops(inst, inputs[1], depth + 1, outer_group, r_ops, r_aux_refs))
+        {
+          swapped = true;
+          eval_socket_float(inputs[0], 0, outer_group, other_v);
+        }
+        else {
+          return false;
+        }
+      }
+      if (inputs.size() >= 3) {
+        eval_socket_float(inputs[2], 0, outer_group, c_v);
+      }
+      const int clamp_flag = (from->custom2 & SHD_MATH_CLAMP) ? 1 : 0;
+      RTMatColorOp op{};
+      op.header = int4(RT_COLOR_OP_MATH, rtop, clamp_flag | (swapped ? 2 : 0), -1);
+      op.p0 = float4(other_v, c_v, 0.0f, 0.0f);
+      push_op(op);
+      return true;
+    }
+    return false;
+  }
+
+  if (from->type_legacy == SH_NODE_VALTORGB && from->storage != nullptr) {
+    const bNodeSocket *sf = bke::node_find_socket(
+        *const_cast<bNode *>(from), SOCK_IN, "Fac"_ustr);
+    if (sf && sf->link &&
+        extract_socket_color_ops(inst, sf, depth + 1, outer_group, r_ops, r_aux_refs))
+    {
+      const auto *cb = static_cast<const ColorBand *>(from->storage);
+      if (cb->tot >= 2) {
+        const CBData &s0 = cb->data[0];
+        const CBData &s1 = cb->data[cb->tot - 1];
+        const int ipo = (cb->ipotype == COLBAND_INTERP_CONSTANT) ?
+                            2 :
+                            ((cb->ipotype == COLBAND_INTERP_EASE) ? 1 : 0);
+        RTMatColorOp op{};
+        op.header = int4(RT_COLOR_OP_COLOR_RAMP, ipo, 0, -1);
+        op.p0 = float4(s0.r, s0.g, s0.b, s0.pos);
+        op.p1 = float4(s1.r, s1.g, s1.b, s1.pos);
+        push_op(op);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  return false;
+}
+
 }  // namespace
 
 bool RTSceneManager::any_rt_override_enabled() const
@@ -895,7 +1596,7 @@ bool RTSceneManager::any_rt_override_enabled() const
   if (inst_.is_light_bake || !GPU_ray_query_support()) {
     return false;
   }
-  const IDProperty *pp = rt_get_pp_group(inst_.scene);
+  const IDProperty *pp = rt_get_pp_group(inst_);
   if (pp == nullptr) {
     return false;
   }
@@ -928,7 +1629,7 @@ bool RTSceneManager::any_hit_shading_override_enabled() const
 
 void RTSceneManager::init()
 {
-  const IDProperty *pp = rt_get_pp_group(inst_.scene);
+  const IDProperty *pp = rt_get_pp_group(inst_);
   const uint64_t cur_hash = compute_rt_settings_hash(pp);
   if (has_settings_hash_ && cur_hash != last_settings_hash_) {
     if (inst_.is_viewport()) {
@@ -946,15 +1647,18 @@ void RTSceneManager::init()
   max_distance_ = 200.0f;
   gi_clamp_ = 25.0f;
   cull_backfaces_ = false;
+  rtr_shader_displacement_ = false;
 
   if (!enabled_) {
     tlas_ = nullptr;
+    free_disp_and_bake_caches();
     mesh_tri_cache_.clear();
     frame_mat_cache_.clear();
     frame_mat_em_images_.clear();
     frame_mat_em_str_images_.clear();
     emissive_tex_cache_.clear();
     triangles_buf_.clear();
+    mat_ops_buf_.clear();
     triangles_dirty_ = true;
     triangles_full_upload_ = true;
     uploaded_tri_ssbo_ = nullptr;
@@ -972,6 +1676,7 @@ void RTSceneManager::init()
     mesh_tri_cache_.clear();
     frame_mat_cache_.clear();
     triangles_buf_.clear();
+    mat_ops_buf_.clear();
     triangles_dirty_ = true;
     triangles_full_upload_ = true;
     uploaded_tri_ssbo_ = nullptr;
@@ -984,7 +1689,24 @@ void RTSceneManager::init()
     max_distance_ = math::clamp(rt_pp_float(pp, "rt_max_distance", 200.0f), 0.1f, 5000.0f);
     gi_clamp_ = math::clamp(rt_pp_float(pp, "rt_gi_clamp", 25.0f), 0.5f, 500.0f);
     cull_backfaces_ = rt_pp_bool(pp, "rt_cull_backfaces", false);
+    rtr_shader_displacement_ = rt_pp_bool(pp, "rtr_shader_displacement", false);
   }
+  if (!rtr_shader_displacement_ && !disp_blas_cache_.empty()) {
+    disp_blas_cache_.clear();
+    disp_dummy_tx_.free();
+  }
+}
+
+void RTSceneManager::free_disp_and_bake_caches()
+{
+  disp_blas_cache_.clear();
+  pending_disp_blas_.clear();
+  disp_dummy_tx_.free();
+  baked_mat_cache_.clear();
+  pending_mat_bakes_.clear();
+  pending_bake_slot_patches_.clear();
+  gpu_work_pending_ = false;
+  tlas_deferred_ = false;
 }
 
 void RTSceneManager::begin_sync()
@@ -1015,9 +1737,29 @@ void RTSceneManager::begin_sync()
       }
     }
   }
+  if (emissive_tex_cache_.size() > 256) {
+    emissive_tex_cache_.clear();
+  }
+  if (mesh_tri_cache_.size() > 4096) {
+    for (auto it = mesh_tri_cache_.begin(); it != mesh_tri_cache_.end();) {
+      if (it->second.last_seen_epoch + 600 < sync_epoch_) {
+        reclaimable_tris_ += it->second.tri_capacity;
+        it = mesh_tri_cache_.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+  }
 
   instances_buf_.clear();
   materials_buf_.clear();
+  mat_ops_buf_.clear();
+  pending_mat_bakes_.clear();
+  pending_bake_slot_patches_.clear();
+  pending_disp_blas_.clear();
+  gpu_work_pending_ = false;
+  tlas_deferred_ = false;
   frame_mat_em_images_.clear();
   frame_mat_em_str_images_.clear();
   emissive_tris_buf_.clear();
@@ -1069,9 +1811,24 @@ void RTSceneManager::begin_sync()
       int base_slot = ((p.tex_flags & DECAL_TEX_BASE) != 0u && entry.base_color_map) ?
                           acquire_bindless_slot(inst_, entry.base_color_map, true) :
                           -1;
-      int alpha_slot = ((p.tex_flags & DECAL_TEX_CUSTOM_ALPHA) != 0u && entry.custom_alpha_map) ?
-                           acquire_bindless_slot(inst_, entry.custom_alpha_map, true) :
-                           -1;
+      int alpha_slot = -1;
+      int alpha_chan = p.custom_alpha_channel;
+      int flags0 = p.flags0;
+      uint32_t tex_flags = p.tex_flags;
+      if (entry.baked_alpha_gpu_tx != nullptr) {
+        const int reg_slot = GPU_bindless_texture_register(entry.baked_alpha_gpu_tx, true, true);
+        if (reg_slot >= 0) {
+          alpha_slot = reg_slot;
+          alpha_chan = 3;
+          flags0 |= DECAL_FLAG0_CUSTOM_ALPHA;
+          tex_flags |= DECAL_TEX_CUSTOM_ALPHA;
+        }
+      }
+      if (alpha_slot < 0 && (p.tex_flags & DECAL_TEX_CUSTOM_ALPHA) != 0u &&
+          entry.custom_alpha_map)
+      {
+        alpha_slot = acquire_bindless_slot(inst_, entry.custom_alpha_map, true);
+      }
       int norm_slot = ((p.tex_flags & DECAL_TEX_NORMAL) != 0u && entry.normal_map) ?
                           acquire_bindless_slot(inst_, entry.normal_map, true) :
                           -1;
@@ -1083,18 +1840,23 @@ void RTSceneManager::begin_sync()
                         -1;
 
       rd.tex_ids0 = int4(base_slot, alpha_slot, norm_slot, mask_slot);
-      rd.tex_ids1 = int4(em_slot, p.custom_alpha_channel, p.color_blend_mode, p.flags0);
+      rd.tex_ids1 = int4(em_slot, alpha_chan, p.color_blend_mode, flags0);
       rd.mask_flags = uint4(
-          p.affects_flags, p.tex_flags, p.object_layer_mask, p.collection_bit);
+          p.affects_flags, tex_flags, p.object_layer_mask, p.collection_bit);
       rd.filter_links = int4(p.use_layer_mask, p.linking_mode, -1, p.normal_blend_src);
       int32_t sat_bits = 0;
       const float alb_sat = p.color_params[1];
       std::memcpy(&sat_bits, &alb_sat, sizeof(int32_t));
-      rd.counts_head = int4(0, -1, sat_bits, 0);
+      int32_t tri_sharp_bits = 0;
+      const float tri_sharp = std::max(p.proj_params0[2], 0.1f);
+      std::memcpy(&tri_sharp_bits, &tri_sharp, sizeof(int32_t));
+      rd.counts_head = int4(0, -1, sat_bits, tri_sharp_bits);
       decals_buf_.append(rd);
 
+      const bool missing_required_bake = entry.uses_nodetree && entry.alpha_needs_gpu_bake &&
+                                         alpha_slot < 0;
       const bool is_cutout = (p.flags0 & DECAL_FLAG0_ALPHA_CLIP) != 0 &&
-                             p.size_opacity[3] > 1e-4f;
+                             p.size_opacity[3] > 1e-4f && !missing_required_bake;
       if (i < 63 || is_cutout) {
         /* Compute conservative world-space AABB of the decal box for fast per-object overlap. */
         float4x4 d2w;
@@ -1188,9 +1950,14 @@ void RTSceneManager::begin_sync()
     dummy_mat.triplanar_params0 = float4(0.0f);
     dummy_mat.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
     dummy_mat.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
+    dummy_mat.color_ops = uint4(0u);
     materials_buf_.append(dummy_mat);
     frame_mat_em_images_.push_back(nullptr);
     frame_mat_em_str_images_.push_back(nullptr);
+
+    RTMatColorOp dummy_op{};
+    dummy_op.header = int4(0, 0, 0, -1);
+    mat_ops_buf_.append(dummy_op);
   }
 }
 
@@ -1300,13 +2067,22 @@ const RTSceneManager::EmissionTexGrid *RTSceneManager::get_emission_tex_grid(
   return &entry;
 }
 
-RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl_mat,
-                                                     blender::Image *&r_em_image,
-                                                     blender::Image *&r_em_str_image,
-                                                     PersistentMaterialEntry *r_cache_out) const
+RTMaterialData RTSceneManager::extract_material_data(
+    const blender::Material *bl_mat,
+    blender::Image *&r_em_image,
+    blender::Image *&r_em_str_image,
+    PersistentMaterialEntry *r_cache_out,
+    std::vector<RTMatColorOp> *r_ops_out,
+    std::vector<CachedMatTexRef> *r_op_aux_out) const
 {
   r_em_image = nullptr;
   r_em_str_image = nullptr;
+  if (r_ops_out != nullptr) {
+    r_ops_out->clear();
+  }
+  if (r_op_aux_out != nullptr) {
+    r_op_aux_out->clear();
+  }
   RTMaterialData out{};
   out.albedo_roughness = float4(0.8f, 0.8f, 0.8f, 0.5f);
   out.emission_metallic = float4(0.0f);
@@ -1321,6 +2097,7 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
   out.triplanar_params0 = float4(0.0f);
   out.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
   out.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
+  out.color_ops = uint4(0u);
   if (bl_mat == nullptr) {
     return out;
   }
@@ -1331,9 +2108,19 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
   out.emission_metallic = float4(0.0f, 0.0f, 0.0f, bl_mat->metallic);
 
   const bool disable_decals = (bl_mat->decal_flag & MA_DECAL_DISABLE_RECEIVE) != 0;
+  const bool opaque_shadow = (bl_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) == 0;
   auto finalize_mat = [&](RTMaterialData &md) -> RTMaterialData {
+    const int cur_aflags = int(md.alpha_params.w + 0.5f);
+    const bool is_refractive = (cur_aflags & 64) != 0;
+    int extra_aflags = 0;
     if (disable_decals) {
-      md.alpha_params.w = float(int(md.alpha_params.w + 0.5f) | 8);
+      extra_aflags |= 8;
+    }
+    if (opaque_shadow && !is_refractive) {
+      extra_aflags |= 16;
+    }
+    if (extra_aflags != 0) {
+      md.alpha_params.w = float(cur_aflags | extra_aflags);
     }
     if (r_cache_out != nullptr) {
       auto lookup_ref = [&](int slot) -> CachedMatTexRef {
@@ -1385,28 +2172,32 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
   bool rough_invert = false;
   int met_chan = 0;
 
-  auto apply_uv_transform = [&](const UpstreamTexInfo &ti) {
-    if (!has_uv_transform && ti.image != nullptr) {
-      out.uv_transform = float4(ti.uv_scale.x, ti.uv_scale.y, ti.uv_offset.x, ti.uv_offset.y);
-      out.uv_rot_base_nrm.x = std::cos(ti.uv_rot_z);
-      out.uv_rot_base_nrm.y = std::sin(ti.uv_rot_z);
+  /* Tier 0 fix: apply UV & Triplanar transforms directly into target `dst` (not outer `out`),
+   * so Mix Shader / Add Shader branches preserve independent Mapping & Triplanar transforms. */
+  auto apply_uv_transform = [&](RTMaterialData &target,
+                                bool &target_has_uv,
+                                const UpstreamTexInfo &ti) {
+    if (!target_has_uv && ti.image != nullptr) {
+      target.uv_transform = float4(ti.uv_scale.x, ti.uv_scale.y, ti.uv_offset.x, ti.uv_offset.y);
+      target.uv_rot_base_nrm.x = std::cos(ti.uv_rot_z);
+      target.uv_rot_base_nrm.y = std::sin(ti.uv_rot_z);
       base_map_type = ti.mapping_type & 3;
       /* Default normal & alpha mapping to base until overridden by dedicated Mapping nodes. */
-      out.uv_transform_nrm = out.uv_transform;
-      out.uv_rot_base_nrm.z = out.uv_rot_base_nrm.x;
-      out.uv_rot_base_nrm.w = out.uv_rot_base_nrm.y;
+      target.uv_transform_nrm = target.uv_transform;
+      target.uv_rot_base_nrm.z = target.uv_rot_base_nrm.x;
+      target.uv_rot_base_nrm.w = target.uv_rot_base_nrm.y;
       nrm_map_type = base_map_type;
-      out.uv_transform_alpha = out.uv_transform;
-      out.uv_rot_alpha.x = out.uv_rot_base_nrm.x;
-      out.uv_rot_alpha.y = out.uv_rot_base_nrm.y;
+      target.uv_transform_alpha = target.uv_transform;
+      target.uv_rot_alpha.x = target.uv_rot_base_nrm.x;
+      target.uv_rot_alpha.y = target.uv_rot_base_nrm.y;
       alpha_map_type = base_map_type;
       if (ti.is_triplanar) {
         const int tflags = 1 | ((ti.tri_space == 1) ? 2 : 0) | ((ti.tri_proj & 3) << 2) |
                            (ti.tri_anti_tile ? 16 : 0) | ((ti.tri_normal_blend == 1) ? 32 : 0) |
                            (ti.normal_is_dx ? 64 : 0);
-        out.triplanar_params0 = float4(
+        target.triplanar_params0 = float4(
             float(tflags), ti.tri_blend, ti.tri_tiling.z, ti.tri_offset.z);
-        out.triplanar_params1 = float4(
+        target.triplanar_params1 = float4(
             ti.tri_rotation.x, ti.tri_rotation.y, ti.tri_rotation.z, ti.tri_anti_scale);
         int h_slot = -1;
         if (ti.tri_height_image != nullptr) {
@@ -1415,18 +2206,23 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
             slot_to_ref[h_slot] = {ti.tri_height_image, true};
           }
         }
-        out.triplanar_params2 = float4(
+        target.triplanar_params2 = float4(
             ti.tri_anti_jitter, ti.tri_height_contrast, ti.tri_height_mul, float(h_slot));
       }
-      has_uv_transform = true;
+      target_has_uv = true;
     }
-    else if (ti.is_triplanar && ti.normal_is_dx && (int(out.triplanar_params0.x + 0.5f) & 1) != 0)
+    else if (ti.is_triplanar && ti.normal_is_dx &&
+             (int(target.triplanar_params0.x + 0.5f) & 1) != 0)
     {
-      out.triplanar_params0.x = float(int(out.triplanar_params0.x + 0.5f) | 64);
+      target.triplanar_params0.x = float(int(target.triplanar_params0.x + 0.5f) | 64);
     }
   };
 
-  auto extract_socket_tex = [&](const bNode *node, const UString sock_name, UpstreamTexInfo &r_ti) {
+  auto extract_socket_tex = [&](RTMaterialData &target,
+                                bool &target_has_uv,
+                                const bNode *node,
+                                const UString sock_name,
+                                UpstreamTexInfo &r_ti) {
     const bNodeSocket *sock = bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, sock_name);
     if (!sock || !sock->link) {
       return -1;
@@ -1434,7 +2230,7 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
     if (!find_upstream_image_texture(sock, 0, r_ti) || !r_ti.image) {
       return -1;
     }
-    apply_uv_transform(r_ti);
+    apply_uv_transform(target, target_has_uv, r_ti);
     const int slot = acquire_bindless_slot(inst_, r_ti.image, r_ti.repeat);
     if (slot >= 0 && r_cache_out != nullptr) {
       slot_to_ref[slot] = {r_ti.image, r_ti.repeat};
@@ -1530,14 +2326,20 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
             extract_from_node(
                 solid->link->fromnode, depth + 1, outer_group, dst, dst_em_img, dst_em_str_img);
           }
+          const bNodeSocket *fac_sock = bke::node_find_socket(
+              *const_cast<bNode *>(node), SOCK_IN, "Fac"_ustr);
           UpstreamTexInfo a_ti{};
-          int a_id = extract_socket_tex(node, "Fac"_ustr, a_ti);
+          int a_id = extract_socket_tex(dst, has_uv_transform, node, "Fac"_ustr, a_ti);
           if (a_id >= 0) {
             const int ac = (a_ti.channel >= 0) ? a_ti.channel : 0;
             const bool inv = s2_transp ? !a_ti.invert : a_ti.invert;
             const float eff_cutoff = s2_transp ? (1.0f - a_ti.alpha_cutoff) : a_ti.alpha_cutoff;
+            const int aflags = (ac & 3) | (inv ? 4 : 0) | (a_ti.has_alpha_cutoff ? 32 : 0);
+            const float a_scale = (!a_ti.has_alpha_cutoff && !inv) ?
+                                      eval_tex_alpha_scale(fac_sock, 0, outer_group) :
+                                      1.0f;
             dst.alpha_params = float4(
-                float(a_id), eff_cutoff, 1.0f, float((ac & 3) | (inv ? 4 : 0)));
+                float(a_id), eff_cutoff, math::clamp(a_scale, 0.0f, 1.0f), float(aflags));
             dst.uv_transform_alpha = float4(
                 a_ti.uv_scale.x, a_ti.uv_scale.y, a_ti.uv_offset.x, a_ti.uv_offset.y);
             dst.uv_rot_alpha.x = std::cos(a_ti.uv_rot_z);
@@ -1545,6 +2347,13 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
             alpha_map_type = a_ti.mapping_type & 3;
             dst.normal_params.w = float(
                 (base_map_type & 3) | ((nrm_map_type & 3) << 2) | ((alpha_map_type & 3) << 4));
+          }
+          else {
+            float fac = 0.5f;
+            eval_socket_float(fac_sock, 0, outer_group, fac);
+            fac = math::clamp(fac, 0.0f, 1.0f);
+            const float opacity = s2_transp ? (1.0f - fac) : fac;
+            dst.alpha_params.z = math::clamp(dst.alpha_params.z * opacity, 0.0f, 1.0f);
           }
           return true;
         }
@@ -1561,12 +2370,16 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       m1.uv_rot_alpha.w = 0.0f;
       m2.uv_rot_alpha.z = -1.0f;
       m2.uv_rot_alpha.w = 0.0f;
+      const bool saved_has_uv = has_uv_transform;
+      has_uv_transform = false;
       const bool ok1 = s1 && s1->link && s1->link->fromnode &&
                        extract_from_node(
                            s1->link->fromnode, depth + 1, outer_group, m1, em1, ems1);
+      has_uv_transform = false;
       const bool ok2 = s2 && s2->link && s2->link->fromnode &&
                        extract_from_node(
                            s2->link->fromnode, depth + 1, outer_group, m2, em2, ems2);
+      has_uv_transform = saved_has_uv || ok1 || ok2;
       if (!ok1 && !ok2) {
         return false;
       }
@@ -1670,6 +2483,35 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       return false;
     }
     if (node->type_legacy == SH_NODE_BSDF_PRINCIPLED) {
+      auto append_channel_ops = [&](const UString sock_name, uint32_t &r_packed_range, uint8_t &r_cnt) {
+        r_packed_range = 0u;
+        r_cnt = 0u;
+        if (r_ops_out == nullptr) {
+          return;
+        }
+        const bNodeSocket *s = bke::node_find_socket(
+            *const_cast<bNode *>(node), SOCK_IN, sock_name);
+        if (!s || !s->link) {
+          return;
+        }
+        std::vector<RTMatColorOp> local_ops;
+        std::vector<std::pair<blender::Image *, bool>> local_refs;
+        if (extract_socket_color_ops(inst_, s, 0, outer_group, local_ops, local_refs) &&
+            !local_ops.empty())
+        {
+          const uint32_t base_off = uint32_t(r_ops_out->size());
+          const uint32_t cnt = uint32_t(math::min<size_t>(local_ops.size(), 12u));
+          for (uint32_t oi = 0; oi < cnt; oi++) {
+            r_ops_out->push_back(local_ops[oi]);
+            if (r_op_aux_out != nullptr) {
+              r_op_aux_out->push_back({local_refs[oi].first, local_refs[oi].second});
+            }
+          }
+          r_packed_range = (base_off << 8u) | cnt;
+          r_cnt = uint8_t(cnt);
+        }
+      };
+
       float4 bc = dst.albedo_roughness;
       if (eval_socket_rgba(
               bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Base Color"_ustr),
@@ -1682,12 +2524,17 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
         dst.albedo_roughness.z = bc.z;
       }
       UpstreamTexInfo bc_ti{};
-      int bc_id = extract_socket_tex(node, "Base Color"_ustr, bc_ti);
+      int bc_id = extract_socket_tex(dst, has_uv_transform, node, "Base Color"_ustr, bc_ti);
       if (bc_id >= 0) {
         dst.tex_ids.x = bc_id;
         dst.albedo_roughness.x = 1.0f;
         dst.albedo_roughness.y = 1.0f;
         dst.albedo_roughness.z = 1.0f;
+        uint8_t bc_cnt = 0;
+        append_channel_ops("Base Color"_ustr, dst.color_ops.x, bc_cnt);
+        if (r_cache_out != nullptr) {
+          r_cache_out->base_op_count = bc_cnt;
+        }
       }
 
       float rough = dst.albedo_roughness.w;
@@ -1700,12 +2547,21 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
         dst.albedo_roughness.w = math::clamp(rough, 0.0f, 1.0f);
       }
       UpstreamTexInfo r_ti{};
-      int r_id = extract_socket_tex(node, "Roughness"_ustr, r_ti);
+      int r_id = extract_socket_tex(dst, has_uv_transform, node, "Roughness"_ustr, r_ti);
       if (r_id >= 0) {
         dst.tex_ids.y = r_id;
         rough_invert = r_ti.invert;
         rough_chan = (r_ti.channel >= 0) ? r_ti.channel : 0;
         rough_chan_explicit = true;
+        uint8_t r_cnt = 0;
+        append_channel_ops("Roughness"_ustr, dst.color_ops.y, r_cnt);
+        if (r_cnt > 0) {
+          /* Invert op is already included inside the color_ops chain; avoid double invert. */
+          rough_invert = false;
+        }
+        if (r_cache_out != nullptr) {
+          r_cache_out->rough_op_count = r_cnt;
+        }
       }
 
       float met = dst.emission_metallic.w;
@@ -1718,10 +2574,15 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
         dst.emission_metallic.w = math::clamp(met, 0.0f, 1.0f);
       }
       UpstreamTexInfo m_ti{};
-      int m_id = extract_socket_tex(node, "Metallic"_ustr, m_ti);
+      int m_id = extract_socket_tex(dst, has_uv_transform, node, "Metallic"_ustr, m_ti);
       if (m_id >= 0) {
         dst.tex_ids.z = m_id;
         met_chan = (m_ti.channel >= 0) ? m_ti.channel : 0;
+        uint8_t m_cnt = 0;
+        append_channel_ops("Metallic"_ustr, dst.color_ops.z, m_cnt);
+        if (r_cache_out != nullptr) {
+          r_cache_out->metal_op_count = m_cnt;
+        }
       }
 
       float4 em_col(0.0f);
@@ -1732,14 +2593,14 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
           *const_cast<bNode *>(node), SOCK_IN, "Emission Strength"_ustr);
       eval_socket_rgba(em_col_sock, 0, outer_group, em_col);
       UpstreamTexInfo es_ti{};
-      int es_id = extract_socket_tex(node, "Emission Strength"_ustr, es_ti);
+      int es_id = extract_socket_tex(dst, has_uv_transform, node, "Emission Strength"_ustr, es_ti);
       eval_socket_float(em_str_sock, 0, outer_group, em_str, es_id >= 0);
       em_str = math::max(em_str, 0.0f);
       if (em_str > 0.0f && !socket_multiplied_by_zero(em_col_sock, outer_group) &&
           !socket_multiplied_by_zero(em_str_sock, outer_group))
       {
         UpstreamTexInfo e_ti{};
-        int e_id = extract_socket_tex(node, "Emission Color"_ustr, e_ti);
+        int e_id = extract_socket_tex(dst, has_uv_transform, node, "Emission Color"_ustr, e_ti);
         if (e_id >= 0) {
           dst.tex_ids.w = e_id;
           dst_em_img = e_ti.image;
@@ -1779,7 +2640,8 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       }
 
       UpstreamTexInfo n_ti{};
-      int n_id = extract_socket_tex(node, "Normal"_ustr, n_ti);
+      int n_id = extract_socket_tex(dst, has_uv_transform, node, "Normal"_ustr, n_ti);
+      bool nrm_is_dx = false;
       if (n_id >= 0) {
         dst.normal_params.x = float(n_id);
         dst.normal_params.y = n_ti.normal_strength;
@@ -1788,32 +2650,58 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
         dst.uv_rot_base_nrm.z = std::cos(n_ti.uv_rot_z);
         dst.uv_rot_base_nrm.w = std::sin(n_ti.uv_rot_z);
         nrm_map_type = n_ti.mapping_type & 3;
+        nrm_is_dx = n_ti.normal_is_dx;
       }
 
-      float alpha_const = 1.0f;
+      float trans_w = 0.0f;
       if (eval_socket_float(
-              bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Alpha"_ustr),
+              bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Transmission Weight"_ustr),
               0,
               outer_group,
-              alpha_const))
+              trans_w))
       {
-        dst.alpha_params.z = math::clamp(alpha_const, 0.0f, 1.0f);
+        trans_w = math::clamp(trans_w, 0.0f, 1.0f);
       }
+
+      const bNodeSocket *alpha_sock = bke::node_find_socket(
+          *const_cast<bNode *>(node), SOCK_IN, "Alpha"_ustr);
       UpstreamTexInfo a_ti{};
-      int a_id = extract_socket_tex(node, "Alpha"_ustr, a_ti);
+      int a_id = extract_socket_tex(dst, has_uv_transform, node, "Alpha"_ustr, a_ti);
       if (a_id >= 0) {
         const int ac = (a_ti.channel >= 0) ? a_ti.channel : 0;
-        const int aflags = (ac & 3) | (a_ti.invert ? 4 : 0);
-        dst.alpha_params = float4(float(a_id), a_ti.alpha_cutoff, 1.0f, float(aflags));
+        int aflags = (ac & 3) | (a_ti.invert ? 4 : 0) | (a_ti.has_alpha_cutoff ? 32 : 0) |
+                     ((trans_w > 0.5f) ? 64 : 0);
+        float a_scale = (!a_ti.has_alpha_cutoff && !a_ti.invert) ?
+                            eval_tex_alpha_scale(alpha_sock, 0, outer_group) :
+                            1.0f;
+        if (trans_w > 0.05f) {
+          a_scale *= math::clamp(1.0f - trans_w * 0.88f, 0.06f, 1.0f);
+        }
+        dst.alpha_params = float4(
+            float(a_id), a_ti.alpha_cutoff, math::clamp(a_scale, 0.0f, 1.0f), float(aflags));
         dst.uv_transform_alpha = float4(
             a_ti.uv_scale.x, a_ti.uv_scale.y, a_ti.uv_offset.x, a_ti.uv_offset.y);
         dst.uv_rot_alpha.x = std::cos(a_ti.uv_rot_z);
         dst.uv_rot_alpha.y = std::sin(a_ti.uv_rot_z);
         alpha_map_type = a_ti.mapping_type & 3;
       }
+      else {
+        float alpha_const = 1.0f;
+        if (eval_socket_float(alpha_sock, 0, outer_group, alpha_const)) {
+          alpha_const = math::clamp(alpha_const, 0.0f, 1.0f);
+        }
+        if (trans_w > 0.05f) {
+          alpha_const *= math::clamp(1.0f - trans_w * 0.88f, 0.06f, 1.0f);
+        }
+        dst.alpha_params.z = alpha_const;
+        if (trans_w > 0.5f) {
+          dst.alpha_params.w = float(int(dst.alpha_params.w + 0.5f) | 64);
+        }
+      }
 
       const int rc = rough_chan_explicit ? (rough_chan & 3) : 0;
-      const int packed_flags = rc | (rough_invert ? 4 : 0) | ((met_chan & 3) << 3);
+      const int packed_flags = rc | (rough_invert ? 4 : 0) | ((met_chan & 3) << 3) |
+                               (nrm_is_dx ? 32 : 0);
       dst.normal_params.z = float(packed_flags);
       dst.normal_params.w = float(
           (base_map_type & 3) | ((nrm_map_type & 3) << 2) | ((alpha_map_type & 3) << 4));
@@ -1828,7 +2716,7 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
           *const_cast<bNode *>(node), SOCK_IN, "Strength"_ustr);
       eval_socket_rgba(em_col_sock, 0, outer_group, em_col);
       UpstreamTexInfo es_ti{};
-      int es_id = extract_socket_tex(node, "Strength"_ustr, es_ti);
+      int es_id = extract_socket_tex(dst, has_uv_transform, node, "Strength"_ustr, es_ti);
       eval_socket_float(em_str_sock, 0, outer_group, em_str, es_id >= 0);
       em_str = math::max(em_str, 0.0f);
       dst.albedo_roughness = float4(0.0f, 0.0f, 0.0f, 1.0f);
@@ -1836,7 +2724,7 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
           !socket_multiplied_by_zero(em_str_sock, outer_group))
       {
         UpstreamTexInfo e_ti{};
-        int e_id = extract_socket_tex(node, "Color"_ustr, e_ti);
+        int e_id = extract_socket_tex(dst, has_uv_transform, node, "Color"_ustr, e_ti);
         if (e_id >= 0) {
           dst.tex_ids.w = e_id;
           dst_em_img = e_ti.image;
@@ -1874,6 +2762,77 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
       dst.normal_params.w = float(base_map_type & 3);
       return true;
     }
+    if (node->type_legacy == SH_NODE_BSDF_TRANSPARENT) {
+      dst.albedo_roughness = float4(1.0f, 1.0f, 1.0f, 0.0f);
+      dst.emission_metallic = float4(0.0f);
+      dst.alpha_params = float4(-1.0f, 0.5f, 0.0f, 3.0f);
+      dst.normal_params.w = float(base_map_type & 3);
+      return true;
+    }
+    if (node->type_legacy == SH_NODE_BSDF_GLASS || node->type_legacy == SH_NODE_BSDF_REFRACTION) {
+      float4 bc(1.0f);
+      if (eval_socket_rgba(
+              bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Color"_ustr),
+              0,
+              outer_group,
+              bc))
+      {
+        dst.albedo_roughness.x = bc.x;
+        dst.albedo_roughness.y = bc.y;
+        dst.albedo_roughness.z = bc.z;
+      }
+      UpstreamTexInfo bc_ti{};
+      int bc_id = extract_socket_tex(dst, has_uv_transform, node, "Color"_ustr, bc_ti);
+      if (bc_id >= 0) {
+        dst.tex_ids.x = bc_id;
+        dst.albedo_roughness.x = 1.0f;
+        dst.albedo_roughness.y = 1.0f;
+        dst.albedo_roughness.z = 1.0f;
+      }
+      float rough = 0.05f;
+      if (eval_socket_float(
+              bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Roughness"_ustr),
+              0,
+              outer_group,
+              rough))
+      {
+        dst.albedo_roughness.w = math::clamp(rough, 0.0f, 1.0f);
+      }
+      else {
+        dst.albedo_roughness.w = 0.05f;
+      }
+      dst.emission_metallic = float4(0.0f);
+      /* Low shadow opacity (90% light transmission) + bit 64 refractive flag (skips RTAO). */
+      dst.alpha_params = float4(-1.0f, 0.5f, 0.10f, float(3 | 64));
+      dst.normal_params.w = float(base_map_type & 3);
+      return true;
+    }
+    if (node->type_legacy == SH_NODE_BSDF_TRANSLUCENT) {
+      float4 bc(0.8f);
+      if (eval_socket_rgba(
+              bke::node_find_socket(*const_cast<bNode *>(node), SOCK_IN, "Color"_ustr),
+              0,
+              outer_group,
+              bc))
+      {
+        dst.albedo_roughness.x = bc.x;
+        dst.albedo_roughness.y = bc.y;
+        dst.albedo_roughness.z = bc.z;
+      }
+      UpstreamTexInfo bc_ti{};
+      int bc_id = extract_socket_tex(dst, has_uv_transform, node, "Color"_ustr, bc_ti);
+      if (bc_id >= 0) {
+        dst.tex_ids.x = bc_id;
+        dst.albedo_roughness.x = 1.0f;
+        dst.albedo_roughness.y = 1.0f;
+        dst.albedo_roughness.z = 1.0f;
+      }
+      dst.albedo_roughness.w = 0.8f;
+      dst.emission_metallic = float4(0.0f);
+      dst.alpha_params = float4(-1.0f, 0.5f, 0.65f, 3.0f);
+      dst.normal_params.w = float(base_map_type & 3);
+      return true;
+    }
     if (node->type_legacy == SH_NODE_BSDF_DIFFUSE || node->type_legacy == SH_NODE_BSDF_GLOSSY) {
       float4 bc = dst.albedo_roughness;
       if (eval_socket_rgba(
@@ -1887,7 +2846,7 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
         dst.albedo_roughness.z = bc.z;
       }
       UpstreamTexInfo bc_ti{};
-      int bc_id = extract_socket_tex(node, "Color"_ustr, bc_ti);
+      int bc_id = extract_socket_tex(dst, has_uv_transform, node, "Color"_ustr, bc_ti);
       if (bc_id >= 0) {
         dst.tex_ids.x = bc_id;
         dst.albedo_roughness.x = 1.0f;
@@ -1928,6 +2887,58 @@ RTMaterialData RTSceneManager::extract_material_data(const blender::Material *bl
   return finalize_mat(out);
 }
 
+void RTSceneManager::apply_baked_entry_to_mat(const RTBakedMaterialEntry &entry,
+                                              const bool disable_decals,
+                                              const bool opaque_shadow,
+                                              RTMaterialData &r_md) const
+{
+  gpu::Texture *alb_tx = entry.albedo_alpha_tx;
+  gpu::Texture *nrm_tx = entry.normal_rm_tx;
+  gpu::Texture *em_tx = entry.emission_tx;
+  if (alb_tx == nullptr || nrm_tx == nullptr) {
+    return;
+  }
+  const int alb_slot = GPU_bindless_texture_register(alb_tx, true);
+  const int nrm_slot = GPU_bindless_texture_register(nrm_tx, true);
+  const int em_slot = (entry.has_emission && em_tx != nullptr) ?
+                          GPU_bindless_texture_register(em_tx, true) :
+                          -1;
+  if (alb_slot < 0 || nrm_slot < 0) {
+    return;
+  }
+
+  r_md.albedo_roughness = float4(1.0f, 1.0f, 1.0f, 0.5f);
+  r_md.emission_metallic = (em_slot >= 0) ? float4(1.0f, 1.0f, 1.0f, 0.0f) : float4(0.0f);
+  r_md.tex_ids = int4(alb_slot, nrm_slot, nrm_slot, em_slot);
+  r_md.uv_transform = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  r_md.uv_transform_nrm = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  r_md.uv_transform_alpha = float4(1.0f, 1.0f, 0.0f, 0.0f);
+  r_md.uv_rot_base_nrm = float4(1.0f, 0.0f, 1.0f, 0.0f);
+  r_md.uv_rot_alpha = float4(1.0f, 0.0f, -1.0f, 0.0f);
+  r_md.normal_params = float4(float(nrm_slot), 1.0f, 0.0f, 0.0f);
+  int aflags = 3 | (disable_decals ? 8 : 0) | (opaque_shadow ? 16 : 0);
+  if (entry.has_alpha) {
+    r_md.alpha_params = float4(float(alb_slot), 0.5f, 1.0f, float(aflags));
+  }
+  else {
+    r_md.alpha_params = float4(-1.0f, 0.5f, 1.0f, float(aflags));
+  }
+  if (entry.is_proc_3d) {
+    r_md.uv_transform = float4(0.5f, 0.5f, 0.0f, 0.0f);
+    r_md.triplanar_params0 = float4(1.0f, 4.0f, 0.5f, 0.0f);
+    r_md.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    r_md.triplanar_params2 = float4(0.0f, 0.0f, 1.0f, -1.0f);
+    r_md.color_ops = uint4(0u, 0u, 0u, RT_MAT_FLAG_BAKED_PACKED_NRM_RM);
+  }
+  else {
+    r_md.triplanar_params0 = float4(0.0f);
+    r_md.triplanar_params1 = float4(0.0f, 0.0f, 0.0f, 1.0f);
+    r_md.triplanar_params2 = float4(1.0f, 0.0f, 1.0f, -1.0f);
+    r_md.color_ops = uint4(
+        0u, 0u, 0u, RT_MAT_FLAG_BAKED_PACKED_NRM_RM | RT_MAT_FLAG_BAKED_USE_RAW_UV);
+  }
+}
+
 RTSceneManager::CachedFrameMaterial &RTSceneManager::get_cached_material_value(
     const blender::Material *bl_mat)
 {
@@ -1938,12 +2949,62 @@ RTSceneManager::CachedFrameMaterial &RTSceneManager::get_cached_material_value(
   CachedFrameMaterial cm{};
   cm.single_slot = -1;
 
+  auto append_ops_to_frame = [&](const std::vector<RTMatColorOp> &ops,
+                                 const std::vector<CachedMatTexRef> &aux_refs,
+                                 const uint8_t bc_cnt,
+                                 const uint8_t r_cnt,
+                                 const uint8_t m_cnt,
+                                 RTMaterialData &md) {
+    md.color_ops.x = 0u;
+    md.color_ops.y = 0u;
+    md.color_ops.z = 0u;
+    if (ops.empty()) {
+      return;
+    }
+    const uint32_t frame_base = uint32_t(mat_ops_buf_.size());
+    for (size_t i = 0; i < ops.size(); i++) {
+      RTMatColorOp op = ops[i];
+      if ((op.header.z & 4) != 0 && i < aux_refs.size() && aux_refs[i].image != nullptr) {
+        op.header.w = acquire_bindless_slot(inst_, aux_refs[i].image, aux_refs[i].repeat);
+      }
+      mat_ops_buf_.append(op);
+    }
+    uint32_t cursor = frame_base;
+    if (bc_cnt > 0) {
+      md.color_ops.x = (cursor << 8u) | uint32_t(bc_cnt);
+      cursor += uint32_t(bc_cnt);
+    }
+    if (r_cnt > 0) {
+      md.color_ops.y = (cursor << 8u) | uint32_t(r_cnt);
+      cursor += uint32_t(r_cnt);
+    }
+    if (m_cnt > 0) {
+      md.color_ops.z = (cursor << 8u) | uint32_t(m_cnt);
+    }
+  };
+
   const bNodeTree *ntree = (bl_mat != nullptr) ? bl_mat->nodetree : nullptr;
+  bool any_subgroup_recalc = false;
+  if (ntree != nullptr) {
+    ntree->ensure_topology_cache();
+    for (const bNode *node : ntree->all_nodes()) {
+      if (node->is_group() && node->id != nullptr) {
+        const bNodeTree *sub = reinterpret_cast<const bNodeTree *>(node->id);
+        if (sub->id.recalc != 0 || sub->adt != nullptr) {
+          any_subgroup_recalc = true;
+          break;
+        }
+      }
+    }
+  }
   const bool can_persist = (bl_mat != nullptr) && (bl_mat->id.session_uid != 0) &&
                            (bl_mat->id.recalc == 0) && (bl_mat->adt == nullptr) &&
                            (ntree == nullptr ||
-                            (ntree->id.recalc == 0 && ntree->adt == nullptr));
-  const uint64_t mat_key = can_persist ? uint64_t(bl_mat->id.session_uid) : 0ULL;
+                            (ntree->id.recalc == 0 && ntree->adt == nullptr &&
+                             !any_subgroup_recalc));
+  const uint64_t mat_key = (bl_mat != nullptr && bl_mat->id.session_uid != 0) ?
+                               uint64_t(bl_mat->id.session_uid) :
+                               uint64_t(uintptr_t(bl_mat));
   uint32_t node_cnt = 0;
   uint32_t link_cnt = 0;
   uint32_t chg_flag = 0;
@@ -1954,12 +3015,14 @@ RTSceneManager::CachedFrameMaterial &RTSceneManager::get_cached_material_value(
     chg_flag = ntree->runtime->changed_flag;
   }
 
+  bool got_cpu_data = false;
   if (can_persist) {
     auto pit = persistent_mat_cache_.find(mat_key);
     if (pit != persistent_mat_cache_.end()) {
       PersistentMaterialEntry &pm = pit->second;
       if (pm.node_count == node_cnt && pm.link_count == link_cnt &&
           pm.ntree_changed_flag == chg_flag && pm.mat_decal_flag == uint32_t(bl_mat->decal_flag) &&
+          pm.mat_blend_flag == uint32_t(bl_mat->blend_flag) &&
           pm.base_rgb[0] == bl_mat->r && pm.base_rgb[1] == bl_mat->g &&
           pm.base_rgb[2] == bl_mat->b && pm.roughness == bl_mat->roughness &&
           pm.metallic == bl_mat->metallic)
@@ -1981,30 +3044,112 @@ RTSceneManager::CachedFrameMaterial &RTSceneManager::get_cached_material_value(
         cm.data.uv_rot_alpha.z = (em_str_slot >= 0) ? float(em_str_slot) : -1.0f;
         const int tri_h_slot = rebind(pm.tex_tri_height);
         cm.data.triplanar_params2.w = (tri_h_slot >= 0) ? float(tri_h_slot) : -1.0f;
-        auto inserted = frame_mat_cache_.emplace(bl_mat, cm);
-        return inserted.first->second;
+        append_ops_to_frame(pm.color_ops,
+                            pm.color_op_aux_refs,
+                            pm.base_op_count,
+                            pm.rough_op_count,
+                            pm.metal_op_count,
+                            cm.data);
+        got_cpu_data = true;
       }
     }
   }
 
-  if (can_persist) {
-    PersistentMaterialEntry pm{};
-    pm.node_count = node_cnt;
-    pm.link_count = link_cnt;
-    pm.ntree_changed_flag = chg_flag;
-    pm.mat_decal_flag = uint32_t(bl_mat->decal_flag);
-    pm.base_rgb[0] = bl_mat->r;
-    pm.base_rgb[1] = bl_mat->g;
-    pm.base_rgb[2] = bl_mat->b;
-    pm.roughness = bl_mat->roughness;
-    pm.metallic = bl_mat->metallic;
-    pm.last_seen_epoch = sync_epoch_;
-    cm.data = extract_material_data(bl_mat, cm.em_img, cm.em_str_img, &pm);
-    persistent_mat_cache_[mat_key] = pm;
+  if (!got_cpu_data) {
+    std::vector<RTMatColorOp> local_ops;
+    std::vector<CachedMatTexRef> local_aux;
+    if (can_persist) {
+      PersistentMaterialEntry pm{};
+      pm.node_count = node_cnt;
+      pm.link_count = link_cnt;
+      pm.ntree_changed_flag = chg_flag;
+      pm.mat_decal_flag = uint32_t(bl_mat->decal_flag);
+      pm.mat_blend_flag = uint32_t(bl_mat->blend_flag);
+      pm.base_rgb[0] = bl_mat->r;
+      pm.base_rgb[1] = bl_mat->g;
+      pm.base_rgb[2] = bl_mat->b;
+      pm.roughness = bl_mat->roughness;
+      pm.metallic = bl_mat->metallic;
+      pm.last_seen_epoch = sync_epoch_;
+      cm.data = extract_material_data(bl_mat, cm.em_img, cm.em_str_img, &pm, &local_ops, &local_aux);
+      pm.color_ops = local_ops;
+      pm.color_op_aux_refs = local_aux;
+      append_ops_to_frame(
+          local_ops, local_aux, pm.base_op_count, pm.rough_op_count, pm.metal_op_count, cm.data);
+      persistent_mat_cache_[mat_key] = std::move(pm);
+    }
+    else {
+      if (bl_mat != nullptr && bl_mat->id.session_uid != 0) {
+        persistent_mat_cache_.erase(uint64_t(bl_mat->id.session_uid));
+      }
+      PersistentMaterialEntry dummy_counts{};
+      cm.data = extract_material_data(
+          bl_mat, cm.em_img, cm.em_str_img, &dummy_counts, &local_ops, &local_aux);
+      append_ops_to_frame(local_ops,
+                          local_aux,
+                          dummy_counts.base_op_count,
+                          dummy_counts.rough_op_count,
+                          dummy_counts.metal_op_count,
+                          cm.data);
+    }
   }
-  else {
-    cm.data = extract_material_data(bl_mat, cm.em_img, cm.em_str_img, nullptr);
+
+  /* Tier 1: GPU-bake arbitrary UV/procedural Shader Editor node trees (MAT_PIPE_RT_BAKE) so
+   * Mix Color, ColorRamp, RGB Curves, Mix/Add Shader, Bump, Procedurals, and Node Groups match
+   * EEVEE 1:1 inside RT reflections and GI. */
+  if (bl_mat != nullptr && bl_mat->nodetree != nullptr) {
+    const RTBakeClassifyInfo binfo = classify_material_for_rt_bake(bl_mat, cm.data);
+    if (binfo.should_bake) {
+      const bool disable_decals = (bl_mat->decal_flag & MA_DECAL_DISABLE_RECEIVE) != 0;
+      const bool opaque_shadow = (bl_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) == 0;
+      const uint64_t bhash = hash_material_nodetree_deep(bl_mat);
+      auto bit = baked_mat_cache_.find(mat_key);
+      if (bit != baked_mat_cache_.end() && bit->second.baked_valid && bit->second.hash == bhash &&
+          bit->second.res == binfo.res && bit->second.is_proc_3d == binfo.is_proc_3d)
+      {
+        bit->second.last_seen_epoch = sync_epoch_;
+        apply_baked_entry_to_mat(bit->second, disable_decals, opaque_shadow, cm.data);
+      }
+      else {
+        /* If an older bake exists, use it temporarily until re-bake completes this frame;
+         * otherwise keep CPU-extracted fallback until async shader compilation finishes. */
+        if (bit != baked_mat_cache_.end() && bit->second.baked_valid) {
+          bit->second.last_seen_epoch = sync_epoch_;
+          apply_baked_entry_to_mat(bit->second, disable_decals, opaque_shadow, cm.data);
+        }
+        bool already_queued = false;
+        for (const PendingMatBake &pb : pending_mat_bakes_) {
+          if (pb.mat_key == mat_key) {
+            already_queued = true;
+            break;
+          }
+        }
+        if (!already_queued) {
+          GPUMaterial *bake_gpumat = inst_.shaders.material_shader_get(
+              const_cast<blender::Material *>(bl_mat),
+              bl_mat->nodetree,
+              MAT_PIPE_RT_BAKE,
+              MAT_GEOM_WORLD,
+              !inst_.is_image_render,
+              nullptr);
+          if (bake_gpumat != nullptr) {
+            PendingMatBake task{};
+            task.mat_key = mat_key;
+            task.hash = bhash;
+            task.gpumat = bake_gpumat;
+            task.proc_scale = binfo.proc_scale;
+            task.res = binfo.res;
+            task.is_proc_3d = binfo.is_proc_3d;
+            task.disable_decals = disable_decals;
+            task.opaque_shadow = opaque_shadow;
+            pending_mat_bakes_.push_back(task);
+          }
+        }
+        cm.pending_bake_key = mat_key;
+      }
+    }
   }
+
   auto inserted = frame_mat_cache_.emplace(bl_mat, cm);
   return inserted.first->second;
 }
@@ -2017,6 +3162,13 @@ uint32_t RTSceneManager::get_or_add_material(const blender::Material *bl_mat, RT
     materials_buf_.append(cm.data);
     frame_mat_em_images_.push_back(cm.em_img);
     frame_mat_em_str_images_.push_back(cm.em_str_img);
+    if (cm.pending_bake_key != 0 && bl_mat != nullptr) {
+      pending_bake_slot_patches_.push_back(
+          {cm.pending_bake_key,
+           uint32_t(cm.single_slot),
+           (bl_mat->decal_flag & MA_DECAL_DISABLE_RECEIVE) != 0,
+           (bl_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) == 0});
+    }
   }
   r_mat = cm.data;
   return uint32_t(cm.single_slot);
@@ -2078,15 +3230,73 @@ uint32_t RTSceneManager::append_mesh_triangles(const Object *ob,
                                   orig_mesh->vert_positions().data()) &&
                                  (mesh.verts_num == orig_mesh->verts_num) &&
                                  (mesh.faces_num == orig_mesh->faces_num);
-  /* Share triangle slices across non-deformed objects referencing the same Mesh datablock;
-   * keep per-object slices (bit 63 set) for deformed/edited meshes. */
-  const uint64_t cache_key = can_share_by_mesh ?
-                                 ((uint64_t(uint32_t(orig_mesh->id.session_uid)) << 16) ^
-                                  uint64_t(uint32_t(mat_num & 0xFFFF))) :
-                                 ((ob != nullptr && ob->id.session_uid != 0) ?
-                                      (uint64_t(1ULL << 63) |
-                                       uint64_t(uint32_t(ob->id.session_uid))) :
-                                      uint64_t(uintptr_t(&mesh)));
+  /* Share triangle slices across non-deformed objects referencing the same Mesh datablock,
+   * and also share identical evaluated Subsurf meshes across linked duplicates (Alt+D).
+   * For per-object deformed/edited meshes, key strictly on ob->id.session_uid so reallocating
+   * an evaluated Mesh* never orphans slices; only mix &mesh when one GN object emits multiple
+   * anonymous meshes within the same sync_epoch_. */
+  uint64_t fp = 0ULL;
+  bool fp_computed = false;
+  auto get_fp = [&]() -> uint64_t {
+    if (!fp_computed) {
+      fp = compute_mesh_fingerprint(mesh, uv_name);
+      fp_computed = true;
+    }
+    return fp;
+  };
+
+  uint64_t cache_key = 0ULL;
+  bool shared_subdiv_hit = false;
+  if (can_share_by_mesh) {
+    cache_key = (uint64_t(uint32_t(orig_mesh->id.session_uid)) << 16) ^
+                uint64_t(uint32_t(mat_num & 0xFFFF));
+  }
+  else {
+    /* Try sharing identical subdivided evaluated meshes (e.g., Alt+D Subsurf cubes) by
+     * (orig_mesh->session_uid, verts_num, faces_num, mat_num) verified via full fingerprint. */
+    if (!use_hide && orig_mesh != nullptr && orig_mesh->id.session_uid != 0 &&
+        mesh.verts_num > orig_mesh->verts_num)
+    {
+      const uint64_t sd_key = (uint64_t(1ULL << 62)) |
+                              ((uint64_t(uint32_t(orig_mesh->id.session_uid)) << 24) ^
+                               (uint64_t(uint32_t(mesh.verts_num)) << 8) ^
+                               uint64_t(uint32_t(mat_num & 0xFF)));
+      auto sd_it = mesh_tri_cache_.find(sd_key);
+      if (sd_it == mesh_tri_cache_.end()) {
+        cache_key = sd_key;
+        shared_subdiv_hit = true;
+      }
+      else if (sd_it->second.verts_num == mesh.verts_num &&
+               sd_it->second.faces_num == mesh.faces_num &&
+               sd_it->second.mat_num == mat_num &&
+               sd_it->second.corner_tris_num == uint32_t(corner_tris.size()) &&
+               sd_it->second.fingerprint == get_fp())
+      {
+        cache_key = sd_key;
+        shared_subdiv_hit = true;
+      }
+    }
+    if (!shared_subdiv_hit) {
+      if (ob != nullptr && ob->id.session_uid != 0) {
+        const uint64_t base_key = uint64_t(1ULL << 63) |
+                                  ((uint64_t(uint32_t(ob->id.session_uid)) << 16) ^
+                                   uint64_t(uint32_t(mat_num & 0xFFFF)));
+        auto base_it = mesh_tri_cache_.find(base_key);
+        if (base_it != mesh_tri_cache_.end() && base_it->second.last_seen_epoch == sync_epoch_) {
+          /* Same object emitted multiple distinct anonymous GN meshes in this frame. */
+          cache_key = uint64_t(1ULL << 63) |
+                      ((uint64_t(uint32_t(ob->id.session_uid)) << 31) ^
+                       (uint64_t(uintptr_t(&mesh)) & 0x7FFFFFFFULL));
+        }
+        else {
+          cache_key = base_key;
+        }
+      }
+      else {
+        cache_key = uint64_t(uintptr_t(&mesh));
+      }
+    }
+  }
   r_cache_key = cache_key;
   auto it = mesh_tri_cache_.find(cache_key);
   if (!geom_recalc && !use_hide && it != mesh_tri_cache_.end() &&
@@ -2095,8 +3305,9 @@ uint32_t RTSceneManager::append_mesh_triangles(const Object *ob,
       it->second.corner_tris_num == uint32_t(corner_tris.size()) &&
       it->second.uv_name_hash == uv_hash)
   {
-    const bool fast_hit = (can_share_by_mesh && it->second.last_seen_epoch == sync_epoch_) ||
-                          (!can_share_by_mesh && cur_geom_update != 0ULL &&
+    const bool fast_hit = ((can_share_by_mesh || shared_subdiv_hit) &&
+                           it->second.last_seen_epoch == sync_epoch_) ||
+                          (!can_share_by_mesh && !shared_subdiv_hit && cur_geom_update != 0ULL &&
                            it->second.last_geom_update == cur_geom_update);
     if (fast_hit) {
       it->second.last_seen_epoch = sync_epoch_;
@@ -2104,7 +3315,7 @@ uint32_t RTSceneManager::append_mesh_triangles(const Object *ob,
       return it->second.tri_offset;
     }
   }
-  const uint64_t fp = compute_mesh_fingerprint(mesh, uv_name);
+  fp = get_fp();
   if (!geom_recalc && !use_hide && it != mesh_tri_cache_.end() &&
       it->second.verts_num == mesh.verts_num && it->second.faces_num == mesh.faces_num &&
       it->second.mat_num == mat_num &&
@@ -2151,7 +3362,8 @@ uint32_t RTSceneManager::append_mesh_triangles(const Object *ob,
   bool reuse_in_place = false;
   uint32_t tri_offset = 0u;
   uint32_t tri_capacity = needed_tris;
-  if (it != mesh_tri_cache_.end() && needed_tris > 0u && needed_tris <= it->second.tri_capacity &&
+  if (it != mesh_tri_cache_.end() && it->second.last_seen_epoch != sync_epoch_ &&
+      needed_tris > 0u && needed_tris <= it->second.tri_capacity &&
       (it->second.tri_offset + it->second.tri_capacity) <= uint32_t(triangles_buf_.size()))
   {
     reuse_in_place = true;
@@ -2313,7 +3525,9 @@ uint32_t RTSceneManager::append_mesh_triangles(const Object *ob,
   return tri_offset;
 }
 
-void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat_array)
+void RTSceneManager::sync_mesh(const ObjectRef &ob_ref,
+                               const MaterialArray &mat_array,
+                               const draw::ResourceHandleRange res_handle)
 {
   UNUSED_VARS(mat_array);
   if (!enabled_ || !tlas_) {
@@ -2325,7 +3539,10 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
     return;
   }
 
-  const Mesh &mesh = DRW_object_get_data_for_drawing<Mesh>(*ob);
+  const Mesh &raw_mesh = DRW_object_get_data_for_drawing<Mesh>(*ob);
+  const Mesh &mesh = (raw_mesh.runtime->wrapper_type == ME_WRAPPER_TYPE_SUBD) ?
+                         *BKE_mesh_wrapper_ensure_subdivision(&raw_mesh) :
+                         raw_mesh;
   /* CRITICAL: Guard against empty meshes to prevent vertex_len - 1 UINT32_MAX underflow in
    * VKBottomLevelAS::add_geometry(). */
   if (mesh.faces_num <= 0 || mesh.verts_num <= 0) {
@@ -2335,6 +3552,44 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
   gpu::BottomLevelAS *blas = DRW_cache_object_surface_blas_get(ob);
   if (blas == nullptr) {
     return;
+  }
+
+  bool ob_has_shader_disp = false;
+  std::vector<GPUMaterial *> disp_slot_gpumats;
+  uint64_t disp_mats_hash = 1469598103934665603ULL;
+  if (rtr_shader_displacement_ && res_handle.is_valid()) {
+    const int n_disp_mats = math::max(BKE_object_material_used_with_fallback_eval(*ob), 1);
+    for (int m = 0; m < n_disp_mats; m++) {
+      blender::Material *bl_mat = BKE_object_material_get_eval(ob, m + 1);
+      if (material_has_vertex_displacement(bl_mat)) {
+        ob_has_shader_disp = true;
+        break;
+      }
+    }
+    if (ob_has_shader_disp) {
+      DRW_cache_object_surface_blas_disp_request(ob);
+      disp_slot_gpumats.reserve(size_t(n_disp_mats));
+      for (int m = 0; m < n_disp_mats; m++) {
+        blender::Material *bl_mat = BKE_object_material_get_eval(ob, m + 1);
+        const bool slot_disp = material_has_vertex_displacement(bl_mat);
+        blender::Material *target_mat = slot_disp ? bl_mat : inst_.materials.default_surface;
+        GPUMaterial *dgm = (target_mat != nullptr && target_mat->nodetree != nullptr) ?
+                               inst_.shaders.material_shader_get(target_mat,
+                                                                 target_mat->nodetree,
+                                                                 MAT_PIPE_RT_DISP,
+                                                                 MAT_GEOM_MESH,
+                                                                 !inst_.is_image_render,
+                                                                 nullptr) :
+                               nullptr;
+        disp_slot_gpumats.push_back(dgm);
+        const uint64_t mh = slot_disp ? hash_material_nodetree_deep(bl_mat) : 0ULL;
+        disp_mats_hash = hash_bytes(disp_mats_hash, &mh, sizeof(mh));
+        if (dgm != nullptr && GPU_material_flag_get(dgm, GPU_MATFLAG_SCENE_TIME)) {
+          const float cfra = float(inst_.scene->r.cfra) + inst_.scene->r.subframe;
+          disp_mats_hash = hash_bytes(disp_mats_hash, &cfra, sizeof(cfra));
+        }
+      }
+    }
   }
 
   uint8_t mask = RT_INSTANCE_MASK_ALL;
@@ -2366,20 +3621,35 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
   uint64_t mesh_cache_key = 0;
   bool any_mat_receives_decals = true;
   bool all_slots_opaque = true;
+  bool all_slots_refractive = false;
   if (needs_hit_buffers_) {
     tri_offset = append_mesh_triangles(ob, mesh, tri_count, mesh_cache_key);
     const int n_mats = math::max(BKE_object_material_used_with_fallback_eval(*ob), 1);
     mat_count = uint32_t(n_mats);
     auto is_mat_opaque = [](const RTMaterialData &md) -> bool {
-      return (int(md.alpha_params.x) < 0) && (md.alpha_params.z >= md.alpha_params.y);
+      if (int(md.alpha_params.x) >= 0) {
+        return false;
+      }
+      const int aflags = int(md.alpha_params.w + 0.5f);
+      if ((aflags & 64) != 0) {
+        return false;
+      }
+      if ((aflags & 32) != 0) {
+        return md.alpha_params.z >= md.alpha_params.y;
+      }
+      return md.alpha_params.z >= 0.999f;
+    };
+    auto is_mat_refractive = [](const RTMaterialData &md) -> bool {
+      return (int(md.alpha_params.w + 0.5f) & 64) != 0;
     };
     auto mat_receives_decals = [](const RTMaterialData &md) -> bool {
       return (int(md.alpha_params.w + 0.5f) & 8) == 0;
     };
     if (n_mats == 1) {
-      blender::Material *bl_mat = BKE_object_material_get(ob, 1);
+      blender::Material *bl_mat = BKE_object_material_get_eval(ob, 1);
       mat_offset = get_or_add_material(bl_mat, first_mat);
       all_slots_opaque = is_mat_opaque(first_mat);
+      all_slots_refractive = is_mat_refractive(first_mat);
       any_mat_receives_decals = mat_receives_decals(first_mat);
     }
     else {
@@ -2387,8 +3657,9 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
        * while deduplicating the expensive shader node-tree extraction via frame_mat_cache_. */
       mat_offset = uint32_t(materials_buf_.size());
       any_mat_receives_decals = false;
+      all_slots_refractive = true;
       for (int m = 0; m < n_mats; m++) {
-        blender::Material *bl_mat = BKE_object_material_get(ob, m + 1);
+        blender::Material *bl_mat = BKE_object_material_get_eval(ob, m + 1);
         CachedFrameMaterial &cm = get_cached_material_value(bl_mat);
         if (cm.single_slot < 0) {
           cm.single_slot = int64_t(materials_buf_.size());
@@ -2400,20 +3671,32 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
         if (!is_mat_opaque(md)) {
           all_slots_opaque = false;
         }
+        if (!is_mat_refractive(md)) {
+          all_slots_refractive = false;
+        }
         if (mat_receives_decals(md)) {
           any_mat_receives_decals = true;
         }
+        const uint32_t cur_slot = uint32_t(materials_buf_.size());
         materials_buf_.append(md);
         frame_mat_em_images_.push_back(cm.em_img);
         frame_mat_em_str_images_.push_back(cm.em_str_img);
+        if (cm.pending_bake_key != 0 && bl_mat != nullptr) {
+          pending_bake_slot_patches_.push_back(
+              {cm.pending_bake_key,
+               cur_slot,
+               (bl_mat->decal_flag & MA_DECAL_DISABLE_RECEIVE) != 0,
+               (bl_mat->blend_flag & MA_BL_TRANSPARENT_SHADOW) == 0});
+        }
       }
     }
     const float first_em_max = math::max(
         first_mat.emission_metallic.x,
         math::max(first_mat.emission_metallic.y, first_mat.emission_metallic.z));
-    if (!all_slots_opaque && first_em_max > 1e-3f && mesh.faces_num <= 16) {
-      /* Alpha-cutout emissive VFX billboards (fire/smoke/sparks) emit light rather than casting
-       * giant flat billboard RTAO shadows across nearby geometry. */
+    if ((!all_slots_opaque && first_em_max > 1e-3f && mesh.faces_num <= 16) || all_slots_refractive)
+    {
+      /* Emissive VFX billboards and pure refractive glass / eye corneas should not cast solid
+       * black RTAO shadows onto irises or interior window frames. */
       mask &= uint8_t(~RT_INSTANCE_MASK_AO);
     }
   }
@@ -2458,7 +3741,27 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
       any_blas_dirty_ = true;
     }
     gpu::InstanceID iid{int64_t(next_tlas_instances_.size())};
-    next_tlas_instances_.push_back({blas, obmat, mask, inst_opaque});
+    next_tlas_instances_.push_back({blas, obmat, mask, inst_opaque, mat_offset, mat_count});
+    if (ob_has_shader_disp && !disp_slot_gpumats.empty()) {
+      const uint64_t disp_key = (uint64_t(uint32_t(ob->id.session_uid)) << 16) ^
+                                uint64_t(uint32_t(i));
+      uint64_t dhash = disp_mats_hash;
+      dhash = hash_bytes(dhash, &mesh.verts_num, sizeof(mesh.verts_num));
+      dhash = hash_bytes(dhash, &mesh.faces_num, sizeof(mesh.faces_num));
+      const uint64_t geom_upd = (ob->runtime != nullptr) ? ob->runtime->last_update_geometry : 0ULL;
+      dhash = hash_bytes(dhash, &geom_upd, sizeof(geom_upd));
+      dhash = hash_bytes(dhash, &obmat, sizeof(float4x4));
+      PendingDispBLAS task{};
+      task.disp_key = disp_key;
+      task.disp_hash = dhash;
+      task.ob = ob;
+      task.res_handle = res_handle.sub_handle(i);
+      task.tlas_inst_idx = uint32_t(iid.id);
+      task.tri_offset = tri_offset;
+      task.tri_count = tri_count;
+      task.slot_gpumats = disp_slot_gpumats;
+      pending_disp_blas_.push_back(std::move(task));
+    }
     if (needs_hit_buffers_ && iid.id >= 0) {
       uint64_t decal_overlap_mask = 0ULL;
       if (any_mat_receives_decals && active_decal_count_ > 0u) {
@@ -2811,14 +4114,9 @@ void RTSceneManager::sync_mesh(const ObjectRef &ob_ref, const MaterialArray &mat
   }
 }
 
-void RTSceneManager::end_sync()
+void RTSceneManager::finalize_tlas_build()
 {
-  if (!enabled_ || !tlas_) {
-    return;
-  }
-
-  /* Must be called strictly inside end_sync(), after DRWContext::sync finishes BLAS extraction.
-   * Diff against previous frame's instance sequence to skip redundant TLAS rebuilds/refits. */
+  /* Diff against previous frame's instance sequence to skip redundant TLAS rebuilds/refits. */
   bool can_update_tlas = tlas_->has_instances() &&
                          (prev_tlas_instances_.size() == next_tlas_instances_.size());
   if (can_update_tlas) {
@@ -2853,12 +4151,27 @@ void RTSceneManager::end_sync()
     for (const PendingTLASInstance &ni : next_tlas_instances_) {
       tlas_->add_instance(*ni.blas, ni.obmat, ni.mask, ni.force_opaque);
     }
-    if (!next_tlas_instances_.empty()) {
-      tlas_->build();
-    }
+    /* Always build the TLAS (even with 0 instances) so vk_acceleration_structure_ is never
+     * left as VK_NULL_HANDLE when all scene meshes are hidden, deleted, or in Sculpt Mode. */
+    tlas_->build();
   }
   prev_tlas_instances_ = std::move(next_tlas_instances_);
   next_tlas_instances_.clear();
+}
+
+void RTSceneManager::end_sync()
+{
+  if (!enabled_ || !tlas_) {
+    return;
+  }
+
+  /* Defer TLAS build to prepare_gpu_frame() when GPU shader-displaced BLASes or GPU Shader Editor
+   * material bakes are queued (requires draw::Manager::end_sync() to have uploaded Model/Infos). */
+  tlas_deferred_ = !pending_disp_blas_.empty() || !pending_mat_bakes_.empty();
+  gpu_work_pending_ = tlas_deferred_;
+  if (!tlas_deferred_) {
+    finalize_tlas_build();
+  }
 
   int flags = 0;
   if (cull_backfaces_) {
@@ -2889,6 +4202,7 @@ void RTSceneManager::end_sync()
         triangles_buf_.push_update();
         uploaded_tri_ssbo_ = cur_ssbo;
         triangles_full_upload_ = false;
+        ++tri_ssbo_generation_;
       }
       else {
         /* Coalesce dirty slices and upload only modified triangle ranges (e.g. posed character
@@ -2912,6 +4226,7 @@ void RTSceneManager::end_sync()
         }
         if (total_dirty * 2u >= uint32_t(triangles_buf_.size())) {
           triangles_buf_.push_update();
+          ++tri_ssbo_generation_;
         }
         else {
           const void *base_ptr = triangles_buf_.data();
@@ -2920,12 +4235,19 @@ void RTSceneManager::end_sync()
             const size_t byte_sz = size_t(r.y - r.x) * sizeof(RTTriangleData);
             GPU_storagebuf_update_sub(cur_ssbo, byte_off, byte_sz, base_ptr);
           }
+          ++tri_ssbo_generation_;
         }
       }
       dirty_tri_ranges_.clear();
       triangles_dirty_ = false;
     }
     materials_buf_.push_update();
+    if (mat_ops_buf_.size() == 0) {
+      RTMatColorOp dummy_op{};
+      dummy_op.header = int4(0, 0, 0, -1);
+      mat_ops_buf_.append(dummy_op);
+    }
+    mat_ops_buf_.push_update();
     decals_buf_.push_update();
 
     emissive_tri_count_ = uint32_t(emissive_tris_buf_.size());
@@ -2947,8 +4269,8 @@ void RTSceneManager::end_sync()
     }
     emissive_tris_buf_.push_update();
 
-    /* Compute fast hashes of emissive geometry and instance transforms for RTDI temporal /
-     * ReSTIR reservoir invalidation when lights or objects move. */
+    /* Compute fast hashes of emissive geometry and instance transforms for RTDI/RT temporal
+     * invalidation when lights, objects, displacement, or materials change. */
     {
       uint64_t eh = 1469598103934665603ULL;
       eh = hash_bytes(eh, &emissive_tri_count_, sizeof(emissive_tri_count_));
@@ -2966,6 +4288,7 @@ void RTSceneManager::end_sync()
       const uint32_t inst_n = uint32_t(instances_buf_.size());
       uint64_t gh = 1469598103934665603ULL;
       gh = hash_bytes(gh, &inst_n, sizeof(inst_n));
+      gh = hash_bytes(gh, &rtr_shader_displacement_, sizeof(rtr_shader_displacement_));
       if (inst_n > 0u) {
         const uint32_t step = math::max(inst_n / 64u, 1u);
         for (uint32_t i = 0; i < inst_n; i += step) {
@@ -2973,9 +4296,267 @@ void RTSceneManager::end_sync()
         }
         gh = hash_bytes(gh, &instances_buf_[inst_n - 1u].object_to_world, sizeof(float4x4));
       }
+      const uint32_t mat_n = uint32_t(materials_buf_.size());
+      gh = hash_bytes(gh, &mat_n, sizeof(mat_n));
+      for (uint32_t i = 0; i < mat_n; i++) {
+        gh = hash_bytes(gh, &materials_buf_[i].alpha_params, sizeof(float4));
+        gh = hash_bytes(gh, &materials_buf_[i].albedo_roughness, sizeof(float4));
+      }
+      for (const PendingDispBLAS &pd : pending_disp_blas_) {
+        gh = hash_bytes(gh, &pd.disp_hash, sizeof(pd.disp_hash));
+      }
+      for (const PendingMatBake &pb : pending_mat_bakes_) {
+        gh = hash_bytes(gh, &pb.hash, sizeof(pb.hash));
+      }
       scene_geom_hash_ = gh;
     }
   }
+}
+
+void RTSceneManager::prepare_gpu_frame(draw::View &render_view)
+{
+  if (!enabled_ || !tlas_ || !gpu_work_pending_) {
+    return;
+  }
+  gpu_work_pending_ = false;
+
+  GPU_debug_group_begin("RTScene.PrepareGPU");
+
+  /* 1. Phase 3: GPU shader-displaced BLAS evaluation + in-place RTTriangleData normal update. */
+  if (!pending_disp_blas_.empty()) {
+    disp_dummy_tx_.ensure_2d(gpu::TextureFormat::UNORM_8_8_8_8,
+                             int2(1, 1),
+                             GPU_TEXTURE_USAGE_ATTACHMENT | GPU_TEXTURE_USAGE_SHADER_READ);
+    disp_dummy_fb_.ensure(GPU_ATTACHMENT_NONE, GPU_ATTACHMENT_TEXTURE(disp_dummy_tx_));
+
+    gpu::Shader *normals_sh = inst_.shaders.static_shader_get(RT_DISP_NORMALS);
+
+    static GPUVertFormat disp_pos_fmt = []() {
+      GPUVertFormat fmt{};
+      GPU_vertformat_attr_add(&fmt, "pos", gpu::VertAttrType::SFLOAT_32_32_32);
+      return fmt;
+    }();
+
+    for (const PendingDispBLAS &task : pending_disp_blas_) {
+      if (task.tlas_inst_idx >= next_tlas_instances_.size()) {
+        continue;
+      }
+      DisplacedBLASCacheEntry &entry = disp_blas_cache_[task.disp_key];
+      entry.last_seen_epoch = sync_epoch_;
+
+      gpu::IndexBuf *ibo = nullptr;
+      gpu::VertBuf *pos_vbo = nullptr;
+      Span<gpu::Batch *> per_mat_batches;
+      if (!DRW_cache_object_surface_blas_disp_data_get(task.ob, ibo, pos_vbo, per_mat_batches) ||
+          ibo == nullptr || pos_vbo == nullptr || pos_vbo->vertex_len == 0 ||
+          per_mat_batches.is_empty())
+      {
+        continue;
+      }
+
+      const bool up_to_date = entry.valid && (entry.hash == task.disp_hash) &&
+                              (entry.vert_count == pos_vbo->vertex_len) &&
+                              (entry.blas != nullptr) && (entry.disp_pos_vbo != nullptr);
+      bool ran_disp_capture = false;
+      if (!up_to_date) {
+        bool all_ready = true;
+        for (GPUMaterial *gm : task.slot_gpumats) {
+          if (gm == nullptr || GPU_material_status(gm) != GPU_MAT_SUCCESS) {
+            all_ready = false;
+            break;
+          }
+        }
+        if (!all_ready) {
+          /* Keep undisplaced BLAS while async shader compiles in viewport. */
+          continue;
+        }
+        if (!entry.disp_pos_vbo || entry.vert_count != pos_vbo->vertex_len) {
+          entry.disp_pos_vbo = gpu::VertBufPtr(
+              GPU_vertbuf_create_with_format_ex(disp_pos_fmt, GPU_USAGE_DEVICE_ONLY));
+          entry.disp_pos_vbo->allocate(pos_vbo->vertex_len);
+          entry.vert_count = pos_vbo->vertex_len;
+          entry.blas.reset();
+        }
+        if (!entry.blas) {
+          entry.blas = gpu::BottomLevelASPtr(GPU_ray_tracing_blas_alloc("RTDispBLAS"));
+        }
+
+        disp_ps_.init();
+        disp_ps_.framebuffer_set(&disp_dummy_fb_);
+        disp_ps_.bind_resources(inst_.uniform_data);
+        disp_ps_.bind_ssbo(RT_DISP_OUT_BUF_SLOT, entry.disp_pos_vbo.get());
+        for (int64_t m = 0; m < per_mat_batches.size(); m++) {
+          gpu::Batch *mb = per_mat_batches[m];
+          const int64_t gm_idx = math::min<int64_t>(m, int64_t(task.slot_gpumats.size()) - 1);
+          GPUMaterial *gm = task.slot_gpumats[size_t(gm_idx)];
+          if (mb == nullptr || gm == nullptr) {
+            continue;
+          }
+          PassSimple::Sub &sub = disp_ps_.sub("RTDispSlot");
+          sub.state_set(DRW_STATE_WRITE_COLOR);
+          sub.material_set(*inst_.manager, gm, false, inst_.anisotropic_filtering);
+          sub.push_constant("rt_disp_vert_count", int(pos_vbo->vertex_len));
+          sub.draw(mb, draw::ResourceHandleRange(task.res_handle));
+        }
+        disp_ps_.barrier(GPU_BARRIER_SHADER_STORAGE | GPU_BARRIER_VERTEX_ATTRIB_ARRAY);
+        inst_.manager->submit(disp_ps_, render_view);
+
+        if (!entry.blas->try_refit(*ibo, *entry.disp_pos_vbo)) {
+          entry.blas->add_geometry(*ibo, *entry.disp_pos_vbo);
+          entry.blas->build();
+        }
+        entry.hash = task.disp_hash;
+        entry.valid = true;
+        ran_disp_capture = true;
+        any_blas_dirty_ = true;
+      }
+
+      if (entry.valid && entry.blas != nullptr) {
+        next_tlas_instances_[task.tlas_inst_idx].blas = entry.blas.get();
+        if (needs_hit_buffers_ && normals_sh != nullptr && task.tri_count > 0u &&
+            (ran_disp_capture || entry.last_normals_tri_gen != tri_ssbo_generation_))
+        {
+          const uint32_t ibo_tris = ibo->index_len_get() / 3u;
+          const uint32_t dispatch_tris = math::min(task.tri_count, ibo_tris);
+          if (dispatch_tris > 0u) {
+            disp_normals_ps_.init();
+            disp_normals_ps_.shader_set(normals_sh);
+            disp_normals_ps_.bind_ssbo(0, ibo);
+            disp_normals_ps_.bind_ssbo(1, entry.disp_pos_vbo.get());
+            disp_normals_ps_.bind_ssbo(2, &triangles_buf_);
+            disp_normals_ps_.push_constant("tri_offset", int(task.tri_offset));
+            disp_normals_ps_.push_constant("tri_count", int(dispatch_tris));
+            disp_normals_ps_.push_constant("vert_count", int(pos_vbo->vertex_len));
+            disp_normals_ps_.push_constant("index_start", int(ibo->index_start_get()));
+            disp_normals_ps_.push_constant("index_base", int(ibo->index_base_get()));
+            disp_normals_ps_.push_constant("is_16bit", ibo->is_32bit() ? 0 : 1);
+            disp_normals_ps_.dispatch(int3((int(dispatch_tris) + 63) / 64, 1, 1));
+            disp_normals_ps_.barrier(GPU_BARRIER_SHADER_STORAGE);
+            inst_.manager->submit(disp_normals_ps_, render_view);
+          }
+          entry.last_normals_tri_gen = tri_ssbo_generation_;
+        }
+      }
+    }
+
+    /* Evict stale displaced BLAS entries not seen recently to avoid VRAM buildup. */
+    for (auto it = disp_blas_cache_.begin(); it != disp_blas_cache_.end();) {
+      if (it->second.last_seen_epoch + 4 < sync_epoch_) {
+        it = disp_blas_cache_.erase(it);
+      }
+      else {
+        ++it;
+      }
+    }
+    pending_disp_blas_.clear();
+  }
+
+  /* 2. Phase 4 Tier 1: GPU-bake dirty Shader Editor materials (MAT_PIPE_RT_BAKE). */
+  if (!pending_mat_bakes_.empty()) {
+    float4x4 viewmat = math::from_location<float4x4>(float3(0.0f, 0.0f, -2.0f));
+    float4x4 winmat = float4x4::identity();
+    winmat[2][2] = -0.2f;
+    winmat[3][2] = -1.0f;
+    bake_view_.sync(viewmat, winmat);
+
+    bool any_mat_patched = false;
+    for (const PendingMatBake &task : pending_mat_bakes_) {
+      if (task.gpumat == nullptr || GPU_material_status(task.gpumat) != GPU_MAT_SUCCESS) {
+        continue;
+      }
+      RTBakedMaterialEntry &entry = baked_mat_cache_[task.mat_key];
+      entry.last_seen_epoch = sync_epoch_;
+
+      const int res = math::clamp(task.res, 128, 1024);
+      const int mip_len = (res >= 1024) ? 8 : 7;
+      const eGPUTextureUsage alb_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_ATTACHMENT |
+                                         GPU_texture_mipmap_usage(
+                                             gpu::TextureFormat::SFLOAT_16_16_16_16);
+      const eGPUTextureUsage nrm_usage = GPU_TEXTURE_USAGE_SHADER_READ |
+                                         GPU_TEXTURE_USAGE_ATTACHMENT |
+                                         GPU_texture_mipmap_usage(
+                                             gpu::TextureFormat::UNORM_8_8_8_8);
+      entry.albedo_alpha_tx.ensure_2d(
+          gpu::TextureFormat::SFLOAT_16_16_16_16, int2(res, res), alb_usage, nullptr, mip_len);
+      entry.normal_rm_tx.ensure_2d(
+          gpu::TextureFormat::UNORM_8_8_8_8, int2(res, res), nrm_usage, nullptr, mip_len);
+      entry.emission_tx.ensure_2d(
+          gpu::TextureFormat::SFLOAT_16_16_16_16, int2(res, res), alb_usage, nullptr, mip_len);
+
+      bake_fb_.ensure(GPU_ATTACHMENT_NONE,
+                      GPU_ATTACHMENT_TEXTURE(entry.albedo_alpha_tx),
+                      GPU_ATTACHMENT_TEXTURE(entry.normal_rm_tx),
+                      GPU_ATTACHMENT_TEXTURE(entry.emission_tx));
+
+      bake_ps_.init();
+      bake_ps_.framebuffer_set(&bake_fb_);
+      bake_ps_.state_set(DRW_STATE_WRITE_COLOR);
+      bake_ps_.material_set(*inst_.manager, task.gpumat, false, inst_.anisotropic_filtering);
+      bake_ps_.push_constant("rt_bake_proc_scale", task.proc_scale);
+      bake_ps_.bind_texture(RBUFS_UTILITY_TEX_SLOT, inst_.pipelines.utility_tx);
+      bake_ps_.bind_resources(inst_.uniform_data);
+      bake_ps_.bind_resources(inst_.sampling);
+      bake_ps_.draw_procedural(GPU_PRIM_TRIS, 1, 3);
+      bake_ps_.barrier(GPU_BARRIER_FRAMEBUFFER | GPU_BARRIER_TEXTURE_FETCH);
+      inst_.manager->submit(bake_ps_, bake_view_);
+
+      GPU_texture_update_mipmap_chain(entry.albedo_alpha_tx);
+      GPU_texture_update_mipmap_chain(entry.normal_rm_tx);
+      GPU_texture_update_mipmap_chain(entry.emission_tx);
+
+      entry.hash = task.hash;
+      entry.res = res;
+      entry.is_proc_3d = task.is_proc_3d;
+      entry.has_emission = GPU_material_flag_get(task.gpumat, GPU_MATFLAG_EMISSION);
+      entry.has_alpha = GPU_material_flag_get(task.gpumat, GPU_MATFLAG_TRANSPARENT);
+      entry.baked_valid = true;
+
+      /* Patch all live RTMaterialData slots referencing this material for Frame-1 accuracy. */
+      for (const PendingBakeSlotPatch &sp : pending_bake_slot_patches_) {
+        if (sp.mat_key == task.mat_key && sp.mat_slot < uint32_t(materials_buf_.size())) {
+          apply_baked_entry_to_mat(
+              entry, sp.disable_decals, sp.opaque_shadow, materials_buf_[sp.mat_slot]);
+          any_mat_patched = true;
+          if (entry.has_alpha) {
+            for (PendingTLASInstance &ni : next_tlas_instances_) {
+              if (sp.mat_slot >= ni.mat_offset && sp.mat_slot < ni.mat_offset + ni.mat_count) {
+                ni.force_opaque = false;
+              }
+            }
+          }
+        }
+      }
+    }
+    if (any_mat_patched) {
+      materials_buf_.push_update();
+    }
+
+    /* LRU cap at 64 baked materials to keep VRAM bounded. */
+    if (baked_mat_cache_.size() > 64) {
+      uint64_t oldest_key = 0;
+      uint64_t oldest_epoch = UINT64_MAX;
+      for (const auto &kv : baked_mat_cache_) {
+        if (kv.second.last_seen_epoch < oldest_epoch) {
+          oldest_epoch = kv.second.last_seen_epoch;
+          oldest_key = kv.first;
+        }
+      }
+      if (oldest_epoch < sync_epoch_) {
+        baked_mat_cache_.erase(oldest_key);
+      }
+    }
+    pending_mat_bakes_.clear();
+    pending_bake_slot_patches_.clear();
+  }
+
+  /* 3. Finalize TLAS build now that displaced BLASes and baked material opacity flags are ready. */
+  if (tlas_deferred_) {
+    finalize_tlas_build();
+    tlas_deferred_ = false;
+  }
+
+  GPU_debug_group_end();
 }
 
 void RTSceneManager::begin_render_frame(int2 extent)
@@ -3015,6 +4596,31 @@ void RTSceneManager::end_render_frame()
     depth_history_valid_ = true;
     depth_written_this_frame_ = false;
   }
+}
+
+void RTSceneManager::free_render_buffers()
+{
+  linear_depth_tx_[0].free();
+  linear_depth_tx_[1].free();
+  depth_extent_ = int2(0);
+  depth_history_valid_ = false;
+  depth_written_this_frame_ = false;
+}
+
+void RTSceneManager::swap_anim_history(AnimHistory &h)
+{
+  auto swap_tex = [](draw::Texture &a, draw::Texture &b) {
+    draw::Texture tmp;
+    tmp = std::move(a);
+    a = std::move(b);
+    b = std::move(tmp);
+  };
+  swap_tex(linear_depth_tx_[0], h.linear_depth_tx[0]);
+  swap_tex(linear_depth_tx_[1], h.linear_depth_tx[1]);
+  std::swap(depth_hist_idx_, h.depth_hist_idx);
+  std::swap(depth_extent_, h.depth_extent);
+  std::swap(depth_history_valid_, h.depth_history_valid);
+  depth_written_this_frame_ = false;
 }
 
 }  // namespace blender::eevee

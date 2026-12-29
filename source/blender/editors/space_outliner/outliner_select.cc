@@ -1922,10 +1922,11 @@ static void do_outliner_range_select(bContext *C,
 }
 
 static bool outliner_is_co_within_restrict_columns(const SpaceOutliner *space_outliner,
+                                                   const Scene *scene,
                                                    const ARegion *region,
                                                    float view_co_x)
 {
-  return (view_co_x > region->v2d.cur.xmax - outliner_right_columns_width(space_outliner));
+  return (view_co_x > region->v2d.cur.xmax - outliner_right_columns_width(space_outliner, scene));
 }
 
 bool outliner_is_co_within_mode_column(SpaceOutliner *space_outliner, const float view_mval[2])
@@ -1972,7 +1973,7 @@ static wmOperatorStatus outliner_item_do_activate_from_cursor(bContext *C,
 
   ui::view2d_region_to_view(&region->v2d, mval[0], mval[1], &view_mval[0], &view_mval[1]);
 
-  if (outliner_is_co_within_restrict_columns(space_outliner, region, view_mval[0])) {
+  if (outliner_is_co_within_restrict_columns(space_outliner, CTX_data_scene(C), region, view_mval[0])) {
     return OPERATOR_CANCELLED;
   }
   if (outliner_is_co_within_active_mode_column(C, space_outliner, view_mval)) {

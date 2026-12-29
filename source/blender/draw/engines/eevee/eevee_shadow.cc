@@ -1373,10 +1373,11 @@ void ShadowModule::render(View &view, int2 extent)
 
       statistics_buf_.current().async_flush_to_host();
 
-      /* Flush every loop as these passes are very heavy. */
-      bool use_flush = loop_count != 0;
-
-      if (use_flush) {
+      /* Flush every loop as these passes are very heavy; also split loop 0 when TDR is enabled. */
+      if (loop_count != 0) {
+        inst_.tdr_split_point();
+      }
+      else if (inst_.tdr.enabled) {
         GPU_flush();
       }
 
@@ -1399,7 +1400,10 @@ void ShadowModule::render(View &view, int2 extent)
 
       inst_.pipelines.shadow.render(shadow_multi_view_);
 
-      if (use_flush) {
+      if (loop_count != 0) {
+        inst_.tdr_split_point();
+      }
+      else if (inst_.tdr.enabled) {
         GPU_flush();
       }
 

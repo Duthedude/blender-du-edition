@@ -61,9 +61,9 @@ static float ssao_pp_float(const IDProperty *pp, const char *name, float fallbac
   return fallback;
 }
 
-static int ssao_pp_mode(const IDProperty *pp)
+static int ssao_pp_mode_named(const IDProperty *pp, const char *prop_name)
 {
-  const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, "ssao_mode");
+  const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, prop_name);
   if (!p) {
     return SSAO_MODE_GROUND_TRUTH;
   }
@@ -84,9 +84,9 @@ static int ssao_pp_mode(const IDProperty *pp)
   return SSAO_MODE_GROUND_TRUTH;
 }
 
-static bool ssao_pp_is_raw_debug(const IDProperty *pp)
+static bool ssao_pp_is_raw_debug_named(const IDProperty *pp, const char *prop_name)
 {
-  const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, "ssao_debug");
+  const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, prop_name);
   if (!p) {
     return false;
   }
@@ -96,6 +96,25 @@ static bool ssao_pp_is_raw_debug(const IDProperty *pp)
   if (p->type == IDP_STRING) {
     const char *s = IDP_string_get(p);
     return (s != nullptr && STREQ(s, "RAW"));
+  }
+  return false;
+}
+
+static bool ssao_pp_is_pd_bent_normal(const IDProperty *pp)
+{
+  if (!ssao_pp_bool(pp, "use_pass_debug", false)) {
+    return false;
+  }
+  const IDProperty *p = IDP_GetPropertyFromGroup_null(pp, "pd_mode");
+  if (!p) {
+    return false;
+  }
+  if (p->type == IDP_INT) {
+    return IDP_int_get(p) == 12;
+  }
+  if (p->type == IDP_STRING) {
+    const char *s = IDP_string_get(p);
+    return (s != nullptr && STREQ(s, "BENT_NORMAL"));
   }
   return false;
 }
@@ -166,9 +185,11 @@ void ScreenSpaceAO::init()
     return;
   }
 
-  const bool active = ssao_pp_bool(pp, "use_ssao", false);
-  const float intensity = ssao_pp_float(pp, "ssao_intensity", 1.0f);
-  enabled_ = active && (intensity > 1e-4f);
+  const bool ssao_on = ssao_pp_bool(pp, "use_ssao", false) &&
+                       (ssao_pp_float(pp, "ssao_intensity", 1.0f) > 1e-4f);
+  const bool ssbn_on = ssao_pp_bool(pp, "use_ssbn", false);
+  const bool pd_bent = ssao_pp_is_pd_bent_normal(pp);
+  enabled_ = ssao_on || ssbn_on || pd_bent;
   if (!enabled_) {
     free_history();
   }
@@ -196,30 +217,92 @@ void ScreenSpaceAO::sync()
     return;
   }
 
-  const int mode = ssao_pp_mode(pp);
-  const bool raw_debug = ssao_pp_is_raw_debug(pp);
-  const float intensity = math::clamp(ssao_pp_float(pp, "ssao_intensity", 1.0f), 0.0f, 4.0f);
-  const float radius = math::clamp(ssao_pp_float(pp, "ssao_radius", 1.5f), 0.02f, 100.0f);
-  const float thickness = math::clamp(ssao_pp_float(pp, "ssao_thickness", 0.35f), 0.01f, 50.0f);
-  const float direct_str = math::clamp(
-      ssao_pp_float(pp, "ssao_direct_lighting_strength", 0.0f), 0.0f, 1.0f);
-  const float spec_str = math::clamp(
-      ssao_pp_float(pp, "ssao_specular_occlusion", 0.5f), 0.0f, 1.0f);
-  const int dir_count = math::clamp(ssao_pp_int(pp, "ssao_direction_count", 4), 1, 16);
-  const int step_count = math::clamp(ssao_pp_int(pp, "ssao_step_count", 6), 2, 24);
-  const bool full_res = raw_debug ? true : ssao_pp_bool(pp, "ssao_full_resolution", true);
-  const bool denoise = raw_debug ? false : ssao_pp_bool(pp, "ssao_denoise", true);
+  const bool ssao_on = ssao_pp_bool(pp, "use_ssao", false) &&
+                       (ssao_pp_float(pp, "ssao_intensity", 1.0f) > 1e-4f);
+  const bool ssbn_on = ssao_pp_bool(pp, "use_ssbn", false);
+  const char *pfx = ssao_on ? "ssao_" : "ssbn_";
+  const int mode = ssao_on ? ssao_pp_mode_named(pp, "ssao_mode") :
+                             ssao_pp_mode_named(pp, "ssbn_mode");
+  const bool raw_debug = (ssao_on && ssao_pp_is_raw_debug_named(pp, "ssao_debug")) ||
+                         (ssbn_on && ssao_pp_is_raw_debug_named(pp, "ssbn_debug"));
+  const float intensity = ssao_on ?
+                              math::clamp(ssao_pp_float(pp, "ssao_intensity", 1.0f), 0.0f, 4.0f) :
+                              0.0f;
+  const float ssbn_cone_pwr = ssbn_on ?
+                                  math::clamp(ssao_pp_float(pp, "ssbn_power", 1.0f), 0.25f, 4.0f) :
+                                  (ssao_on ? intensity : 1.0f);
+  const float cone_intensity = ssao_on ?
+                                   (ssbn_on ? math::max(intensity, ssbn_cone_pwr) : intensity) :
+                                   ssbn_cone_pwr;
+  const float radius = math::clamp(
+      ssao_pp_float(pp, ssao_on ? "ssao_radius" : "ssbn_radius", 1.5f), 0.02f, 100.0f);
+  const float thickness = math::clamp(
+      ssao_pp_float(pp, ssao_on ? "ssao_thickness" : "ssbn_thickness", 0.35f), 0.01f, 50.0f);
+  const float ssao_dir_str = ssao_on ?
+                                 math::clamp(ssao_pp_float(pp, "ssao_direct_lighting_strength", 0.0f),
+                                             0.0f,
+                                             1.0f) :
+                                 0.0f;
+  const float ssbn_dir_str = ssbn_on ?
+                                 math::clamp(ssao_pp_float(pp, "ssbn_direct_micro_shadows", 0.25f),
+                                             0.0f,
+                                             1.0f) :
+                                 0.0f;
+  const float direct_str = math::max(ssao_dir_str, ssbn_dir_str);
+  const float ssao_spec_str = ssao_on ?
+                                  math::clamp(
+                                      ssao_pp_float(pp, "ssao_specular_occlusion", 0.5f), 0.0f, 1.0f) :
+                                  0.0f;
+  const float ssbn_spec_str = ssbn_on ?
+                                  math::clamp(
+                                      ssao_pp_float(pp, "ssbn_specular_occlusion", 0.75f), 0.0f, 1.0f) :
+                                  0.0f;
+  const float spec_str = math::max(ssao_spec_str, ssbn_spec_str);
+  int dir_count = math::clamp(
+      ssao_pp_int(pp, ssao_on ? "ssao_direction_count" : "ssbn_direction_count", 4), 1, 16);
+  int step_count = math::clamp(
+      ssao_pp_int(pp, ssao_on ? "ssao_step_count" : "ssbn_step_count", 6), 2, 24);
+  if (ssao_on && ssbn_on) {
+    dir_count = math::max(dir_count,
+                          math::clamp(ssao_pp_int(pp, "ssbn_direction_count", 4), 1, 16));
+    step_count = math::max(step_count, math::clamp(ssao_pp_int(pp, "ssbn_step_count", 6), 2, 24));
+  }
+  const bool full_res = raw_debug ?
+                            true :
+                            ssao_pp_bool(pp, ssao_on ? "ssao_full_resolution" : "ssbn_full_resolution", true);
+  const bool denoise = raw_debug ?
+                           false :
+                           ssao_pp_bool(pp, ssao_on ? "ssao_denoise" : "ssbn_denoise", true);
   const float denoiser_rad = math::clamp(
-      ssao_pp_float(pp, "ssao_denoiser_radius", 0.6f), 0.0f, 2.0f);
-  const int svgf_iters = math::clamp(ssao_pp_int(pp, "ssao_svgf_iterations", 4), 1, SVGF_MAX_ITERS);
-  const bool temporal = raw_debug ? false : ssao_pp_bool(pp, "ssao_temporal_accumulation", true);
-  const bool progressive = (!raw_debug && temporal) ? ssao_pp_bool(pp, "ssao_progressive", false) :
-                                                      false;
-  const int max_accum = math::clamp(ssao_pp_int(pp, "ssao_max_accum_samples", 64), 8, 512);
-  const float angle_bias = math::clamp(ssao_pp_float(pp, "ssao_angle_bias", 0.10f), 0.0f, 0.8f);
-  const float falloff_power = math::clamp(ssao_pp_float(pp, "ssao_power", 1.0f), 0.25f, 4.0f);
+      ssao_pp_float(pp, ssao_on ? "ssao_denoiser_radius" : "ssbn_denoiser_radius", 0.6f),
+      0.0f,
+      2.0f);
+  const int svgf_iters = math::clamp(
+      ssao_pp_int(pp, ssao_on ? "ssao_svgf_iterations" : "ssbn_svgf_iterations", 4),
+      1,
+      SVGF_MAX_ITERS);
+  const bool temporal = raw_debug ?
+                            false :
+                            ssao_pp_bool(pp,
+                                         ssao_on ? "ssao_temporal_accumulation" :
+                                                   "ssbn_temporal_accumulation",
+                                         true);
+  const bool progressive = (!raw_debug && temporal) ?
+                               ssao_pp_bool(
+                                   pp, ssao_on ? "ssao_progressive" : "ssbn_progressive", !ssao_on) :
+                               false;
+  const int max_accum = math::clamp(
+      ssao_pp_int(pp, ssao_on ? "ssao_max_accum_samples" : "ssbn_max_accum_samples", 64), 8, 512);
+  const float angle_bias = math::clamp(
+      ssao_pp_float(pp, ssao_on ? "ssao_angle_bias" : "ssbn_angle_bias", ssao_on ? 0.10f : 0.08f),
+      0.0f,
+      0.8f);
+  const float falloff_power = ssao_on ?
+                                  math::clamp(ssao_pp_float(pp, "ssao_power", 1.0f), 0.25f, 4.0f) :
+                                  1.0f;
   const float normal_bias = math::clamp(
-      ssao_pp_float(pp, "ssao_normal_bias", 0.004f), 1e-4f, 0.2f);
+      ssao_pp_float(pp, ssao_on ? "ssao_normal_bias" : "ssbn_normal_bias", 0.004f), 1e-4f, 0.2f);
+  UNUSED_VARS(pfx);
 
   /* Reset temporal / progressive history immediately whenever trace settings change. */
   uint64_t ph = 0x55a01234ull;
@@ -285,10 +368,11 @@ void ScreenSpaceAO::sync()
   trace_data_.config = int4(mode, dir_count, step_count, int(frame_counter_));
   trace_data_.extra = int4(res_scale, 0, 0, 0);
 
+  const int cone_int_fp = math::max(1, int(std::round(cone_intensity * 1000.0f)));
   data_.params0 = float4(intensity, radius, normal_bias, falloff_power);
   data_.params1 = float4(denoiser_rad, direct_str, spec_str, 0.90f);
   data_.config = int4(dir_count, int(frame_counter_), flags, res_scale);
-  data_.pass_ids = int4(ao_pass_id, 0, max_accum, 0);
+  data_.pass_ids = int4(ao_pass_id, 0, max_accum, cone_int_fp);
 
   ao_uni._pad0 = 1.0f;
   ao_uni._pad1 = direct_str;
@@ -368,6 +452,7 @@ void ScreenSpaceAO::render(View &view, int2 extent)
   if (!enabled_) {
     return;
   }
+  release_frame();
 
   const int res_scale = math::max(data_.config.w, 1);
   const int2 trace_ext = math::max(int2(1, 1), math::divide_ceil(extent, int2(res_scale)));
@@ -454,25 +539,22 @@ void ScreenSpaceAO::render(View &view, int2 extent)
   raw_ao_tx_.acquire_2d(trace_ext, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
   guide_ns_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
   atrous_tmp_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
-  bent_ping_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
-  if (num_passes > 1) {
-    bent_pong_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
-  }
+  bent_tmp_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
+  resolved_bent_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
   resolved_ao_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
 
-  const bool start_in_resolved = (svgf_iterations_ > 0 && (svgf_iterations_ % 2 == 0));
+  const bool start_in_resolved = (num_passes % 2 == 0);
   gpu::Texture *t_tmp = atrous_tmp_tx_;
   gpu::Texture *t_res = resolved_ao_tx_;
-  gpu::Texture *t_bping = bent_ping_tx_;
-  gpu::Texture *t_bpong = (num_passes > 1) ? static_cast<gpu::Texture *>(bent_pong_tx_) :
-                                             static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
+  gpu::Texture *t_btmp = bent_tmp_tx_;
+  gpu::Texture *t_bres = resolved_bent_tx_;
   atrous_init_ptr_ = start_in_resolved ? t_res : t_tmp;
-  bent_init_ptr_ = t_bping;
+  bent_init_ptr_ = start_in_resolved ? t_bres : t_btmp;
 
   gpu::Texture *cur_src = atrous_init_ptr_;
   gpu::Texture *cur_dst = start_in_resolved ? t_tmp : t_res;
-  gpu::Texture *cur_bsrc = t_bping;
-  gpu::Texture *cur_bdst = t_bpong;
+  gpu::Texture *cur_bsrc = bent_init_ptr_;
+  gpu::Texture *cur_bdst = start_in_resolved ? t_btmp : t_bres;
   for (int k = 0; k < num_passes; k++) {
     atrous_src_ptr_[k] = cur_src;
     atrous_dst_ptr_[k] = cur_dst;
@@ -491,17 +573,14 @@ void ScreenSpaceAO::render(View &view, int2 extent)
     std::swap(cur_bsrc, cur_bdst);
   }
 
-  GPU_debug_group_begin("EEVEE Screen Space AO (SVGF)");
+  GPU_debug_group_begin("EEVEE Screen Space AO & Bent Normals (SVGF)");
   inst_.manager->submit(trace_ps_, view);
   inst_.manager->submit(temporal_ps_, view);
   for (int k = 0; k < num_passes; k++) {
     inst_.manager->submit(spatial_ps_[k], view);
   }
 
-  if (bent_pong_tx_.is_valid()) {
-    bent_pong_tx_.release();
-  }
-  bent_ping_tx_.release();
+  bent_tmp_tx_.release();
   atrous_tmp_tx_.release();
   guide_ns_tx_.release();
   raw_ao_tx_.release();
@@ -513,10 +592,18 @@ void ScreenSpaceAO::render(View &view, int2 extent)
   GPU_debug_group_end();
 }
 
-void ScreenSpaceAO::release_frame()
+void ScreenSpaceAO::release_ao_frame()
 {
   if (resolved_ao_tx_.is_valid()) {
     resolved_ao_tx_.release();
+  }
+}
+
+void ScreenSpaceAO::release_frame()
+{
+  release_ao_frame();
+  if (resolved_bent_tx_.is_valid()) {
+    resolved_bent_tx_.release();
   }
 }
 

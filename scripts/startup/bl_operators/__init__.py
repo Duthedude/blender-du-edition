@@ -16,6 +16,7 @@ _modules = [
     "assets",
     "billboard_sprite",
     "bone_selection_sets",
+    "bonemerge",
     "clip",
     "connect_to_output",
     "console",
@@ -69,6 +70,7 @@ def register():
     from . import (
         billboard_sprite,
         bone_selection_sets,
+        bonemerge,
         copy_global_transform,
         decal_projector,
         motion_blur_volume,
@@ -82,6 +84,7 @@ def register():
 
     billboard_sprite.register()
     bone_selection_sets.register()
+    bonemerge.register()
     copy_global_transform.register()
     decal_projector.register()
     motion_blur_volume.register()
@@ -94,6 +97,7 @@ def unregister():
     from . import (
         billboard_sprite,
         bone_selection_sets,
+        bonemerge,
         copy_global_transform,
         decal_projector,
         motion_blur_volume,
@@ -105,6 +109,7 @@ def unregister():
     post_process_volume.unregister()
     motion_blur_volume.unregister()
     decal_projector.unregister()
+    bonemerge.unregister()
     bone_selection_sets.unregister()
     billboard_sprite.unregister()
     copy_global_transform.unregister()

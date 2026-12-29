@@ -8,6 +8,8 @@
 
 #include "vk_ray_tracing.hh"
 
+#include "BLI_math_matrix.hh"
+
 #include "vk_backend.hh"
 #include "vk_context.hh"
 #include "vk_index_buffer.hh"
@@ -85,7 +87,9 @@ InstanceID VKTopLevelAS::add_instance(const BottomLevelAS &blas_,
   }
 
   InstanceID instance_id = {max_primitive_count_};
-  const uint32_t inst_flags = force_opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u;
+  const bool neg_det = math::determinant(float3x3(mat)) < 0.0f;
+  const uint32_t inst_flags = (force_opaque ? VK_GEOMETRY_INSTANCE_FORCE_OPAQUE_BIT_KHR : 0u) |
+                              (neg_det ? VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR : 0u);
   /* The API order is row major. Transpose the matrix. */
   instances_.append({
       {{{mat.x.x, mat.y.x, mat.z.x, mat.w.x},
@@ -154,6 +158,13 @@ void VKTopLevelAS::update_instance(InstanceID instance_id, const float4x4 &mat, 
   instance.transform.matrix[2][2] = mat.z.z;
   instance.transform.matrix[2][3] = mat.w.z;
   instance.mask = mask;
+  const bool neg_det = math::determinant(float3x3(mat)) < 0.0f;
+  if (neg_det) {
+    instance.flags |= VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+  }
+  else {
+    instance.flags &= ~VK_GEOMETRY_INSTANCE_TRIANGLE_FLIP_FACING_BIT_KHR;
+  }
 
   is_dirty_ = true;
 }
@@ -181,10 +192,11 @@ void VKTopLevelAS::build()
     VkAccelerationStructureInstanceKHR &instance = instances_[blas_index];
     const VKBottomLevelAS &blas = unwrap(*blas_per_instance_[blas_index]);
     if (blas.vk_device_address() == 0) {
-      CLOG_ERROR(&LOG,
-                 "Cannot add blas to top level acceleration structure as the blas "
-                 "doesn't have a device address.");
-      return;
+      /* Per Vulkan spec, accelerationStructureReference == 0 marks an inactive instance instead
+       * of aborting the entire TLAS build (prevents VK_NULL_HANDLE crashes on empty Edit meshes). */
+      instance.accelerationStructureReference = 0;
+      instance.mask = 0;
+      continue;
     }
     instance.accelerationStructureReference = blas.vk_device_address();
     build_acceleration_structure_info_.src_acceleration_structures.add(blas.vk_buffer());

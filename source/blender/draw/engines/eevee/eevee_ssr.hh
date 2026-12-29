@@ -54,6 +54,7 @@ class ScreenSpaceReflections {
   int4 scene_mip_info_[SSR_SCENE_COLOR_MIPS] = {};
 
   Texture dummy_zero_tx_ = {"ssr_dummy_zero_tx"};
+  Texture dummy_bent_tx_ = {"ssr_dummy_bent_tx"};
   Texture dummy_u32_arr_tx_ = {"ssr_dummy_u32_arr_tx"};
   Texture dummy_res_f32_tx_ = {"ssr_dummy_res_f32_tx"};
   Texture dummy_res_f16_tx_ = {"ssr_dummy_res_f16_tx"};

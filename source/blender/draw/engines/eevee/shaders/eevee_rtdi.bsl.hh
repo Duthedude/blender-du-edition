@@ -24,6 +24,7 @@
 #include "eevee_rt_scene_shared.hh"
 #include "eevee_rtdi_shared.hh"
 #include "eevee_utility_tx.bsl.hh"
+#include "eevee_velocity_shared.hh"
 #include "eevee_visual_env_shared.hh"
 #include "gpu_shader_math_vector_safe.bsl.hh"
 #include "gpu_shader_utildefines.bsl.hh"
@@ -43,6 +44,7 @@ struct TraceResources {
   [[sampler(3)]] sampler2D prev_res0_tx;
   [[sampler(4)]] sampler2D prev_res1_tx;
   [[sampler(5)]] sampler2D cloud_shadow_tx;
+  [[sampler(6)]] sampler2D vector_tx;
   [[acceleration_structure(0)]] const accelerationStructure scene_tlas;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D raw_diff_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D raw_spec_img;
@@ -78,6 +80,7 @@ struct TemporalResources {
   [[sampler(6)]] sampler2D history_depth_tx;
   [[sampler(7)]] sampler2D hist_moments_diff_tx;
   [[sampler(8)]] sampler2D hist_moments_spec_tx;
+  [[sampler(9)]] sampler2D vector_tx;
   [[image(0, write, SFLOAT_16_16_16_16)]] image2D accum_diff_img;
   [[image(1, write, SFLOAT_16_16_16_16)]] image2D accum_spec_img;
   [[image(2, write, SFLOAT_32_32)]] image2D out_lin_depth_img;
@@ -122,6 +125,11 @@ float2 hash2_pcg(int2 px, int seed)
   uint y = x * 0x846ca68bu + 0x9e3779b9u;
   y ^= y >> 16u;
   return float2(float(x & 0x00FFFFFFu), float(y & 0x00FFFFFFu)) * (1.0f / 16777216.0f);
+}
+
+float2 r2_seq(int idx, float2 shift)
+{
+  return fract(shift + float(idx) * float2(0.7548776662f, 0.5698402910f));
 }
 
 void build_onb(float3 N, float3 &T, float3 &B)
@@ -232,44 +240,15 @@ float ggx_emissive_specular(
   return min(spec, energy_cap);
 }
 
-bool trace_shadow_ray(const accelerationStructure tlas,
-                      const rt_common::RTSceneBuffers &rt_bufs,
-                      uint ray_flags,
-                      float3 orig,
-                      float t_min,
-                      float3 dir,
-                      float t_max)
+float trace_shadow_transmittance(const accelerationStructure tlas,
+                                 const rt_common::RTSceneBuffers &rt_bufs,
+                                 uint ray_flags,
+                                 float3 orig,
+                                 float t_min,
+                                 float3 dir,
+                                 float t_max)
 {
-#ifdef GPU_EXT_RAY_QUERY
-  if (t_max <= t_min) {
-    return true;
-  }
-  rayQuery sq;
-  rayQueryInitialize(sq, tlas, ray_flags, 1u, orig, t_min, dir, t_max);
-  int alpha_skips = 0;
-  while (rayQueryProceed(sq)) {
-    if (rayQueryGetIntersectionType(sq, false) == gpu_RayQueryCandidateIntersectionTriangle) {
-      if (rt_common::rt_candidate_alpha_pass(rt_bufs,
-                                             rayQueryGetIntersectionInstanceId(sq, false),
-                                             rayQueryGetIntersectionPrimitiveIndex(sq, false),
-                                             rayQueryGetIntersectionBarycentrics(sq, false),
-                                             orig,
-                                             dir,
-                                             rayQueryGetIntersectionT(sq, false)))
-      {
-        rayQueryConfirmIntersection(sq);
-        rayQueryTerminate(sq);
-        break;
-      }
-      if (++alpha_skips >= 32) {
-        break;
-      }
-    }
-  }
-  return rayQueryGetIntersectionType(sq, true) == gpu_RayQueryCommittedIntersectionNone;
-#else
-  return true;
-#endif
+  return rt_common::rt_trace_shadow_transmittance(tlas, rt_bufs, ray_flags, orig, t_min, dir, t_max);
 }
 
 int pick_emissive_tri(const EmissiveTriBuffer &et_buf, int count, float u)
@@ -472,9 +451,11 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
   const bool do_emissive = (flags & RTDI_FLAG_EMISSIVE_LIGHTS) != 0 && (srt.rtdi.extra.y > 0) &&
                            (em_scale > 0.0f);
 
-  const float cam_dist = length(view.position() - P);
+  const float cam_dist = view.is_perspective() ? length(view.position() - P) :
+                                                 (2.0f / max(abs(view.winmat[0][0]), 1e-4f));
+  const float disp_vg_bias = max(texelFetch(srt.prepass_normal_tx, pc, 0).a, 0.0f);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
-  const float3 P_orig = P + N_geom * eff_bias;
+  const float3 P_orig = P + N_geom * (eff_bias + disp_vg_bias);
   const float t_min = eff_bias * 0.25f;
   const uint ray_flags = (cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u) |
                          gpu_RayFlagsTerminateOnFirstHit;
@@ -543,9 +524,9 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
       /* l.sun.shadow_angle is already the half-angle (see eevee_light.cc). */
       float cone_r = tan(min(max(l.sun.shadow_angle * radius_scale, 0.0f), 0.45f));
       if (cone_r <= 1e-6f) {
-        vis = (dot(N_geom, lv.L) > 1e-4f &&
-               trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, lv.L, max_dist)) ?
-                  1.0f :
+        vis = (dot(N_geom, lv.L) > 1e-4f) ?
+                  trace_shadow_transmittance(
+                      srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, lv.L, max_dist) :
                   0.0f;
       }
       else {
@@ -559,11 +540,8 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
           float3 dir = safe_normalize(lv.L + T * disk.x + B * disk.y);
           if (dot(N_geom, dir) > 1e-4f) {
             active_s += 1.0f;
-            if (trace_shadow_ray(
-                    srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, max_dist))
-            {
-              vsum += 1.0f;
-            }
+            vsum += trace_shadow_transmittance(
+                srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, max_dist);
           }
         }
         vis = (active_s > 0.0f) ? (vsum / active_s) : 0.0f;
@@ -621,9 +599,9 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
         if (dist > eff_bias * 2.0f) {
           float3 dir = to_l / dist;
           float t_max = min(dist - eff_bias, max_dist);
-          vis = (dot(N_geom, dir) > 1e-4f &&
-                 trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, t_max)) ?
-                    1.0f :
+          vis = (dot(N_geom, dir) > 1e-4f) ?
+                    trace_shadow_transmittance(
+                        srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, t_max) :
                     0.0f;
         }
         else {
@@ -656,9 +634,8 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
             if (dot(N_geom, dir) > 1e-4f) {
               active_s += 1.0f;
               float t_max = min(dist - eff_bias, max_dist);
-              if (trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, t_max)) {
-                vsum += 1.0f;
-              }
+              vsum += trace_shadow_transmittance(
+                  srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, dir, t_max);
             }
           }
         }
@@ -716,11 +693,13 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
         continue;
       }
       float t_max = emissive_shadow_tmax(cdist, eff_bias, t_min);
-      if (!trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, cL, t_max)) {
+      float em_vis = trace_shadow_transmittance(
+          srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, cL, t_max);
+      if (em_vis <= 1e-4f) {
         continue;
       }
       float pdf_area = max(tri.e2_weight.w, 1e-7f) / max(tri.v0_area.w, 1e-6f);
-      float inv_pdf = 1.0f / pdf_area;
+      float inv_pdf = em_vis / pdf_area;
       em_diff += sanitize_clamp_rgb(cd * inv_pdf, clamp_val);
       em_spec += sanitize_clamp_rgb(cs * inv_pdf, clamp_val);
     }
@@ -737,14 +716,22 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
     float sel_M = 0.0f;
 
     if (do_emissive) {
+      const bool is_static = (flags & RTDI_FLAG_STATIC_CAMERA) != 0;
+      const bool is_dyn = (flags & RTDI_FLAG_SCENE_DYNAMIC) != 0;
+      const float m_cap = is_dyn ? 5.0f : (is_static ? 14.0f : 8.0f);
+      const float w_phat_cap = clamp_val * 1.25f;
       const int em_count = srt.rtdi.extra.y;
       const int K_cand = clamp(em_samples * 8, 8, 32);
+      const float2 shift_sel = hash2_pcg(tc, 17);
+      const float2 shift_tri = hash2_pcg(tc, 53);
       float w_sum = 0.0f;
       float3 sel_L = float3(0.0f, 0.0f, 1.0f);
       float sel_dist = 0.0f;
       for (int c = 0; c < K_cand; c++) {
-        float2 u_sel = hash2_pcg(tc, frame_idx * 173 + c * 53 + 19);
-        float2 u_tri = hash2_pcg(tc, frame_idx * 197 + c * 67 + 37);
+        const int seq_i = frame_idx * K_cand + c;
+        float2 u_sel = r2_seq(seq_i, shift_sel);
+        float2 u_tri = r2_seq(seq_i, shift_tri);
+        float u_pick = hash2_pcg(tc, frame_idx * 173 + c * 53 + 19).y;
         int idx = pick_emissive_tri(et_buf, em_count, u_sel.x);
         const RTEmissiveTriData tri = et_buf.rt_emissive_tris[idx];
         float su = sqrt(clamp(u_tri.x, 0.0f, 1.0f));
@@ -774,7 +761,7 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
           float pdf_area = max(tri.e2_weight.w, 1e-7f) / max(tri.v0_area.w, 1e-6f);
           float w = phat / pdf_area;
           w_sum += w;
-          if (u_sel.y * w_sum <= w) {
+          if (u_pick * w_sum <= w) {
             sel_idx = uint(idx);
             sel_b1 = b1;
             sel_b2 = b2;
@@ -787,94 +774,128 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
       sel_M = 1.0f;
       if (sel_idx != 0xFFFFFFFFu && sel_phat > 1e-7f) {
         float t_max = emissive_shadow_tmax(sel_dist, eff_bias, t_min);
-        if (trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, sel_L, t_max)) {
+        if (trace_shadow_transmittance(
+                srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, sel_L, t_max) > 1e-4f)
+        {
           float cand_W = (w_sum / float(K_cand)) / sel_phat;
-          sel_W = (isnan(cand_W) || isinf(cand_W)) ? 0.0f : clamp(cand_W, 0.0f, 1e4f);
+          sel_W = (isnan(cand_W) || isinf(cand_W)) ? 0.0f : clamp(cand_W, 0.0f, 40.0f);
+          if (sel_phat * sel_W > w_phat_cap) {
+            sel_W = w_phat_cap / sel_phat;
+          }
         }
         else {
           sel_W = 0.0f;
         }
       }
 
-      /* Visibility-verified temporal reservoir reuse (balance MIS). */
+      /* Visibility-verified temporal reservoir reuse (motion-vector + 2x2 search + balance MIS). */
       if ((flags & RTDI_FLAG_RESTIR_VALID_HIST) != 0) {
-        int2 prev_tc = tc;
+        float2 prev_uv = uv;
         bool valid_prev = false;
-        if ((flags & RTDI_FLAG_STATIC_CAMERA) != 0) {
+        if (is_static && !is_dyn) {
           valid_prev = true;
         }
         else {
-          float4 prev_clip = srt.rtdi.history_persmat * float4(P, 1.0f);
-          if (prev_clip.w > 1e-5f) {
-            float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-            if (all(greaterThanEqual(prev_uv, float2(0.0f))) &&
-                all(lessThan(prev_uv, float2(1.0f))))
-            {
-              prev_tc = clamp_px(int2(prev_uv * float2(trace_sz)), trace_sz);
-              valid_prev = true;
+          const float4 vel = texelFetch(srt.vector_tx, pc, 0);
+          if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
+            prev_uv = uv + vel.xy * 100.0f;
+            valid_prev = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                         all(lessThan(prev_uv, float2(1.0f)));
+          }
+          if (!valid_prev) {
+            float4 prev_clip = srt.rtdi.history_persmat * float4(P, 1.0f);
+            if (prev_clip.w > 1e-5f) {
+              prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+              valid_prev = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                           all(lessThan(prev_uv, float2(1.0f)));
             }
           }
         }
         if (valid_prev) {
-          float4 pr0 = texelFetch(srt.prev_res0_tx, prev_tc, 0);
-          float4 pr1 = texelFetch(srt.prev_res1_tx, prev_tc, 0);
-          float prev_W = pr1.x;
-          float prev_M = min(pr1.y, 16.0f);
-          float prev_z = pr1.z;
-          float3 prev_N = rt_common::oct_to_dir(
-              rt_common::unpack_oct_snorm16(floatBitsToUint(pr1.w)));
-          uint p_idx = floatBitsToUint(pr0.x);
-          bool prev_W_ok = !isnan(prev_W) && !isinf(prev_W) && prev_W >= 0.0f && prev_W < 1e4f;
-          if (prev_W_ok && prev_M > 0.5f && abs(prev_z - lin_z) / max(lin_z, 0.05f) < 0.04f &&
-              dot(N_geom, prev_N) > 0.88f && p_idx < uint(em_count))
-          {
-            const RTEmissiveTriData ptri = et_buf.rt_emissive_tris[int(p_idx)];
-            float3 pd, ps, pL;
-            float pdist;
-            float phat_prev = eval_emissive_candidate(ptri,
-                                                      pr0.y,
-                                                      pr0.z,
-                                                      P_orig,
-                                                      N_geom,
-                                                      N_diff,
-                                                      N_spec,
-                                                      V,
-                                                      rough_spec,
-                                                      has_diff,
-                                                      has_spec,
-                                                      em_scale,
-                                                      max_dist,
-                                                      eff_bias,
-                                                      pd,
-                                                      ps,
-                                                      pL,
-                                                      pdist);
-            /* Always verify visibility of temporally reused sample to prevent light leaks
-             * through occluders or moving geometry. */
-            if (phat_prev > 1e-7f && prev_W > 0.0f) {
-              float t_max_p = emissive_shadow_tmax(pdist, eff_bias, t_min);
-              if (!trace_shadow_ray(
-                      srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, pL, t_max_p))
-              {
-                prev_W = 0.0f;
+          int2 base_prev = int2(floor(prev_uv * float2(trace_sz) - 0.5f));
+          int2 best_prev = clamp_px(int2(prev_uv * float2(trace_sz)), trace_sz);
+          float best_score = 1e9f;
+          bool found_tap = false;
+          for (int ty = 0; ty <= 1; ty++) {
+            for (int tx = 0; tx <= 1; tx++) {
+              int2 tap = clamp_px(base_prev + int2(tx, ty), trace_sz);
+              float4 tpr1 = texelFetch(srt.prev_res1_tx, tap, 0);
+              if (tpr1.y <= 0.5f) {
+                continue;
+              }
+              float rel_z = abs(tpr1.z - lin_z) / max(lin_z, 0.05f);
+              float3 tpN = rt_common::oct_to_dir(
+                  rt_common::unpack_oct_snorm16(floatBitsToUint(tpr1.w)));
+              float nd = dot(N_geom, tpN);
+              if (rel_z < 0.05f && nd > 0.88f) {
+                float score = rel_z + (1.0f - nd) * 0.25f;
+                if (score < best_score) {
+                  best_score = score;
+                  best_prev = tap;
+                  found_tap = true;
+                }
               }
             }
-            float m_cur = sel_M / (sel_M + prev_M);
-            float m_prev = prev_M / (sel_M + prev_M);
-            float w_cur = m_cur * sel_phat * sel_W;
-            float w_prev = (phat_prev > 1e-7f && prev_W > 0.0f) ? (m_prev * phat_prev * prev_W) :
-                                                                 0.0f;
-            float w_tot = w_cur + w_prev;
-            float u_t = hash2_pcg(tc, frame_idx * 257 + 13).x;
-            if (w_prev > 0.0f && u_t * w_tot <= w_prev) {
-              sel_idx = p_idx;
-              sel_b1 = pr0.y;
-              sel_b2 = pr0.z;
-              sel_phat = phat_prev;
+          }
+          if (found_tap) {
+            float4 pr0 = texelFetch(srt.prev_res0_tx, best_prev, 0);
+            float4 pr1 = texelFetch(srt.prev_res1_tx, best_prev, 0);
+            float prev_W = pr1.x;
+            float prev_M = min(pr1.y, m_cap);
+            uint p_idx = floatBitsToUint(pr0.x);
+            bool prev_W_ok = !isnan(prev_W) && !isinf(prev_W) && prev_W >= 0.0f && prev_W <= 40.0f;
+            if (prev_W_ok && prev_M > 0.5f && p_idx < uint(em_count)) {
+              const RTEmissiveTriData ptri = et_buf.rt_emissive_tris[int(p_idx)];
+              float3 pd, ps, pL;
+              float pdist;
+              float phat_prev = eval_emissive_candidate(ptri,
+                                                        pr0.y,
+                                                        pr0.z,
+                                                        P_orig,
+                                                        N_geom,
+                                                        N_diff,
+                                                        N_spec,
+                                                        V,
+                                                        rough_spec,
+                                                        has_diff,
+                                                        has_spec,
+                                                        em_scale,
+                                                        max_dist,
+                                                        eff_bias,
+                                                        pd,
+                                                        ps,
+                                                        pL,
+                                                        pdist);
+              /* Always verify visibility of temporally reused sample to prevent light leaks
+               * through occluders or moving geometry. */
+              if (phat_prev > 1e-7f && prev_W > 0.0f) {
+                float t_max_p = emissive_shadow_tmax(pdist, eff_bias, t_min);
+                if (trace_shadow_transmittance(
+                        srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, pL, t_max_p) <= 1e-4f)
+                {
+                  prev_W = 0.0f;
+                }
+              }
+              float m_cur = sel_M / (sel_M + prev_M);
+              float m_prev = prev_M / (sel_M + prev_M);
+              float w_cur = m_cur * sel_phat * sel_W;
+              float w_prev = (phat_prev > 1e-7f && prev_W > 0.0f) ? (m_prev * phat_prev * prev_W) :
+                                                                   0.0f;
+              float w_tot = w_cur + w_prev;
+              float u_t = hash2_pcg(tc, frame_idx * 257 + 13).x;
+              if (w_prev > 0.0f && u_t * w_tot <= w_prev) {
+                sel_idx = p_idx;
+                sel_b1 = pr0.y;
+                sel_b2 = pr0.z;
+                sel_phat = phat_prev;
+              }
+              float merged_W = (sel_phat > 1e-7f) ? (w_tot / sel_phat) : 0.0f;
+              sel_W = (isnan(merged_W) || isinf(merged_W)) ? 0.0f : clamp(merged_W, 0.0f, 40.0f);
+              if (sel_phat > 1e-7f && sel_phat * sel_W > w_phat_cap) {
+                sel_W = w_phat_cap / sel_phat;
+              }
+              sel_M = min(sel_M + prev_M, m_cap);
             }
-            float merged_W = (sel_phat > 1e-7f) ? (w_tot / sel_phat) : 0.0f;
-            sel_W = (isnan(merged_W) || isinf(merged_W)) ? 0.0f : clamp(merged_W, 0.0f, 1e4f);
-            sel_M = min(sel_M + prev_M, 16.0f);
           }
         }
       }
@@ -887,9 +908,13 @@ void rtdi_trace_comp([[resource_table]] const TraceResources &srt,
         float4(sel_W, sel_M, lin_z, uintBitsToFloat(rt_common::pack_oct_snorm16_gpu(N_geom))));
   }
 
-  const float intensity = max(srt.rtdi.params0.x, 0.0f);
-  diff_sum = sanitize_clamp_rgb(diff_sum * intensity, fp16_cap);
-  spec_sum = sanitize_clamp_rgb(spec_sum * intensity, fp16_cap);
+  /* When temporal accumulation is active, keep temporal history unit-scaled and apply
+   * rtdi_intensity in the final spatial pass so Local PP Volume transitions have zero lag. */
+  const float trace_intensity = ((flags & RTDI_FLAG_TEMPORAL) != 0) ?
+                                    1.0f :
+                                    max(srt.rtdi.params0.x, 0.0f);
+  diff_sum = sanitize_clamp_rgb(diff_sum * trace_intensity, fp16_cap);
+  spec_sum = sanitize_clamp_rgb(spec_sum * trace_intensity, fp16_cap);
   imageStoreFast(srt.raw_diff_img, tc, float4(diff_sum, has_diff ? 1.0f : 0.0f));
   imageStoreFast(srt.raw_spec_img, tc, float4(spec_sum, has_spec ? 1.0f : 0.0f));
 }
@@ -964,23 +989,33 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
   const float normal_bias = srt.rtdi.params0.z;
   const float clamp_val = max(srt.rtdi.params1.w, 1.0f);
   const float fp16_cap = min(max(clamp_val * 2.0f, 100.0f), 8000.0f);
-  const float intensity = max(srt.rtdi.params0.x, 0.0f);
-  const float cam_dist = length(view.position() - P);
+  const float intensity = ((flags & RTDI_FLAG_TEMPORAL) != 0) ?
+                              1.0f :
+                              max(srt.rtdi.params0.x, 0.0f);
+  const float cam_dist = view.is_perspective() ? length(view.position() - P) :
+                                                 (2.0f / max(abs(view.winmat[0][0]), 1e-4f));
+  const float disp_vg_bias = max(texelFetch(srt.prepass_normal_tx, pc, 0).a, 0.0f);
   const float eff_bias = max(normal_bias, cam_dist * 3.0e-4f);
-  const float3 P_orig = P + N_geom * eff_bias;
+  const float3 P_orig = P + N_geom * (eff_bias + disp_vg_bias);
   const float t_min = eff_bias * 0.25f;
   const bool cull_back = (flags & RTDI_FLAG_CULL_BACKFACES) != 0;
   const uint ray_flags = (cull_back ? gpu_RayFlagsCullBackFacingTriangles : 0u) |
                          gpu_RayFlagsTerminateOnFirstHit;
 
+  const bool is_static_sp = (flags & RTDI_FLAG_STATIC_CAMERA) != 0;
+  const bool is_dyn_sp = (flags & RTDI_FLAG_SCENE_DYNAMIC) != 0;
+  const bool is_bypass_sp = (flags & RTDI_FLAG_BYPASS_DENOISE) != 0;
+  const float m_cap_sp = is_dyn_sp ? 5.0f : (is_static_sp ? 14.0f : 8.0f);
+  const float w_phat_cap_sp = clamp_val * 1.25f;
+  const int em_samples_sp = srt.rtdi.config.y;
   float4 cr0 = texelFetch(srt.tmp_res0_tx, tc, 0);
   float4 cr1 = texelFetch(srt.tmp_res1_tx, tc, 0);
   uint c_idx = floatBitsToUint(cr0.x);
   float c_b1 = cr0.y;
   float c_b2 = cr0.z;
   float c_phat = cr0.w;
-  float c_W = (isnan(cr1.x) || isinf(cr1.x)) ? 0.0f : clamp(cr1.x, 0.0f, 1e4f);
-  float c_M = max(min(cr1.y, 16.0f), 1.0f);
+  float c_W = (isnan(cr1.x) || isinf(cr1.x)) ? 0.0f : clamp(cr1.x, 0.0f, 40.0f);
+  float c_M = max(min(cr1.y, m_cap_sp), 1.0f);
 
   bool has_c_tri = (c_idx < uint(em_count) && c_phat > 1e-7f);
   RTEmissiveTriData c_tri;
@@ -1000,7 +1035,8 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
   float ang = hu.x * 6.28318530718f;
   float ca = cos(ang);
   float sa = sin(ang);
-  float rad_px = mix(4.0f, 10.0f, hu.y);
+  float rad_px = (is_dyn_sp || em_samples_sp <= 2 || is_bypass_sp) ? mix(3.0f, 7.5f, hu.y) :
+                                                                     mix(4.0f, 10.0f, hu.y);
 
   float4 nb_r0[4];
   float4 nb_r1[4];
@@ -1045,6 +1081,9 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
     }
     float2 nuv = (float2(npc) + 0.5f) / float2(full_sz);
     float3 nP = view.point_screen_to_world(float3(nuv, nd_std));
+    if (abs(dot(nP - P, N_geom)) > max(lin_z * 0.02f, 0.015f)) {
+      continue;
+    }
     float3 nV = view.is_perspective() ? safe_normalize(view.position() - nP) : view.forward();
     if (dot(n_Nd, nN) < 0.0f) {
       n_Nd = nN;
@@ -1085,11 +1124,14 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       }
       float4 nr0 = nb_r0[i];
       float4 nr1 = nb_r1[i];
-      float n_M = min(nr1.y, 16.0f);
-      float n_W = (isnan(nr1.x) || isinf(nr1.x)) ? 0.0f : clamp(nr1.x, 0.0f, 1e4f);
+      float n_M = min(nr1.y, m_cap_sp);
+      float n_W = (isnan(nr1.x) || isinf(nr1.x)) ? 0.0f : clamp(nr1.x, 0.0f, 40.0f);
       float p_n_yi = nr0.w;
       uint n_idx = floatBitsToUint(nr0.x);
-      m_sum_out += n_M;
+      /* Prevent shadowed neighbors (n_W == 0) from stealing canonical weight and causing
+       * dark boundary halos around emissive shadow edges. */
+      float n_M_mis = (n_W > 0.0f) ? n_M : min(n_M, 1.0f);
+      m_sum_out += n_M_mis;
 
       /* Exact evaluation of center sample y_c at neighbor i for unbiased Pairwise MIS. */
       float p_n_yc = 0.0f;
@@ -1115,7 +1157,7 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
                                          tL,
                                          tdist);
       }
-      float m_ci = inv_K * ((Mc_share * c_phat) / max(Mc_share * c_phat + n_M * p_n_yc, 1e-7f));
+      float m_ci = inv_K * ((Mc_share * c_phat) / max(Mc_share * c_phat + n_M_mis * p_n_yc, 1e-7f));
       m_c_sum += m_ci;
 
       /* Neighbor sample y_i evaluated at center pixel. */
@@ -1171,8 +1213,11 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
       }
     }
     float cand_out_W = (out_phat > 1e-7f) ? (w_sum / out_phat) : 0.0f;
-    out_W = (isnan(cand_out_W) || isinf(cand_out_W)) ? 0.0f : clamp(cand_out_W, 0.0f, 1e4f);
-    out_M = min(m_sum_out, 16.0f);
+    out_W = (isnan(cand_out_W) || isinf(cand_out_W)) ? 0.0f : clamp(cand_out_W, 0.0f, 40.0f);
+    if (out_phat > 1e-7f && out_phat * out_W > w_phat_cap_sp) {
+      out_W = w_phat_cap_sp / out_phat;
+    }
+    out_M = min(m_sum_out, m_cap_sp);
   }
 
   /* Final visibility validation when winning sample came from a spatial neighbor. */
@@ -1201,21 +1246,24 @@ void rtdi_restir_spatial_comp([[resource_table]] const RestirSpatialResources &s
                                           fL,
                                           fdist);
     if (fphat > 1e-7f) {
-      bool vis = true;
+      float vis = 1.0f;
       if (from_neighbor) {
         float t_max = emissive_shadow_tmax(fdist, eff_bias, t_min);
-        vis = trace_shadow_ray(srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, fL, t_max);
+        vis = trace_shadow_transmittance(
+            srt.scene_tlas, rt_bufs, ray_flags, P_orig, t_min, fL, t_max);
       }
-      if (vis) {
-        add_diff = sanitize_clamp_rgb(fd * out_W, clamp_val);
-        add_spec = sanitize_clamp_rgb(fs * out_W, clamp_val);
+      if (vis > 1e-4f) {
+        add_diff = sanitize_clamp_rgb(fd * (out_W * vis), clamp_val);
+        add_spec = sanitize_clamp_rgb(fs * (out_W * vis), clamp_val);
       }
       else {
         out_W = 0.0f;
+        out_M = min(c_M, 1.0f);
       }
     }
     else {
       out_W = 0.0f;
+      out_M = min(c_M, 1.0f);
     }
   }
 
@@ -1309,6 +1357,8 @@ void rtdi_temporal_comp([[resource_table]] const TemporalResources &srt,
   float3 max_s = cur_s.rgb;
   float lmd1 = 0.0f, lmd2 = 0.0f, lmdw = 0.0f;
   float lms1 = 0.0f, lms2 = 0.0f, lmsw = 0.0f;
+  float nb_ls_sum = 0.0f, nb_ls_max1 = 0.0f, nb_ls_max2 = 0.0f;
+  int nb_ls_cnt = 0;
   for (int dy = -1; dy <= 1; dy++) {
     for (int dx = -1; dx <= 1; dx++) {
       int2 nt = clamp_px(base_tc + int2(dx, dy), trace_sz);
@@ -1319,8 +1369,9 @@ void rtdi_temporal_comp([[resource_table]] const TemporalResources &srt,
       }
       float nz = rt_common::fast_linear_z(view, nd);
       float3 nN = load_geom_normal(srt.prepass_normal_tx, ref_pc, full_sz, N0);
+      float n_dot = dot(N0, nN);
       float bw = exp(-abs(nz - lin_z) / max(lin_z * 0.05f, 1e-3f)) *
-                 pow(max(dot(N0, nN), 0.0f), 8.0f);
+                 pow(max(n_dot, 0.0f), 8.0f);
       float4 nd_v = texelFetch(srt.raw_diff_tx, nt, 0);
       float4 ns_v = texelFetch(srt.raw_spec_tx, nt, 0);
       if (nd_v.a > 1e-4f) {
@@ -1340,12 +1391,34 @@ void rtdi_temporal_comp([[resource_table]] const TemporalResources &srt,
         lms1 += ls * bw;
         lms2 += ls * ls * bw;
         lmsw += bw;
+        if (!(dx == 0 && dy == 0) && n_dot >= 0.90f &&
+            abs(nz - lin_z) < max(lin_z * 0.04f, 0.02f))
+        {
+          nb_ls_sum += ls;
+          nb_ls_cnt++;
+          if (ls > nb_ls_max1) {
+            nb_ls_max2 = nb_ls_max1;
+            nb_ls_max1 = ls;
+          }
+          else if (ls > nb_ls_max2) {
+            nb_ls_max2 = ls;
+          }
+        }
       }
     }
   }
 
+  /* Coplanar 3x3 outlier firefly clamp for glossy/rough specular direct spikes before SVGF. */
+  float ls_cur = rt_common::svgf_luma(cur_s.rgb);
+  if (cur_s.a > 1e-4f && rough_g > 0.035f && nb_ls_cnt >= 3 && ls_cur > 1e-4f) {
+    const float nb_mean = nb_ls_sum / float(nb_ls_cnt);
+    const float ceil_s = max(nb_ls_max2 * 1.4f + 0.08f, nb_mean * 2.4f + 0.12f);
+    if (ls_cur > ceil_s) {
+      cur_s.rgb *= ceil_s / ls_cur;
+      ls_cur = ceil_s;
+    }
+  }
   const float ld_cur = rt_common::svgf_luma(cur_d.rgb);
-  const float ls_cur = rt_common::svgf_luma(cur_s.rgb);
   const float ld_mean = (lmdw > 1e-5f) ? (lmd1 / lmdw) : ld_cur;
   const float ls_mean = (lmsw > 1e-5f) ? (lms1 / lmsw) : ls_cur;
   const float var_d_sp = max((lmdw > 1e-5f) ? (lmd2 / lmdw - ld_mean * ld_mean) : 0.0f, 0.0f);
@@ -1377,20 +1450,32 @@ void rtdi_temporal_comp([[resource_table]] const TemporalResources &srt,
       }
     }
     else {
-      const float3 P = view.point_screen_to_world(float3(uv, d_std));
-      const float4 prev_clip = srt.rtdi.history_persmat * float4(P, 1.0f);
-      if (prev_clip.w > 1e-5f) {
-        const float2 prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
-        if (all(greaterThanEqual(prev_uv, float2(0.0f))) && all(lessThan(prev_uv, float2(1.0f)))) {
-          const int2 prev_pc = clamp_px(int2(prev_uv * float2(full_sz)), full_sz);
-          float2 prev_zn = texelFetch(srt.history_depth_tx, prev_pc, 0).rg;
-          if (rt_common::svgf_reproj_consistent(prev_zn, lin_z, N0, 0.05f, 0.88f)) {
-            hd = textureLod(srt.hist_diff_tx, prev_uv, 0.0f);
-            hs = textureLod(srt.hist_spec_tx, prev_uv, 0.0f);
-            hmd = textureLod(srt.hist_moments_diff_tx, prev_uv, 0.0f);
-            hms = textureLod(srt.hist_moments_spec_tx, prev_uv, 0.0f);
-            reproj_ok = true;
-          }
+      float2 prev_uv = uv;
+      bool have_prev_uv = false;
+      const float4 vel = texelFetch(srt.vector_tx, pc, 0);
+      if (vel.x != VELOCITY_INVALID && abs(vel.x) < 16.0f && abs(vel.y) < 16.0f) {
+        prev_uv = uv + vel.xy * 100.0f;
+        have_prev_uv = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                       all(lessThan(prev_uv, float2(1.0f)));
+      }
+      if (!have_prev_uv) {
+        const float3 P = view.point_screen_to_world(float3(uv, d_std));
+        const float4 prev_clip = srt.rtdi.history_persmat * float4(P, 1.0f);
+        if (prev_clip.w > 1e-5f) {
+          prev_uv = (prev_clip.xy / prev_clip.w) * 0.5f + 0.5f;
+          have_prev_uv = all(greaterThanEqual(prev_uv, float2(0.0f))) &&
+                         all(lessThan(prev_uv, float2(1.0f)));
+        }
+      }
+      if (have_prev_uv) {
+        const int2 prev_pc = clamp_px(int2(prev_uv * float2(full_sz)), full_sz);
+        float2 prev_zn = texelFetch(srt.history_depth_tx, prev_pc, 0).rg;
+        if (rt_common::svgf_reproj_consistent(prev_zn, lin_z, N0, 0.05f, 0.88f)) {
+          hd = textureLod(srt.hist_diff_tx, prev_uv, 0.0f);
+          hs = textureLod(srt.hist_spec_tx, prev_uv, 0.0f);
+          hmd = textureLod(srt.hist_moments_diff_tx, prev_uv, 0.0f);
+          hms = textureLod(srt.hist_moments_spec_tx, prev_uv, 0.0f);
+          reproj_ok = true;
         }
       }
     }
@@ -1477,6 +1562,75 @@ void rtdi_spatial_comp([[resource_table]] const SpatialResources &srt,
 
   const int flags = srt.rtdi.config.w;
   const bool is_final = (flags & RTDI_FLAG_FINAL_PASS) != 0;
+  const bool bypass_denoise = (flags & RTDI_FLAG_BYPASS_DENOISE) != 0;
+  const float clamp_val = max(srt.rtdi.params1.w, 1.0f);
+  const float fp16_cap = min(max(clamp_val * 2.0f, 100.0f), 8000.0f);
+  if (bypass_denoise) {
+    const int2 trace_sz = srt.rtdi.screen.xy;
+    const int res_scale = max(srt.rtdi.extra.x, 1);
+    const int2 tc = clamp_px(pc / res_scale, trace_sz);
+    float4 cd_raw = texelFetch(srt.src_diff_tx, tc, 0);
+    float4 cs_raw = texelFetch(srt.src_spec_tx, tc, 0);
+    float3 bd = (cd_raw.a > 1e-4f) ? sanitize_clamp_rgb(cd_raw.rgb, fp16_cap) : float3(0.0f);
+    float3 bs = (cs_raw.a > 1e-4f) ? sanitize_clamp_rgb(cs_raw.rgb, fp16_cap) : float3(0.0f);
+    float ld_max1 = 0.0f, ld_max2 = 0.0f, ld_sum = 0.0f;
+    float ls_max1 = 0.0f, ls_max2 = 0.0f, ls_sum = 0.0f;
+    int nd_cnt = 0, ns_cnt = 0;
+    for (int dy = -1; dy <= 1; dy++) {
+      for (int dx = -1; dx <= 1; dx++) {
+        if (dx == 0 && dy == 0) {
+          continue;
+        }
+        int2 ntc = clamp_px(tc + int2(dx, dy), trace_sz);
+        float4 nd_s = texelFetch(srt.src_diff_tx, ntc, 0);
+        if (nd_s.a > 1e-4f) {
+          float l = rt_common::svgf_luma(sanitize_clamp_rgb(nd_s.rgb, fp16_cap));
+          ld_sum += l;
+          nd_cnt++;
+          if (l > ld_max1) {
+            ld_max2 = ld_max1;
+            ld_max1 = l;
+          }
+          else if (l > ld_max2) {
+            ld_max2 = l;
+          }
+        }
+        float4 ns_s = texelFetch(srt.src_spec_tx, ntc, 0);
+        if (ns_s.a > 1e-4f) {
+          float l = rt_common::svgf_luma(sanitize_clamp_rgb(ns_s.rgb, fp16_cap));
+          ls_sum += l;
+          ns_cnt++;
+          if (l > ls_max1) {
+            ls_max2 = ls_max1;
+            ls_max1 = l;
+          }
+          else if (l > ls_max2) {
+            ls_max2 = l;
+          }
+        }
+      }
+    }
+    if (cd_raw.a > 1e-4f && nd_cnt >= 3) {
+      float lc = rt_common::svgf_luma(bd);
+      float ceil_d = max(ld_max2 * 1.4f + 0.05f, (ld_sum / float(nd_cnt)) * 2.2f + 0.08f);
+      if (lc > ceil_d && lc > 1e-4f) {
+        bd *= ceil_d / lc;
+      }
+    }
+    if (cs_raw.a > 1e-4f && ns_cnt >= 3) {
+      float lc = rt_common::svgf_luma(bs);
+      float ceil_s = max(ls_max2 * 1.4f + 0.08f, (ls_sum / float(ns_cnt)) * 2.4f + 0.12f);
+      if (lc > ceil_s && lc > 1e-4f) {
+        bs *= ceil_s / lc;
+      }
+    }
+    const float bi = max(srt.rtdi.params0.x, 0.0f);
+    bd = sanitize_clamp_rgb(bd * bi, fp16_cap);
+    bs = sanitize_clamp_rgb(bs * bi, fp16_cap);
+    imageStoreFast(srt.out_diff_img, pc, float4(bd, (cd_raw.a > 1e-4f) ? 1.0f : 0.0f));
+    imageStoreFast(srt.out_spec_img, pc, float4(bs, (cs_raw.a > 1e-4f) ? 1.0f : 0.0f));
+    return;
+  }
   const float inv_mask = is_final ? 0.0f : -1.0f;
   const float2 zn0 = texelFetch(srt.lin_depth_tx, pc, 0).rg;
   if (rt_common::svgf_is_sky_zn(zn0)) {
@@ -1492,8 +1646,6 @@ void rtdi_spatial_comp([[resource_table]] const SpatialResources &srt,
   const float radius_param = srt.rtdi.params1.x;
   const int step = srt.rtdi.extra.w;
   const bool do_atrous = (flags & RTDI_FLAG_DENOISE) != 0 && (radius_param > 1e-3f) && (step > 0);
-  const float clamp_val = max(srt.rtdi.params1.w, 1.0f);
-  const float fp16_cap = min(max(clamp_val * 2.0f, 100.0f), 8000.0f);
 
   float3 out_d = has_d ? sanitize_clamp_rgb(cd.rgb, fp16_cap) : float3(0.0f);
   float3 out_s = has_s ? sanitize_clamp_rgb(cs.rgb, fp16_cap) : float3(0.0f);
@@ -1559,12 +1711,15 @@ void rtdi_spatial_comp([[resource_table]] const SpatialResources &srt,
 
       const float ld0 = rt_common::svgf_luma(out_d);
       const float ls0 = rt_common::svgf_luma(out_s);
+      const float var_s_safe = min(
+          var_s_filt, ls0 * ls0 * 6.0f + mix(0.15f, 1.5f, smoothstep(0.06f, 0.25f, rough_spec)));
+      const float tm_s = 2.0f;
 
       float3 sum_d = out_d;
       float sum_wd = 1.0f;
       float sum_w2vd = max(out_vd, 0.0f);
 
-      float3 sum_s = out_s;
+      float3 sum_s = out_s / (tm_s + ls0);
       float sum_ws = 1.0f;
       float sum_w2vs = max(out_vs, 0.0f);
 
@@ -1618,13 +1773,13 @@ void rtdi_spatial_comp([[resource_table]] const SpatialResources &srt,
             float4 sv = texelFetch(srt.src_spec_tx, sc, 0);
             if (sv.a >= 0.0f) {
               float3 srgb = sanitize_clamp_rgb(sv.rgb, fp16_cap);
+              float s_ls = rt_common::svgf_luma(srgb);
               float w_ns = rt_common::svgf_weight_normal(Ns0, sNs, 48.0f);
               float w_r = exp(-abs(s_rough - rough_spec) * 12.0f);
-              float w_ls = rt_common::svgf_weight_luma(
-                  ls0, rt_common::svgf_luma(srgb), var_s_filt, phi_ls);
+              float w_ls = rt_common::svgf_weight_luma(ls0, s_ls, var_s_safe, phi_ls);
               float w = w_base * w_ns * w_r * w_ls;
               if (w > 1e-5f) {
-                sum_s += srgb * w;
+                sum_s += (srgb / (tm_s + s_ls)) * w;
                 sum_ws += w;
                 sum_w2vs += w * w * sv.a;
               }
@@ -1638,12 +1793,18 @@ void rtdi_spatial_comp([[resource_table]] const SpatialResources &srt,
         out_vd = sum_w2vd / max(sum_wd * sum_wd, 1e-8f);
       }
       if (need_s) {
-        out_s = sum_s / sum_ws;
+        float3 avg_s_tm = sum_s / sum_ws;
+        out_s = avg_s_tm * (tm_s / max(1.0f - rt_common::svgf_luma(avg_s_tm), 1e-3f));
         out_vs = sum_w2vs / max(sum_ws * sum_ws, 1e-8f);
       }
     }
   }
 
+  if (is_final && ((flags & RTDI_FLAG_TEMPORAL) != 0)) {
+    const float final_intensity = max(srt.rtdi.params0.x, 0.0f);
+    out_d *= final_intensity;
+    out_s *= final_intensity;
+  }
   out_d = sanitize_clamp_rgb(out_d, fp16_cap);
   out_s = sanitize_clamp_rgb(out_s, fp16_cap);
   imageStoreFast(

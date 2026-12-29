@@ -19,6 +19,10 @@
 
 namespace blender {
 
+namespace gpu {
+class Texture;
+}
+
 struct Collection;
 struct Depsgraph;
 struct Image;
@@ -132,6 +136,7 @@ struct DecalProjectorEntry {
   int slot_index = 0;
   int draw_order = 0;
   bool uses_nodetree = false;
+  bool alpha_needs_gpu_bake = false;
 
   DecalPackedParams params = {};
 
@@ -141,6 +146,7 @@ struct DecalProjectorEntry {
   Image *height_map = nullptr;
   Image *mask_map = nullptr;
   Image *emissive_map = nullptr;
+  gpu::Texture *baked_alpha_gpu_tx = nullptr;
 };
 
 /** Non-persistent storage attached to transient ShaderNodeDecalEvaluate nodes during GPU compile. */

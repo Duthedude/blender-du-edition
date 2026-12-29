@@ -2232,7 +2232,8 @@ void button_drag_set_image(Button *but, const char *path, int icon, const ImBuf 
  * not clear yet so we postpone that. */
 
 void panels_begin(const bContext *C, ARegion *region);
-void panels_end(const bContext *C, ARegion *region, int *r_x, int *r_y);
+void panels_end(
+    const bContext *C, ARegion *region, int *r_x, int *r_y, bool force_realign = false);
 /**
  * Draw panels, selected (panels currently being dragged) on top.
  */

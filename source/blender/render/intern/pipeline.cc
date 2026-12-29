@@ -18,6 +18,7 @@
 #include <memory>
 
 #include "DNA_anim_types.h"
+#include "DNA_camera_types.h"
 #include "DNA_defs.h"
 #include "DNA_image_types.h"
 #include "DNA_node_types.h"
@@ -1349,6 +1350,7 @@ static void do_render_compositor(Render *re)
 
   /* Render the pipeline scene because the compositor is disabled and thus we do a simple render,
    * or the compositor is enabled and requires the scene to be rendered. */
+  bool rendered_pipeline_scene = false;
   if (!bke::compositor::is_enabled(*re->pipeline_scene_eval,
                                    bke::compositor::ExecutionMode::Render) ||
       needed_scenes_to_render.contains(re->pipeline_scene_eval))
@@ -1358,6 +1360,7 @@ static void do_render_compositor(Render *re)
      * but what if a scene has a different number of views
      * than the main scene? */
     do_render_engine(re);
+    rendered_pipeline_scene = true;
   }
   else {
     re->i.cfra = re->r.cfra;
@@ -1388,6 +1391,13 @@ static void do_render_compositor(Render *re)
     BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
     render_result_single_layer_end(re);
     BLI_rw_mutex_unlock(&re->resultmutex);
+  }
+
+  /* Execute Du's Edition post-processing BEFORE Blender Compositor so Depth/Normal/Volumetrics/Fog
+   * effects run on intact ViewLayer passes and Compositor / File Output nodes receive the full
+   * graded output without double-applying 2D FX. */
+  if (rendered_pipeline_scene) {
+    do_render_post_processing(re);
   }
 
   if (!re->display->test_break()) {
@@ -1430,7 +1440,9 @@ static void do_render_compositor(Render *re)
     }
   }
 
-  do_render_post_processing(re);
+  if (!rendered_pipeline_scene) {
+    do_render_post_processing(re);
+  }
 
   /* Weak: the display callback wants an active render-layer pointer. */
   if (re->result != nullptr) {
@@ -1453,7 +1465,8 @@ static void apply_cycles_f12_visual_env_fog(Render *re)
 
   const bool fog_ss = (ve.override_flags & WO_VE_OV_FOG) != 0 &&
                       (ve.flags & WO_VE_EN_FOG) != 0 &&
-                      (ve.fog_mode == WO_VE_FOG_MIST || ve.fog_mode == WO_VE_FOG_LINEAR);
+                      (ve.fog_mode == WO_VE_FOG_VOLUMETRIC || ve.fog_mode == WO_VE_FOG_MIST ||
+                       ve.fog_mode == WO_VE_FOG_LINEAR);
   const bool lfog_ss = (ve.override_flags & WO_VE_OV_LINEAR_FOG) != 0 &&
                        (ve.flags & WO_VE_EN_LINEAR_FOG) != 0 &&
                        ve.lfog_opacity > 1e-4f;
@@ -1512,13 +1525,19 @@ static void apply_cycles_f12_visual_env_fog(Render *re)
       float g = rgba[i * 4 + 1];
       float b = rgba[i * 4 + 2];
 
-      if (fog_ss && !is_sky) {
+      if (fog_ss && (!is_sky || affect_sky)) {
         float fog_fac = 0.0f;
-        if (ve.fog_mode == WO_VE_FOG_MIST && mbuf != nullptr) {
+        if (ve.fog_mode == WO_VE_FOG_VOLUMETRIC) {
+          const float cd = is_sky ? f_max_d : std::min(dist, f_max_d);
+          const float d_seg = std::max(cd - f_start, 0.0f);
+          fog_fac = std::clamp(1.0f - std::exp(-std::max(ve.fog_density, 0.0f) * d_seg), 0.0f, 1.0f);
+        }
+        else if (ve.fog_mode == WO_VE_FOG_MIST && mbuf != nullptr && !is_sky) {
           fog_fac = std::clamp(mbuf[i * mch], 0.0f, 1.0f);
         }
         else {
-          const float cd = clamp_sun ? std::min(dist, f_max_d) : dist;
+          const float eff_d = is_sky ? f_max_d : dist;
+          const float cd = clamp_sun ? std::min(eff_d, f_max_d) : eff_d;
           const float t = std::clamp((cd - f_start) / (f_end - f_start), 0.0f, 1.0f);
           if (ve.fog_mode == WO_VE_FOG_MIST) {
             if (world->mistype == WO_MIST_QUADRATIC) {
@@ -1566,12 +1585,12 @@ static void do_render_post_processing(Render *re)
     return;
   }
 
-  BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
-  apply_cycles_f12_visual_env_fog(re);
-  BLI_rw_mutex_unlock(&re->resultmutex);
-
+  bool is_pano_camera = false;
   float4x4 cam_viewinv = float4x4::identity();
   if (Object *cam_ob = RE_GetCamera(re)) {
+    if (cam_ob->type == OB_CAMERA && cam_ob->data != nullptr) {
+      is_pano_camera = (id_cast<const Camera *>(cam_ob->data)->type == CAM_PANO);
+    }
     Object *cam_eval = re->pipeline_depsgraph ?
                            DEG_get_evaluated(re->pipeline_depsgraph, cam_ob) :
                            cam_ob;
@@ -1584,8 +1603,10 @@ static void do_render_post_processing(Render *re)
     cam_viewinv.z_axis() = z;
   }
 
+  /* Reuse re->pipeline_depsgraph whenever available instead of rebuilding a full scene Depsgraph
+   * every F12 frame (preserves Persistent Data animation performance). */
   Depsgraph *ppv_deg = nullptr;
-  if (re->main != nullptr && re->scene != nullptr) {
+  if (re->pipeline_depsgraph == nullptr && re->main != nullptr && re->scene != nullptr) {
     bool has_pp_vol = false;
     FOREACH_SCENE_OBJECT_BEGIN (re->scene, ob) {
       if (ob->type == OB_EMPTY && ob->empty_drawtype == OB_EMPTY_POST_PROCESS &&
@@ -1622,6 +1643,15 @@ static void do_render_post_processing(Render *re)
   const bool need_pp = DRW_post_process_is_enabled(re->pipeline_scene_eval, true);
   const bool need_cyc_aux = is_cycles_like &&
                             DRW_du_needs_cycles_aux_buffers(re->pipeline_scene_eval, true);
+
+  /* For panoramic cameras (spherical ray distance incompatible with planar winmat unprojection)
+   * or when GPU Cycles aux path is inactive, apply ray-distance CPU Visual Env Fog fallback. */
+  if (is_pano_camera || !need_cyc_aux) {
+    BLI_rw_mutex_lock(&re->resultmutex, THREAD_LOCK_WRITE);
+    apply_cycles_f12_visual_env_fog(re);
+    BLI_rw_mutex_unlock(&re->resultmutex);
+  }
+
   if (!need_pp && !need_cyc_aux) {
     cleanup_ppv();
     return;
@@ -1695,7 +1725,9 @@ static void do_render_post_processing(Render *re)
       }
 
       if (need_cyc_aux) {
-        const float *zdata = (depth_pass && depth_pass->ibuf->x == w && depth_pass->ibuf->y == h) ?
+        /* Skip planar depth unprojection for panoramic cameras (spherical Cycles ray depth). */
+        const float *zdata = (!is_pano_camera && depth_pass && depth_pass->ibuf->x == w &&
+                              depth_pass->ibuf->y == h) ?
                                  depth_pass->ibuf->float_data() :
                                  nullptr;
         const int zch = zdata ? depth_pass->ibuf->channels : 0;

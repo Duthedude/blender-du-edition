@@ -446,6 +446,9 @@ class USERPREF_PT_edit_objects_new(EditingPanel, CenterAlignMixIn, Panel):
         flow.prop(edit, "object_align", text="Align To")
         flow.prop(edit, "use_enter_edit_mode", text="Enter Edit Mode")
         flow.prop(edit, "collection_instance_empty_size", text="Instance Empty Size")
+        flow.prop(edit, "use_default_mesh_material", text="Default Prototype Material")
+        if edit.use_default_mesh_material:
+            flow.prop(edit, "default_mesh_material_image", text="Prototype Texture")
 
 
 class USERPREF_PT_edit_objects_duplicate_data(EditingPanel, CenterAlignMixIn, Panel):

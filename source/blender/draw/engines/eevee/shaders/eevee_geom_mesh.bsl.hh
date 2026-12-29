@@ -84,7 +84,9 @@ struct GeomMeshVertIn {
 
   attrib_load(MeshVertex{vert_in.pos, to_float3x3(obj.model_inverse), lP_orco});
 
-  interp.P += nodetree_displacement(kg, sd);
+  float3 disp_ws = nodetree_displacement(kg, sd);
+  interp.disp_inward = max(-dot(disp_ws, interp.N), 0.0f);
+  interp.P += disp_ws;
 
   if (pipe.use_clip_plane) [[static_branch]] {
     clip_interp.clip_distance = dot(clip_srt.clip_plane.plane, float4(interp.P, 1.0f));

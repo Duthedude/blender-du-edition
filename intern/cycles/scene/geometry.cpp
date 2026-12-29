@@ -775,6 +775,13 @@ void GeometryManager::device_update_displacement_images(Device *device,
             has_osl_node = true;
           }
 #endif
+          if (node->type == TriplanarNode::get_node_type()) {
+            TriplanarNode *tri_node = static_cast<TriplanarNode *>(node);
+            if (!tri_node->height_handle.empty()) {
+              tri_node->height_handle.add_to_set(bump_images);
+            }
+            continue;
+          }
           if (node->special_type != SHADER_SPECIAL_TYPE_IMAGE_SLOT) {
             continue;
           }

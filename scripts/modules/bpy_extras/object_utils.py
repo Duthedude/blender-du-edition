@@ -151,6 +151,10 @@ def object_data_add(context, obdata, operator=None, name=None):
 
         bpy.ops.object.mode_set(mode='EDIT')
     else:
+        if obj_new.type == 'MESH' and obdata is not None and len(obdata.materials) == 0:
+            edit_prefs = context.preferences.edit
+            if getattr(edit_prefs, "use_default_mesh_material", False):
+                _assign_default_proto_material(obj_new, edit_prefs)
         layer.objects.active = obj_new
         if context.preferences.edit.use_enter_edit_mode:
             if obdata and obdata.library is None:
@@ -165,6 +169,82 @@ def object_data_add(context, obdata, operator=None, name=None):
                     bpy.ops.object.mode_set(mode=mode)
 
     return obj_new
+
+
+def _assign_default_proto_material(obj_new, edit_prefs):
+    import os
+    import bpy
+
+    custom_path = getattr(edit_prefs, "default_mesh_material_image", "") or ""
+    if custom_path:
+        tex_path = bpy.path.abspath(custom_path)
+    else:
+        tex_path = os.path.join(
+            bpy.utils.resource_path('LOCAL'),
+            "datafiles",
+            "default_materials",
+            "Proto_GridBox_Color.png",
+        )
+    has_tex_file = bool(tex_path) and os.path.exists(tex_path)
+
+    mat = bpy.data.materials.get("Proto_GridBox")
+    if mat is None:
+        mat = bpy.data.materials.new(name="Proto_GridBox")
+        mat.use_nodes = True
+        mat.roughness = 1.0
+        ntree = mat.node_tree
+        if ntree is not None:
+            ntree.nodes.clear()
+            out_node = ntree.nodes.new("ShaderNodeOutputMaterial")
+            bsdf_node = ntree.nodes.new("ShaderNodeBsdfPrincipled")
+            tex_node = ntree.nodes.new("ShaderNodeTexImage")
+            tri_node = ntree.nodes.new("ShaderNodeTriplanar")
+
+            out_node.location = (300.0, 300.0)
+            bsdf_node.location = (0.0, 300.0)
+            tex_node.location = (-320.0, 300.0)
+            tri_node.location = (-620.0, 300.0)
+
+            rough_in = bsdf_node.inputs.get("Roughness")
+            if rough_in is not None:
+                rough_in.default_value = 1.0
+            spec_in = bsdf_node.inputs.get("Specular IOR Level")
+            if spec_in is not None:
+                spec_in.default_value = 0.5
+
+            if has_tex_file:
+                try:
+                    tex_node.image = bpy.data.images.load(tex_path, check_existing=True)
+                except RuntimeError:
+                    pass
+
+            tri_vec = tri_node.outputs.get("Vector")
+            tex_vec = tex_node.inputs.get("Vector")
+            tex_col = tex_node.outputs.get("Color")
+            bsdf_bc = bsdf_node.inputs.get("Base Color")
+            bsdf_out = bsdf_node.outputs.get("BSDF")
+            out_surf = out_node.inputs.get("Surface")
+            if tri_vec and tex_vec:
+                ntree.links.new(tri_vec, tex_vec)
+            if tex_col and bsdf_bc:
+                ntree.links.new(tex_col, bsdf_bc)
+            if bsdf_out and out_surf:
+                ntree.links.new(bsdf_out, out_surf)
+    elif has_tex_file and mat.node_tree is not None:
+        for node in mat.node_tree.nodes:
+            if node.type == 'TEX_IMAGE':
+                cur_abs = bpy.path.abspath(node.image.filepath, library=node.image.library) if node.image else ""
+                if os.path.normcase(os.path.normpath(cur_abs)) != os.path.normcase(os.path.normpath(tex_path)):
+                    try:
+                        node.image = bpy.data.images.load(tex_path, check_existing=True)
+                    except RuntimeError:
+                        pass
+                break
+
+    obj_new.data.materials.append(mat)
+    if getattr(edit_prefs, "material_link", 'DATA') == 'OBJECT' and len(obj_new.material_slots) > 0:
+        obj_new.material_slots[0].link = 'OBJECT'
+        obj_new.material_slots[0].material = mat
 
 
 class AddObjectHelper:

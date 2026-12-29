@@ -733,6 +733,16 @@ class DATA_PT_virtual_geometry(MeshButtonsPanel, Panel):
         'CYCLES',
     }
 
+    @classmethod
+    def poll(cls, context):
+        if not super().poll(context):
+            return False
+        scene = context.scene
+        pp = getattr(scene, "post_processing", None) if scene else None
+        vg_scene_on = bool(getattr(pp, "use_virtual_geometry", False)) if pp else False
+        mesh = context.mesh
+        return vg_scene_on or bool(mesh and mesh.vg_enabled)
+
     def draw(self, context):
         layout = self.layout
         layout.use_property_split = True

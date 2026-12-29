@@ -20,9 +20,9 @@ namespace blender::eevee {
 
 namespace {
 
-static const IDProperty *get_pp_group(const Scene *scene)
+static const IDProperty *get_pp_group(const Instance &inst)
 {
-  return DRW_post_process_get_effective_group(scene, false);
+  return DRW_post_process_get_effective_group(inst.scene, inst.is_image_render || inst.is_playback);
 }
 
 static bool pp_bool(const IDProperty *pp, const char *name, bool fallback)
@@ -79,7 +79,7 @@ void RayTracedAO::init()
 {
   enabled_ = false;
 
-  float4 white(1.0f, 1.0f, 7.4375f, 7.4375f);
+  float4 white(1.0f, 1.0f, 1.0f, 1.0f);
   dummy_white_tx_.ensure_2d(
       gpu::TextureFormat::SFLOAT_16_16_16_16, int2(1, 1), GPU_TEXTURE_USAGE_SHADER_READ, white);
   constexpr eGPUTextureUsage dummy_rw_usage = GPU_TEXTURE_USAGE_SHADER_READ |
@@ -104,7 +104,7 @@ void RayTracedAO::init()
 
   bypass_denoise_ = inst_.dlss_rr.bypass_rt_denoisers();
 
-  const IDProperty *pp = get_pp_group(inst_.scene);
+  const IDProperty *pp = get_pp_group(inst_);
   if (pp == nullptr) {
     return;
   }
@@ -135,7 +135,7 @@ void RayTracedAO::sync()
 
   bypass_denoise_ = inst_.dlss_rr.bypass_rt_denoisers();
 
-  const IDProperty *pp = get_pp_group(inst_.scene);
+  const IDProperty *pp = get_pp_group(inst_);
   if (pp == nullptr) {
     enabled_ = false;
     ao_uni._pad0 = 0.0f;
@@ -143,16 +143,29 @@ void RayTracedAO::sync()
   }
 
   const float intensity = math::clamp(pp_float(pp, "rtao_intensity", 1.0f), 0.0f, 4.0f);
+  const bool ssbn_on = pp_bool(pp, "use_ssbn", false);
+  const float cone_intensity = ssbn_on ?
+                                   math::max(intensity,
+                                             math::clamp(pp_float(pp, "ssbn_power", 1.0f), 0.25f, 4.0f)) :
+                                   intensity;
   float max_length = math::clamp(pp_float(pp, "rtao_max_length", 2.5f), 0.01f, 500.0f);
   const int sample_count = math::clamp(pp_int(pp, "rtao_sample_count", 2), 1, 32);
-  const float direct_str = math::clamp(
+  float direct_str = math::clamp(
       pp_float(pp, "rtao_direct_lighting_strength", 0.0f), 0.0f, 1.0f);
-  const float spec_str = math::clamp(pp_float(pp, "rtao_specular_occlusion", 0.65f), 0.0f, 1.0f);
+  float spec_str = math::clamp(pp_float(pp, "rtao_specular_occlusion", 0.65f), 0.0f, 1.0f);
+  if (ssbn_on) {
+    direct_str = math::max(
+        direct_str, math::clamp(pp_float(pp, "ssbn_direct_micro_shadows", 0.25f), 0.0f, 1.0f));
+    spec_str = math::max(spec_str,
+                         math::clamp(pp_float(pp, "ssbn_specular_occlusion", 0.75f), 0.0f, 1.0f));
+  }
   const bool full_res = bypass_denoise_ ? true : pp_bool(pp, "rtao_full_resolution", true);
   const bool denoise = bypass_denoise_ ? false : pp_bool(pp, "rtao_denoise", true);
   const float denoiser_rad = math::clamp(pp_float(pp, "rtao_denoiser_radius", 0.6f), 0.0f, 2.0f);
   const int svgf_iters = math::clamp(pp_int(pp, "rtao_svgf_iterations", 4), 1, SVGF_MAX_ITERS);
   const bool temporal = bypass_denoise_ ? false : pp_bool(pp, "rtao_temporal_accumulation", true);
+  const bool progressive = bypass_denoise_ ? false : pp_bool(pp, "rtao_progressive", true);
+  const int max_accum = math::clamp(pp_int(pp, "rtao_max_accum", 64), 8, 4096);
   use_temporal_ = temporal;
   if (!use_temporal_) {
     valid_history_ = false;
@@ -180,6 +193,9 @@ void RayTracedAO::sync()
   }
   if (temporal) {
     flags |= RTAO_FLAG_TEMPORAL;
+    if (progressive) {
+      flags |= RTAO_FLAG_PROGRESSIVE;
+    }
   }
   if (cull_back) {
     flags |= RTAO_FLAG_CULL_BACKFACES;
@@ -198,10 +214,11 @@ void RayTracedAO::sync()
   direct_strength_ = direct_str;
   specular_occlusion_ = spec_str;
 
+  const int cone_int_fp = math::max(1, int(std::round(cone_intensity * 1000.0f)));
   data_.params0 = float4(intensity, max_length, normal_bias, falloff_power);
   data_.params1 = float4(denoiser_rad, direct_str, spec_str, 0.90f);
   data_.config = int4(sample_count, int(frame_counter_), flags, res_scale);
-  data_.pass_ids = int4(ao_pass_id, 0, 0, 0);
+  data_.pass_ids = int4(ao_pass_id, 0, max_accum, cone_int_fp);
 
   ao_uni._pad0 = 1.0f;
   ao_uni._pad1 = direct_str;
@@ -226,6 +243,7 @@ void RayTracedAO::sync()
   trace_ps_.bind_ssbo("rt_triangles", &inst_.rt_scene.triangles_buf());
   trace_ps_.bind_ssbo("rt_materials", &inst_.rt_scene.materials_buf());
   trace_ps_.bind_ssbo("rt_decals", &inst_.rt_scene.decals_buf());
+  trace_ps_.bind_ssbo("rt_mat_ops", &inst_.rt_scene.mat_ops_buf());
   trace_ps_.bind_image("raw_ao_img", &raw_ao_tx_);
   trace_ps_.barrier(GPU_BARRIER_TEXTURE_FETCH | GPU_BARRIER_SHADER_IMAGE_ACCESS);
   trace_ps_.dispatch(&trace_dispatch_);
@@ -286,6 +304,7 @@ void RayTracedAO::render(View &view, int2 extent)
   if (!enabled_) {
     return;
   }
+  release_frame();
 
   const int res_scale = math::max(data_.config.w, 1);
   const int2 trace_ext = math::max(int2(1, 1), math::divide_ceil(extent, int2(res_scale)));
@@ -313,8 +332,18 @@ void RayTracedAO::render(View &view, int2 extent)
     }
   }
 
+  const uint64_t cur_geom_hash = inst_.rt_scene.scene_geom_hash();
+  bool scene_dynamic = false;
+  if (has_scene_hash_ && cur_geom_hash != last_scene_geom_hash_) {
+    progressive_count_ = 0;
+    scene_dynamic = true;
+  }
+  last_scene_geom_hash_ = cur_geom_hash;
+  has_scene_hash_ = true;
+
   const float4x4 curr_unjittered_persmat = inst_.camera.data_get().persmat;
-  const bool is_static_cam = use_temporal_ && valid_history_ &&
+  const bool is_static_cam = use_temporal_ && valid_history_ && !scene_dynamic &&
+                             !inst_.depth_of_field.enabled() &&
                              rtao_matrices_close(history_unjittered_persmat_,
                                                  curr_unjittered_persmat);
   if (!is_static_cam) {
@@ -378,25 +407,22 @@ void RayTracedAO::render(View &view, int2 extent)
   raw_ao_tx_.acquire_2d(trace_ext, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
   guide_ns_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
   atrous_tmp_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
-  bent_ping_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
-  if (num_passes > 1) {
-    bent_pong_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
-  }
+  bent_tmp_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
+  resolved_bent_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16, rw_usage);
   resolved_ao_tx_.acquire_2d(extent, gpu::TextureFormat::SFLOAT_16_16_16_16, rw_usage);
 
-  const bool start_in_resolved = (eff_svgf_iters > 0 && (eff_svgf_iters % 2 == 0));
+  const bool start_in_resolved = (num_passes % 2 == 0);
   gpu::Texture *t_tmp = atrous_tmp_tx_;
   gpu::Texture *t_res = resolved_ao_tx_;
-  gpu::Texture *t_bping = bent_ping_tx_;
-  gpu::Texture *t_bpong = (num_passes > 1) ? static_cast<gpu::Texture *>(bent_pong_tx_) :
-                                             static_cast<gpu::Texture *>(dummy_bent_rw_tx_);
+  gpu::Texture *t_btmp = bent_tmp_tx_;
+  gpu::Texture *t_bres = resolved_bent_tx_;
   atrous_init_ptr_ = start_in_resolved ? t_res : t_tmp;
-  bent_init_ptr_ = t_bping;
+  bent_init_ptr_ = start_in_resolved ? t_bres : t_btmp;
 
   gpu::Texture *cur_src = atrous_init_ptr_;
   gpu::Texture *cur_dst = start_in_resolved ? t_tmp : t_res;
-  gpu::Texture *cur_bsrc = t_bping;
-  gpu::Texture *cur_bdst = t_bpong;
+  gpu::Texture *cur_bsrc = bent_init_ptr_;
+  gpu::Texture *cur_bdst = start_in_resolved ? t_btmp : t_bres;
   for (int k = 0; k < num_passes; k++) {
     atrous_src_ptr_[k] = cur_src;
     atrous_dst_ptr_[k] = cur_dst;
@@ -422,10 +448,7 @@ void RayTracedAO::render(View &view, int2 extent)
     inst_.manager->submit(spatial_ps_[k], view);
   }
 
-  if (bent_pong_tx_.is_valid()) {
-    bent_pong_tx_.release();
-  }
-  bent_ping_tx_.release();
+  bent_tmp_tx_.release();
   atrous_tmp_tx_.release();
   guide_ns_tx_.release();
   raw_ao_tx_.release();
@@ -440,10 +463,18 @@ void RayTracedAO::render(View &view, int2 extent)
   GPU_debug_group_end();
 }
 
-void RayTracedAO::release_frame()
+void RayTracedAO::release_ao_frame()
 {
   if (resolved_ao_tx_.is_valid()) {
     resolved_ao_tx_.release();
+  }
+}
+
+void RayTracedAO::release_frame()
+{
+  release_ao_frame();
+  if (resolved_bent_tx_.is_valid()) {
+    resolved_bent_tx_.release();
   }
 }
 

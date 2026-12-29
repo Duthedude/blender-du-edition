@@ -674,16 +674,15 @@ void node_tex_image_triplanar(float3 in_pos,
     w /= max(w.x + w.y + w.z, 1e-6f);
   }
 
-  /* 1-Tap Stochastic mode: unbiased Monte Carlo plane selection via IGN + subpixel jitter. */
+  /* 1-Tap Stochastic mode: unbiased Monte Carlo plane selection via IGN + subpixel jitter.
+   * Disabled in vertex shaders (no frag_co/screen derivatives -> deterministic 3-Tap for displacement). */
+#if defined(GPU_FRAGMENT_SHADER)
   if (sample_mode == 1) {
     float2 px = floor(sd.frag_co.xy);
     float ign = fract(52.9829189f * fract(dot(px, float2(0.06711056f, 0.00583715f))));
-    float xi = ign;
-#if defined(GPU_FRAGMENT_SHADER)
     float px_scale = max(length(gpu_dfdx(sd.P)) + length(gpu_dfdy(sd.P)), 1e-6f);
     float sub_jitter = fract(dot(sd.P / px_scale, float3(0.371f, 0.593f, 0.817f)));
-    xi = fract(ign + sub_jitter);
-#endif
+    float xi = fract(ign + sub_jitter);
     float4 samp;
     float3 T, B, pN;
     float p_rot;
@@ -726,6 +725,7 @@ void node_tex_image_triplanar(float3 in_pos,
     }
     return;
   }
+#endif
 
   /* True 3-Tap HDRP Triplanar sampling (skip negligible axes for performance on flat faces). */
   float4 sx_c = float4(0.0f);

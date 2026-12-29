@@ -79,6 +79,9 @@ struct LightEval {
   [[specialization_constant(true)]] bool use_lightprobe_eval;
   [[specialization_constant(false)]] bool use_transmission;
   [[specialization_constant(false)]] bool use_rtdi_override;
+  [[specialization_constant(false)]] bool use_rtdi_sss;
+  [[specialization_constant(false)]] bool use_rtgi_sss;
+  [[specialization_constant(false)]] bool use_bent_normals;
   [[specialization_constant(-1)]] int render_pass_shadow_id;
   [[specialization_constant(1)]] int shadow_ray_count;
   [[specialization_constant(6)]] int shadow_ray_step_count;
@@ -88,6 +91,9 @@ struct LightEval {
   [[sampler(20)]] sampler2D rt_shadow_tx;
   [[sampler(21)]] sampler2D vg_lod_err_tx;
   [[sampler(22)]] sampler2D cloud_shadow_tx;
+  [[sampler(23)]] sampler2D rtdi_diff_tx;
+  [[sampler(24)]] sampler2D rtgi_tx;
+  [[sampler(25)]] sampler2D bent_normal_tx;
   [[storage(11, read)]] const int4 (&rts_primary_light_buf)[];
 
   /* Chaining to next pass. */
@@ -175,6 +181,54 @@ void light_eval_frag([[resource_table]] LightEval &srt,
   }
 
   light::EvalCtx<false> ctx;
+  ctx.P = P;
+  ctx.Ng = Ng;
+  /* Offset VSM shadow origin back onto true LOD 0 surface for simplified VG LOD>0 clusters
+   * (0.0 for all non-VG pixels and all VG LOD 0 leaf clusters). */
+  float vg_lod_err = texelFetch(srt.vg_lod_err_tx, texel, 0).r;
+  if (vg_lod_err > 0.0f) {
+    ctx.P += Ng * vg_lod_err;
+  }
+  ctx.texel = frag_co.xy;
+  ctx.thickness = thickness;
+  ctx.receiver_light_set = 0;
+  ctx.terminator_normal_offset = 0.0f;
+  ctx.terminator_geometry_offset = 0.0f;
+  ctx.ray_count = srt.shadow_ray_count;
+  ctx.ray_step_count = srt.shadow_ray_step_count;
+  ctx.rts_override_idx = -1;
+  ctx.rts_override_vis = 1.0f;
+  ctx.cloud_sun_vis = 1.0f;
+  if (srt.ve.vc_shadow_right.w > 0.5f) {
+    float3 cs_L = safe_normalize(srt.ve.sun_dir_energy.xyz);
+    if (cs_L.z > 0.03f) {
+      float3 cs_rel = P - srt.ve.vc_shadow_origin.xyz;
+      float3 cs_proj = cs_rel - cs_L * dot(cs_rel, cs_L);
+      float2 cs_uv = float2(dot(cs_proj, srt.ve.vc_shadow_right.xyz),
+                            dot(cs_proj, srt.ve.vc_shadow_up.xyz)) *
+                         (srt.ve.vc_shadow_origin.w * 0.5f) +
+                     0.5f;
+      if (all(greaterThanEqual(cs_uv, float2(0.0f))) && all(lessThanEqual(cs_uv, float2(1.0f))))
+      {
+        ctx.cloud_sun_vis = clamp(textureLod(srt.cloud_shadow_tx, cs_uv, 0.0f).r, 0.0f, 1.0f);
+      }
+    }
+  }
+  if (srt.rts_affect_mask != 0) {
+    const int picked = srt.rts_primary_light_buf[0].x;
+    if (picked >= 0) {
+      ctx.rts_override_idx = picked;
+      ctx.rts_override_vis = clamp(texelFetch(srt.rt_shadow_tx, texel, 0).r, 0.0f, 1.0f);
+    }
+  }
+  if (gbuf.header.use_object_id()) {
+    uint object_id = reader.read_object_id(texel);
+    ObjectInfos object_infos = infos.get(object_id);
+    ctx.receiver_light_set = receiver_light_set_get(object_infos);
+    ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
+    ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
+  }
+
   if (skip_direct_eval) {
     for (uint i = 0u; i < 3u; i++) [[unroll]] {
       if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
@@ -189,54 +243,6 @@ void light_eval_frag([[resource_table]] LightEval &srt,
       if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
         ctx.stack.cl[i] = closure_light_new(util_tx, gbuf.layer[i], V);
       }
-    }
-
-    ctx.P = P;
-    ctx.Ng = Ng;
-    /* Offset VSM shadow origin back onto true LOD 0 surface for simplified VG LOD>0 clusters
-     * (0.0 for all non-VG pixels and all VG LOD 0 leaf clusters). */
-    float vg_lod_err = texelFetch(srt.vg_lod_err_tx, texel, 0).r;
-    if (vg_lod_err > 0.0f) {
-      ctx.P += Ng * vg_lod_err;
-    }
-    ctx.texel = frag_co.xy;
-    ctx.thickness = thickness;
-    ctx.receiver_light_set = 0;
-    ctx.terminator_normal_offset = 0.0f;
-    ctx.terminator_geometry_offset = 0.0f;
-    ctx.ray_count = srt.shadow_ray_count;
-    ctx.ray_step_count = srt.shadow_ray_step_count;
-    ctx.rts_override_idx = -1;
-    ctx.rts_override_vis = 1.0f;
-    ctx.cloud_sun_vis = 1.0f;
-    if (srt.ve.vc_shadow_right.w > 0.5f) {
-      float3 cs_L = safe_normalize(srt.ve.sun_dir_energy.xyz);
-      if (cs_L.z > 0.03f) {
-        float3 cs_rel = P - srt.ve.vc_shadow_origin.xyz;
-        float3 cs_proj = cs_rel - cs_L * dot(cs_rel, cs_L);
-        float2 cs_uv = float2(dot(cs_proj, srt.ve.vc_shadow_right.xyz),
-                              dot(cs_proj, srt.ve.vc_shadow_up.xyz)) *
-                           (srt.ve.vc_shadow_origin.w * 0.5f) +
-                       0.5f;
-        if (all(greaterThanEqual(cs_uv, float2(0.0f))) && all(lessThanEqual(cs_uv, float2(1.0f))))
-        {
-          ctx.cloud_sun_vis = clamp(textureLod(srt.cloud_shadow_tx, cs_uv, 0.0f).r, 0.0f, 1.0f);
-        }
-      }
-    }
-    if (srt.rts_affect_mask != 0) {
-      const int picked = srt.rts_primary_light_buf[0].x;
-      if (picked >= 0) {
-        ctx.rts_override_idx = picked;
-        ctx.rts_override_vis = clamp(texelFetch(srt.rt_shadow_tx, texel, 0).r, 0.0f, 1.0f);
-      }
-    }
-    if (gbuf.header.use_object_id()) {
-      uint object_id = reader.read_object_id(texel);
-      ObjectInfos object_infos = infos.get(object_id);
-      ctx.receiver_light_set = receiver_light_set_get(object_infos);
-      ctx.terminator_normal_offset = object_infos.shadow_terminator_normal_offset;
-      ctx.terminator_geometry_offset = object_infos.shadow_terminator_geometry_offset;
     }
 
     /* TODO(fclem): If transmission (no SSS) is present, we could reduce LIGHT_CLOSURE_EVAL_COUNT
@@ -281,6 +287,15 @@ void light_eval_frag([[resource_table]] LightEval &srt,
     render_passes.store_value(texel, srt.render_pass_shadow_id, average(shadows));
   }
 
+  /* Inject RTDI / RTGI into BSSRDF_BURLEY direct & indirect radiance BEFORE Subsurface::render()
+   * so screen-space RANDOM_WALK_SKIN diffusion blurs hardware RT direct + bounce lighting cleanly. */
+  float3 sss_backside_tr = float3(0.0f);
+  if (srt.use_transmission && gbuf.layer[0].type == CLOSURE_BSSRDF_BURLEY_ID) {
+    /* Already summed into ctx.stack.cl[0].light_shadowed above; track separately when direct eval
+     * was not skipped so blending RTDI preserves backside ear/nose transmission. */
+    sss_backside_tr = skip_direct_eval ? ctx.stack.cl[0].light_shadowed : float3(0.0f);
+  }
+
   if (srt.use_lightprobe_eval) {
     LightProbeSample samp = lightprobes.load(frag_co.xy, P, Ng, V);
 
@@ -290,12 +305,63 @@ void light_eval_frag([[resource_table]] LightEval &srt,
 
     uint3 bin_indices = gbuf.header.bin_index_per_layer();
 
+    float3 N_bent_ws = Ng;
+    const float bent_diff_amt = srt.use_bent_normals ? uni.uniform_buf.clamp.bent_diffuse_amount :
+                                                       0.0f;
+    const float bent_spec_amt = srt.use_bent_normals ? uni.uniform_buf.clamp.bent_specular_amount :
+                                                       0.0f;
+    if (srt.use_bent_normals && (bent_diff_amt > 1e-4f || bent_spec_amt > 1e-4f)) {
+      float2 oct_e = texelFetch(srt.bent_normal_tx, texel, 0).rg;
+      float3 nb = float3(oct_e.x, oct_e.y, 1.0f - abs(oct_e.x) - abs(oct_e.y));
+      if (nb.z < 0.0f) {
+        float tx = (1.0f - abs(nb.y)) * (nb.x >= 0.0f ? 1.0f : -1.0f);
+        float ty = (1.0f - abs(nb.x)) * (nb.y >= 0.0f ? 1.0f : -1.0f);
+        nb.x = tx;
+        nb.y = ty;
+      }
+      N_bent_ws = (dot(nb, nb) > 1e-6f) ? safe_normalize(nb) : Ng;
+      if (dot(N_bent_ws, Ng) < 0.0f) {
+        N_bent_ws = safe_normalize(N_bent_ws - Ng * dot(N_bent_ws, Ng));
+      }
+    }
+
     for (uint i = 0u; i < 3; i++) [[unroll]] {
       if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
         if (i < closure_count) {
+          ClosureUndetermined cl_probe = gbuf.layer[i];
+          if (srt.use_bent_normals) {
+            if ((cl_probe.type == CLOSURE_BSDF_DIFFUSE_ID ||
+                 cl_probe.type == CLOSURE_BSSRDF_BURLEY_ID) &&
+                bent_diff_amt > 1e-4f)
+            {
+              cl_probe.N = safe_normalize(mix(cl_probe.N, N_bent_ws, bent_diff_amt));
+            }
+            else if (cl_probe.type == CLOSURE_BSDF_MICROFACET_GGX_REFLECTION_ID &&
+                     bent_spec_amt > 1e-4f)
+            {
+              float rough = clamp(closure_apparent_roughness_get(cl_probe), 0.0f, 1.0f);
+              float eff_bend = bent_spec_amt * (rough * rough);
+              if (eff_bend > 1e-4f) {
+                cl_probe.N = safe_normalize(mix(cl_probe.N, N_bent_ws, eff_bend));
+              }
+            }
+          }
           float3 indirect_light = lightprobes.eval(
-              samp, gbuf.layer[i], P, V, thickness, uni.uniform_buf.clamp.reflection_probe_scale);
+              samp, cl_probe, P, V, thickness, uni.uniform_buf.clamp.reflection_probe_scale);
           float3 direct_light = ctx.stack.cl[i].light_shadowed;
+          if (gbuf.layer[i].type == CLOSURE_BSSRDF_BURLEY_ID) {
+            if (srt.use_rtdi_sss) {
+              float4 rtdi_d = texelFetch(srt.rtdi_diff_tx, texel, 0);
+              float w = clamp(rtdi_d.a, 0.0f, 1.0f);
+              direct_light = skip_direct_eval ? (sss_backside_tr + rtdi_d.rgb * w) :
+                                                mix(direct_light, rtdi_d.rgb, w);
+            }
+            if (srt.use_rtgi_sss) {
+              float4 rtgi_s = texelFetch(srt.rtgi_tx, texel, 0);
+              float gw = clamp(rtgi_s.a, 0.0f, 1.0f);
+              indirect_light = (gw >= 0.999f) ? rtgi_s.rgb : mix(indirect_light, rtgi_s.rgb, gw);
+            }
+          }
           if (srt.use_split_indirect) {
             srt.write_radiance_indirect(bin_indices[i], texel, indirect_light);
             srt.write_radiance_direct(bin_indices[i], texel, direct_light);
@@ -314,6 +380,20 @@ void light_eval_frag([[resource_table]] LightEval &srt,
       if (lrt.constants.light_closure_eval_count_reflect > i) [[static_branch]] {
         if (i < closure_count) {
           float3 direct_light = ctx.stack.cl[i].light_shadowed;
+          if (gbuf.layer[i].type == CLOSURE_BSSRDF_BURLEY_ID) {
+            if (srt.use_rtdi_sss) {
+              float4 rtdi_d = texelFetch(srt.rtdi_diff_tx, texel, 0);
+              float w = clamp(rtdi_d.a, 0.0f, 1.0f);
+              direct_light = skip_direct_eval ? (sss_backside_tr + rtdi_d.rgb * w) :
+                                                mix(direct_light, rtdi_d.rgb, w);
+            }
+            if (srt.use_rtgi_sss) {
+              float4 rtgi_s = texelFetch(srt.rtgi_tx, texel, 0);
+              if (rtgi_s.a > 0.5f) {
+                srt.write_radiance_indirect(bin_indices[i], texel, rtgi_s.rgb);
+              }
+            }
+          }
           srt.write_radiance_direct(bin_indices[i], texel, direct_light);
         }
       }
