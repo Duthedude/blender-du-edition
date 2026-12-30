@@ -95,7 +95,7 @@ Built-in **Post-Processing** tab with an override stack:
 
 ## Developer Tools & Build
 
-The **`tools/du_core.py`** utility drives a fast iteration loop:
+All Blender source code and build configuration files live under **`src/`**. The **`tools/du_core.py`** utility drives a fast iteration loop:
 - `sync-ui` — sync Python UI scripts.
 - `build-fx` — rebuild hot-reloadable `du_core_fx.dll` in 2–4 seconds.
 - `build` — incremental Ninja + MSVC 2022 build (with UTF-8 depfile fix via `tools/fix_ninja_deps.py`).
@@ -106,16 +106,14 @@ The **`tools/du_core.py`** utility drives a fast iteration loop:
 
 ---
 
-## Latest Update (`v5.3.1-du-edition-r2`)
+## Latest Update (`v5.3.1-du-edition-r4`)
 
-- **Native `ShaderNodeTriplanar`** — HDRP-style Triplanar / Planar projection node in **EEVEE**, **Cycles CPU**, **Cycles GPU (CUDA + OptiX)**, and hardware RT, with RNM normals, Height Blend, 1-Tap stochastic mode, and Anti-Tiling.
-- **Volumetric Clouds & Custom Cloud Layers** — upgraded procedural volumetric clouds with anti-tiling controls and up to 8 custom layers, compatible with EEVEE and Cycles.
-- **Local Post-Processing Volumes** — spatial override volumes blending cleanly with global Post-Processing settings in both viewport and camera.
-- **Virtual Geometry (`VG`) — *Preview / Unfinished*** — early experimental cluster DAG / visibility-buffer pipeline (`meshoptimizer` integration). **Not production-ready yet**: expect missing features, edge cases, and visual/material mismatches while work continues.
-- **EEVEE & TDR Rendering Fixes** — faster F12 / viewport rendering and improved TDR pacing.
-- **Sharpening Tools Overhaul** — rewritten in exposure-invariant `Log2-EV` space with half-res separable Gaussian LCE, pixel-anchored 4K CAS, RCAS anti-ringing, and noise coring.
-- **Unity-Style UX & Multi-Object Editing** — drag-toggle Outliner visibility icons, hierarchy drag-reparenting without transform jump, unified multi-select editing, horizontal Chromatic Aberration mode, and `Alt`/RMB fly navigation refinements.
-- **Fixes** — fixed Preferences tabs stuck on *Interface* (rebuilt stale `UserDef` DNA objects), fixed black `Triplanar` shaders on Cycles CUDA/OptiX (recompiled all 13 GPU kernels), fixed Color Picker RMB reverting the selected color, and fixed `tbbmalloc` crash when linking fresh `Triplanar` nodes.
+- **RTR, SSR & DLSS Ray Reconstruction Quality** — fixed white noise ripples and blurry textures in `RTR` under `DLSS RR`; eliminated ReSTIR dark edges, glossy grain, low-poly facet seams (`N_geom` vs `N_shade`), and temporal boiling across `RTR`, `SSR`, `RTGI`, and `RTDI`.
+- **Cycles Performance & Passes** — eliminated Cycles viewport/render stalls and overhead, fixed `DLSS` native-resolution fallback when auxiliary F12 passes (`Depth`, `Normal`, `Cryptomatte`, AOVs) are active, and respected `use_auto_tile`.
+- **Lossless RT Performance & VRAM Optimization** — halved RT BLAS ring VRAM (`BLAS_RING_LEN` 4 → 2 with timeline idle guard and static scratch release), upgraded Vulkan barrier dedup to O(1) with single-stage AS visibility, added a 2-slot LRU `DLSS-RR` handle pool with Material Preview bypass (zero multi-viewport stalls), and batched viewport TDR flushes while preserving F12 TDR protection.
+- **Core Stability Audit (2 Passes)** — fixed resource-lifetime, synchronization, bounds, and UI edge-case bugs across Vulkan RT/bindless, EEVEE RT/SSR/DLSS-RR/HiZ/Velocity, `VG`, Decals, Triplanar, Volumetrics/Clouds, `du_core_fx`, Outliner, Asset Browser, and docking/UI.
+- **Virtual Geometry (`VG`) — *Experimental Preview*** — fixed `VG + RT` self-intersection holes across all 5 RT modules (`RTAO`, `RTGI`, `RTR`, `RTDI`, `RT Shadows`), enabled `OB_VG_STATIC_ON` by default on newly created/imported/dropped meshes (hidden/inactive when VG is off), and wired real-time zero-stall GPU VG counts (`Triangles`, `Vertices`, `VG Clusters (SW / HW)`) into the 3D Viewport Statistics overlay.
+- **Repository Structure** — moved all Blender source directories and build files into `src/`, leaving a clean repository root.
 
 ---
 
