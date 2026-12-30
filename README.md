@@ -1,6 +1,6 @@
 # Blender 5.3.1 — Du's Edition
 
-> *"Real-time ray tracing, virtualized geometry, and a Unity/HDRP-style workflow — basically Unreal Engine 5, minus the 100+ GB install (250 MB portable)."*
+> *"100 GB engine. In 250 MB zip."*
 
 A custom fork of **Blender 5.3.1** (Windows x64, **Vulkan** backend) focused on real-time EEVEE rendering, hardware ray tracing (`VK_KHR_ray_query`), an extensible post-processing pipeline, Unity/HDRP-inspired workflow, and fast core/shader iteration.
 
